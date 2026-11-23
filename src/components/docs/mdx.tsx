@@ -6,6 +6,7 @@ import {
     type CalloutTone,
 } from '@modcommunity/shared'
 import { isDocsPath, mainUrl } from '../../lib/site'
+import { getT } from '../../i18n/t'
 
 /**
  * The component vocabulary an `.mdx` documentation page can use.
@@ -137,6 +138,14 @@ function Endpoint({
  * width of the page. The name / type / required triple still lines up, which is
  * the only part anyone scans.
  */
+type ParamLabels = { required: string; optional: string; default: string }
+
+const PARAM_LABELS_EN: ParamLabels = {
+    required: 'required',
+    optional: 'optional',
+    default: 'default',
+}
+
 function Params({ children }: { children: ReactNode }) {
     return (
         <dl className="my-6 divide-y divide-border overflow-hidden rounded-xl border border-border">
@@ -150,6 +159,7 @@ function Param({
     type,
     required,
     default: fallback,
+    labels = PARAM_LABELS_EN,
     children,
 }: {
     name: string
@@ -163,6 +173,8 @@ function Param({
      */
     required?: boolean
     default?: string
+    /** The three words, in the page's language (see `mdxComponents`). */
+    labels?: ParamLabels
     children?: ReactNode
 }) {
     /*
@@ -190,17 +202,18 @@ function Param({
                 )}
                 {required === true && (
                     <span className="text-xs font-semibold uppercase tracking-wide text-danger">
-                        required
+                        {labels.required}
                     </span>
                 )}
                 {required === false && (
                     <span className="text-xs uppercase tracking-wide text-muted">
-                        optional
+                        {labels.optional}
                     </span>
                 )}
                 {fallback !== undefined && (
                     <span className="text-xs text-muted">
-                        default <code className="font-mono">{fallback}</code>
+                        {labels.default}{' '}
+                        <code className="font-mono">{fallback}</code>
                     </span>
                 )}
             </dt>
@@ -415,4 +428,32 @@ export const MDX_COMPONENTS = {
     Details,
     Related,
     Badge,
+}
+
+/**
+ * The component set for one page, with the few words the components print
+ * themselves ("required", "optional", "default", the Related heading) in the
+ * language of the page BODY. Pass `'en'` for a page shown as the English
+ * fallback, so the labels match the prose around them.
+ */
+export function mdxComponents(locale: string) {
+    if (locale === 'en') return MDX_COMPONENTS
+
+    const t = getT(locale)
+    const labels: ParamLabels = {
+        required: t('docs.field.required'),
+        optional: t('docs.field.optional'),
+        default: t('docs.field.default'),
+    }
+    const related = t('docs.related')
+
+    return {
+        ...MDX_COMPONENTS,
+        Param: (props: Parameters<typeof Param>[0]) => (
+            <Param labels={labels} {...props} />
+        ),
+        Related: (props: Parameters<typeof Related>[0]) => (
+            <Related title={related} {...props} />
+        ),
+    }
 }

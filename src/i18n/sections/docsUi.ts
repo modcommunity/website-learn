@@ -42,6 +42,8 @@ type DocsUi = {
     }
     badge: { new: string; updated: string; draft: string }
     code: { copy: string; copied: string; failed: string }
+    field: { required: string; optional: string; default: string }
+    related: string
 }
 
 export const docsUi: Record<LocaleT, DocsUi> = {
@@ -74,6 +76,8 @@ export const docsUi: Record<LocaleT, DocsUi> = {
         },
         badge: { new: 'New', updated: 'Updated', draft: 'Draft' },
         code: { copy: 'Copy', copied: 'Copied', failed: 'Press Ctrl+C' },
+        field: { required: 'required', optional: 'optional', default: 'default' },
+        related: 'Related',
     },
 
     es: {
@@ -109,6 +113,8 @@ export const docsUi: Record<LocaleT, DocsUi> = {
         },
         badge: { new: 'Nuevo', updated: 'Actualizado', draft: 'Borrador' },
         code: { copy: 'Copiar', copied: 'Copiado', failed: 'Pulsa Ctrl+C' },
+        field: { required: 'obligatorio', optional: 'opcional', default: 'por defecto' },
+        related: 'Relacionado',
     },
 
     fr: {
@@ -144,6 +150,8 @@ export const docsUi: Record<LocaleT, DocsUi> = {
         },
         badge: { new: 'Nouveau', updated: 'Mis à jour', draft: 'Brouillon' },
         code: { copy: 'Copier', copied: 'Copié', failed: 'Appuyez sur Ctrl+C' },
+        field: { required: 'requis', optional: 'facultatif', default: 'par défaut' },
+        related: 'Voir aussi',
     },
 
     de: {
@@ -179,6 +187,8 @@ export const docsUi: Record<LocaleT, DocsUi> = {
         },
         badge: { new: 'Neu', updated: 'Aktualisiert', draft: 'Entwurf' },
         code: { copy: 'Kopieren', copied: 'Kopiert', failed: 'Strg+C drücken' },
+        field: { required: 'erforderlich', optional: 'optional', default: 'Standard' },
+        related: 'Siehe auch',
     },
 
     ru: {
@@ -218,6 +228,8 @@ export const docsUi: Record<LocaleT, DocsUi> = {
             copied: 'Скопировано',
             failed: 'Нажмите Ctrl+C',
         },
+        field: { required: 'обязательно', optional: 'необязательно', default: 'по умолчанию' },
+        related: 'См. также',
     },
 
     nl: {
@@ -257,6 +269,8 @@ export const docsUi: Record<LocaleT, DocsUi> = {
             copied: 'Gekopieerd',
             failed: 'Druk op Ctrl+C',
         },
+        field: { required: 'verplicht', optional: 'optioneel', default: 'standaard' },
+        related: 'Zie ook',
     },
 
     ja: {
@@ -288,6 +302,8 @@ export const docsUi: Record<LocaleT, DocsUi> = {
         },
         badge: { new: '新規', updated: '更新', draft: '下書き' },
         code: { copy: 'コピー', copied: 'コピーしました', failed: 'Ctrl+C を押す' },
+        field: { required: '必須', optional: '任意', default: 'デフォルト' },
+        related: '関連項目',
     },
 
     zh: {
@@ -318,6 +334,8 @@ export const docsUi: Record<LocaleT, DocsUi> = {
         },
         badge: { new: '新增', updated: '已更新', draft: '草稿' },
         code: { copy: '复制', copied: '已复制', failed: '请按 Ctrl+C' },
+        field: { required: '必填', optional: '可选', default: '默认值' },
+        related: '相关内容',
     },
 
     pt: {
@@ -353,5 +371,7 @@ export const docsUi: Record<LocaleT, DocsUi> = {
         },
         badge: { new: 'Novo', updated: 'Atualizado', draft: 'Rascunho' },
         code: { copy: 'Copiar', copied: 'Copiado', failed: 'Prima Ctrl+C' },
+        field: { required: 'obrigatório', optional: 'opcional', default: 'padrão' },
+        related: 'Relacionado',
     },
 }
