@@ -23,7 +23,6 @@ export default function DocsTree({
     tree,
     activePath,
     locale = 'en',
-    /** Rendered inside the panel above the tree — the search trigger. */
     className = '',
 }: {
     tree: NavNode[]
@@ -53,27 +52,30 @@ export default function DocsTree({
 
     const [open, setOpen] = useState<Set<string>>(initiallyOpen)
 
-    const toggle = (path: string) =>
+    const toggle = (path: string) => {
+        /*
+         * The section's PATH, never `navLabel` — the label is translated,
+         * and one section must not become nine rows in Umami.
+         *
+         * Whether the tree is opened at all is the question that decides
+         * how much of it to render expanded by default, and there is no
+         * other trace of it: expanding a section navigates nowhere.
+         *
+         * Fired here, not inside the state updater: an updater has to be
+         * pure, and React may run it twice.
+         */
+        track('docs_nav_section_toggle', {
+            section: path,
+            open: !open.has(path),
+        })
+
         setOpen((prev) => {
             const next = new Set(prev)
             if (next.has(path)) next.delete(path)
             else next.add(path)
-
-            /*
-             * The section's PATH, never `navLabel` — the label is translated,
-             * and one section must not become nine rows in Umami.
-             *
-             * Whether the tree is opened at all is the question that decides
-             * how much of it to render expanded by default, and there is no
-             * other trace of it: expanding a section navigates nowhere.
-             */
-            track('docs_nav_section_toggle', {
-                section: path,
-                open: next.has(path),
-            })
-
             return next
         })
+    }
 
     return (
         <nav
