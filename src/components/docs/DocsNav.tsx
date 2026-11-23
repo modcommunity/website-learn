@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Menu, X, BookOpen } from 'lucide-react'
 import DocsSearch from './DocsSearch'
@@ -33,6 +33,27 @@ export default function DocsNav({
 }) {
     const t = getT(locale)
     const [open, setOpen] = useState(false)
+    const trigger = useRef<HTMLButtonElement>(null)
+    const closer = useRef<HTMLButtonElement>(null)
+
+    /*
+     * The drawer is a modal dialog: focus moves into it when it opens, Escape
+     * closes it, and focus goes back to the button that opened it, so a
+     * keyboard reader is never left behind the scrim.
+     */
+    useEffect(() => {
+        if (!open) return
+        const opener = trigger.current
+        closer.current?.focus()
+        const onKey = (e: KeyboardEvent) => {
+            if (e.key === 'Escape') setOpen(false)
+        }
+        document.addEventListener('keydown', onKey)
+        return () => {
+            document.removeEventListener('keydown', onKey)
+            opener?.focus()
+        }
+    }, [open])
 
     return (
         <>
@@ -50,7 +71,10 @@ export default function DocsNav({
             */}
             <div className="flex min-w-0 basis-full items-center gap-2 @4xl:hidden">
                 <button
+                    ref={trigger}
                     type="button"
+                    aria-haspopup="dialog"
+                    aria-expanded={open}
                     /*
                      * The narrow-viewport entry to the whole tree. Whether it
                      * is opened at all is what says if a phone reader browses
@@ -87,10 +111,16 @@ export default function DocsNav({
                 guaranteed and there is no SSR branch to guard.
             */}
             {open && createPortal(
-                <div className="fixed inset-0 z-[90] flex">
+                <div
+                    role="dialog"
+                    aria-modal="true"
+                    aria-label={t('docs.nav.label')}
+                    className="fixed inset-0 z-[90] flex"
+                >
                     <button
                         type="button"
-                        aria-label={t('docs.nav.close')}
+                        tabIndex={-1}
+                        aria-hidden="true"
                         /* umami-ignore: closing the drawer, pure UI (opening is docs_nav_drawer) */
                         onClick={() => setOpen(false)}
                         className="absolute inset-0 cursor-default bg-black/60 backdrop-blur-sm"
@@ -103,9 +133,10 @@ export default function DocsNav({
                                 {t('docs.nav.label')}
                             </span>
                             <button
+                                ref={closer}
                                 type="button"
                                 /* umami-ignore: closing the drawer, pure UI (opening is docs_nav_drawer) */
-                        onClick={() => setOpen(false)}
+                                onClick={() => setOpen(false)}
                                 aria-label={t('docs.nav.close')}
                                 className="rounded p-1 text-muted transition-colors hover:bg-surface-hover hover:text-foreground"
                             >
