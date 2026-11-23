@@ -17,7 +17,7 @@ const script = join(root, 'docker', '25-security-headers.sh')
 const REQUIRED = [
     'add_header X-Content-Type-Options "nosniff" always;',
     'add_header Referrer-Policy "strict-origin-when-cross-origin" always;',
-    'add_header Strict-Transport-Security "max-age=31536000" always;',
+    'add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;',
     'add_header X-Frame-Options "SAMEORIGIN" always;',
     'add_header Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), hid=(), bluetooth=()" always;',
     'add_header Content-Security-Policy-Report-Only $learn_csp_report_only always;',
@@ -65,10 +65,13 @@ describe('nginx.conf.template', () => {
         })
     }
 
-    it('HSTS has no includeSubDomains or preload', () => {
+    it('HSTS covers subdomains and never preloads', () => {
         const hsts = template.split('\n').filter((l) => /add_header Strict-Transport-Security/.test(l))
         expect(hsts.length).toBeGreaterThan(0)
-        for (const l of hsts) expect(l).not.toMatch(/includeSubDomains|preload/)
+        for (const l of hsts) {
+            expect(l).toContain('max-age=31536000; includeSubDomains')
+            expect(l).not.toMatch(/preload/)
+        }
     })
 })
 
@@ -90,36 +93,53 @@ describe('25-security-headers.sh', () => {
         return { conf, ro, enf }
     }
 
-    it('defaults to report-only', () => {
+    it('defaults to the blocking header', () => {
         const { ro, enf } = Run({})
-        expect(enf).toBe('')
-        expect(ro).toContain("default-src 'self'")
-        expect(ro).toContain("script-src 'self' 'unsafe-inline';")
-        expect(ro).toContain("frame-ancestors 'self'")
-        expect(ro).toContain("object-src 'none'")
-        expect(ro).not.toContain('upgrade-insecure-requests')
+        expect(ro).toBe('')
+        expect(enf).toContain("default-src 'self'")
+        expect(enf).toContain("script-src 'self' 'unsafe-inline';")
+        expect(enf).toContain("frame-ancestors 'self'")
+        expect(enf).toContain("object-src 'none'")
+        expect(enf).not.toContain('upgrade-insecure-requests')
     })
 
-    it('enforce sends the blocking header; off and typos behave', () => {
+    it('report sends the report-only header; off and typos behave', () => {
+        const rep = Run({ CSP_MODE: 'report' })
+        expect(rep.enf).toBe('')
+        expect(rep.ro).toContain("default-src 'self'")
         expect(Run({ CSP_MODE: 'enforce' }).ro).toBe('')
         expect(Run({ CSP_MODE: 'Enforce' }).enf).toContain("default-src 'self'")
         const off = Run({ CSP_MODE: 'off' })
         expect([off.ro, off.enf]).toEqual(['', ''])
-        expect(Run({ CSP_MODE: 'enforced' }).ro).toContain("default-src 'self'")
+        // A typo never weakens the policy: it enforces.
+        expect(Run({ CSP_MODE: 'enforced' }).enf).toContain("default-src 'self'")
+        expect(Run({ CSP_MODE: 'enforced' }).ro).toBe('')
     })
 
     it('allows the analytics origins from the build settings', () => {
-        const { ro } = Run({
+        const { enf } = Run({
             PUBLIC_UMAMI_SRC: 'https://stats.example/script.js',
             PUBLIC_PA_SRC: 'https://pa.example/js/script.js',
         })
-        expect(ro).toContain("script-src 'self' 'unsafe-inline' https://stats.example https://pa.example;")
-        expect(ro).toContain("connect-src 'self' https://stats.example https://plausible.io;")
-        expect(Run({ PUBLIC_UMAMI_SRC: '/script.js' }).ro).toContain("script-src 'self' 'unsafe-inline';")
+        expect(enf).toContain("script-src 'self' 'unsafe-inline' https://stats.example https://pa.example;")
+        expect(enf).toContain(
+            "connect-src 'self' https://moddingcommunity.com https://stats.example https://plausible.io;",
+        )
+        expect(Run({ PUBLIC_UMAMI_SRC: '/script.js' }).enf).toContain("script-src 'self' 'unsafe-inline';")
+    })
+
+    it("allows the main site's origin, which the app switcher reads from", () => {
+        // Unset: the build's own default main site.
+        expect(Run({}).enf).toContain("connect-src 'self' https://moddingcommunity.com;")
+        expect(Run({ PUBLIC_MAIN_URL: 'https://dev.example/path/' }).enf).toContain(
+            "connect-src 'self' https://dev.example;",
+        )
+        // Empty: the docs are on the main domain, 'self' is enough.
+        expect(Run({ PUBLIC_MAIN_URL: '' }).enf).toContain("connect-src 'self';")
     })
 
     it('adds report-uri and refuses a quote', () => {
-        expect(Run({ CSP_REPORT_URI: 'https://r.example/csp' }).ro).toMatch(/; report-uri https:\/\/r\.example\/csp$/)
+        expect(Run({ CSP_REPORT_URI: 'https://r.example/csp' }).enf).toMatch(/; report-uri https:\/\/r\.example\/csp$/)
         expect(() => Run({ CSP_REPORT_URI: 'https://r.example/"x' })).toThrow()
     })
 })

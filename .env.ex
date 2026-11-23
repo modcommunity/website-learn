@@ -63,6 +63,6 @@ INTERNAL_PORT=3000
 # PUBLIC_UMAMI_WEBSITE_ID=   # this site's own id; events are listed in docs/analytics.md
 
 # Security headers (docker/25-security-headers.sh, read at container start)
-# report (default) = Content-Security-Policy-Report-Only, enforce = blocking, off = none
-# CSP_MODE=report
+# enforce (default) = blocking, report = Content-Security-Policy-Report-Only, off = none
+# CSP_MODE=enforce
 # CSP_REPORT_URI=

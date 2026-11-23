@@ -4,22 +4,27 @@
 # default.conf sends with add_header (an empty value sends no header). Run by
 # the nginx image's entrypoint before nginx starts, from the container's .env:
 #
-#   CSP_MODE        report (default, and any unknown value) | enforce | off
+#   CSP_MODE        enforce (default, and any unknown value) | report | off
 #   CSP_REPORT_URI  optional report-uri
 #   PUBLIC_UMAMI_SRC, PUBLIC_PA_SRC, PUBLIC_PA_API
 #                   the analytics script/endpoint the pages were built with;
 #                   their origins are allowed, so no host is named here.
+#   PUBLIC_MAIN_URL the main site the pages were built for: the sidebar's app
+#                   switcher reads its list from there, so its origin is in
+#                   connect-src. Unset = https://moddingcommunity.com, the
+#                   build's own default (src/lib/site.ts); set EMPTY = the
+#                   docs are served from the main domain, so 'self' covers it.
 #
 # CSP_CONF_OUT overrides the output path (the test uses it).
 set -eu
 
 out="${CSP_CONF_OUT:-/etc/nginx/conf.d/00-security-headers.conf}"
-mode="$(printf '%s' "${CSP_MODE:-report}" | tr '[:upper:]' '[:lower:]' | tr -d ' ')"
+mode="$(printf '%s' "${CSP_MODE:-enforce}" | tr '[:upper:]' '[:lower:]' | tr -d ' ')"
 case "$mode" in
     report | enforce | off) ;;
     *)
-        echo "security-headers: unknown CSP_MODE '$mode', using report" >&2
-        mode=report
+        echo "security-headers: unknown CSP_MODE '$mode', using enforce" >&2
+        mode=enforce
         ;;
 esac
 
@@ -32,6 +37,7 @@ origin() {
 umami="$(origin "${PUBLIC_UMAMI_SRC:-}")"
 pa_src="$(origin "${PUBLIC_PA_SRC:-}")"
 pa_api="$(origin "${PUBLIC_PA_API:-}")"
+main="$(origin "${PUBLIC_MAIN_URL-https://moddingcommunity.com}")"
 
 # Umami posts to its script's own origin; Plausible to its API origin, which
 # defaults to its hosted one when unset (PlausibleAnalytics.astro).
@@ -44,7 +50,7 @@ uniq_words() {
 }
 
 script="$(uniq_words "'self'" "'unsafe-inline'" "$umami" "$pa_src")"
-connect="$(uniq_words "'self'" "$umami" "$pa_api")"
+connect="$(uniq_words "'self'" "$main" "$umami" "$pa_api")"
 
 policy="default-src 'self'; script-src $script; style-src 'self' 'unsafe-inline'; img-src 'self' https: data: blob:; font-src 'self' data:; connect-src $connect; media-src 'self' https:; frame-src 'self' https:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'"
 if [ -n "${CSP_REPORT_URI:-}" ]; then

@@ -57,20 +57,23 @@ Sitemap: https://docs.moddingcommunity.com/learn/sitemap.xml
 
 The container's nginx (docker/nginx.conf.template) sends, on every response
 including redirects and the 404 page: `nosniff`,
-`Referrer-Policy: strict-origin-when-cross-origin`, HSTS `max-age=31536000`
-(no `includeSubDomains`, no preload), `X-Frame-Options: SAMEORIGIN`, a
+`Referrer-Policy: strict-origin-when-cross-origin`, HSTS `max-age=31536000; includeSubDomains`
+(no preload), `X-Frame-Options: SAMEORIGIN`, a
 Permissions-Policy turning off camera, microphone, location, payment and
 device APIs, and a Content-Security-Policy.
 
 The CSP is written at container start by docker/25-security-headers.sh: the
 site's own scripts plus inline ones (Astro inlines small scripts), the
 analytics origins taken from `PUBLIC_UMAMI_SRC` / `PUBLIC_PA_SRC` /
-`PUBLIC_PA_API`, `https:` images, media and frames, and
-`frame-ancestors 'self'`. `CSP_MODE` in `.env` picks the header: `report`
-(the default, and what any unknown value means) sends it report-only, `enforce`
-blocks, `off` sends none; a restart applies it. `CSP_REPORT_URI` adds a
-`report-uri`. Switch to `enforce` once a few pages, the search box and a
-locale page show no CSP reports in the browser console.
+`PUBLIC_PA_API`, the main site's origin from `PUBLIC_MAIN_URL` (the sidebar's
+app switcher reads its list there; unset means the build default, empty means
+same origin), `https:` images, media and frames, and
+`frame-ancestors 'self'`. `CSP_MODE` in `.env` picks the header: `enforce`
+(the default, and what any unknown value means) blocks, `report` sends it
+report-only, `off` sends none; a restart applies it. `CSP_REPORT_URI` adds a
+`report-uri`. After a change to what the pages load, run with `report` and
+check a few pages, the search box and a locale page for CSP reports in the
+browser console before going back to `enforce`.
 
 src/lib/security-headers.test.ts checks that every location with its own
 `add_header` repeats all seven lines, and the script's output per mode.
