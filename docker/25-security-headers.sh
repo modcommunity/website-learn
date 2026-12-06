@@ -14,9 +14,15 @@
 #                   connect-src. Unset = https://moddingcommunity.com, the
 #                   build's own default (src/lib/site.ts); set EMPTY = the
 #                   docs are served from the main domain, so 'self' covers it.
+#   PUBLIC_ADSENSE_CLIENT
+#                   set when the pages were built with ads: the AdSense
+#                   origins are then added, read from ADS_CSP_FILE (written
+#                   at build time by scripts/gen-ads-csp.mjs from the shared
+#                   package, because the runtime image has no node).
 #
 # CSP_CONF_OUT overrides the output path (the test uses it).
 set -eu
+set -f # the ad origins contain * and are word-split unquoted below
 
 out="${CSP_CONF_OUT:-/etc/nginx/conf.d/00-security-headers.conf}"
 mode="$(printf '%s' "${CSP_MODE:-enforce}" | tr '[:upper:]' '[:lower:]' | tr -d ' ')"
@@ -46,13 +52,33 @@ if [ -n "${PUBLIC_PA_SRC:-}" ] && [ -z "$pa_api" ] && [ -z "${PUBLIC_PA_API:-}" 
 fi
 
 uniq_words() {
+    # Words may arrive as one argument each or split by the caller.
     printf '%s\n' "$@" | awk 'NF && !seen[$0]++' | tr '\n' ' ' | sed 's/ $//'
 }
 
 script="$(uniq_words "'self'" "'unsafe-inline'" "$umami" "$pa_src")"
 connect="$(uniq_words "'self'" "$main" "$umami" "$pa_api")"
 
-policy="default-src 'self'; script-src $script; style-src 'self' 'unsafe-inline'; img-src 'self' https: data: blob:; font-src 'self' data:; connect-src $connect; media-src 'self' https:; frame-src 'self' https:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'"
+img="'self' https: data: blob:"
+frame="'self' https:"
+
+# Ads: one "directive origin origin ..." line per directive in the generated
+# file. Only when the build had a publisher id; otherwise nothing is added.
+ads_file="${ADS_CSP_FILE:-/etc/learn/ads-csp.txt}"
+if [ -n "${PUBLIC_ADSENSE_CLIENT:-}" ] && [ -r "$ads_file" ]; then
+    while read -r dir srcs; do
+        case "$dir" in
+            script-src) script="$(uniq_words $script $srcs)" ;;
+            connect-src) connect="$(uniq_words $connect $srcs)" ;;
+            img-src) img="$(uniq_words $img $srcs)" ;;
+            frame-src) frame="$(uniq_words $frame $srcs)" ;;
+        esac
+    done < "$ads_file"
+elif [ -n "${PUBLIC_ADSENSE_CLIENT:-}" ]; then
+    echo "security-headers: PUBLIC_ADSENSE_CLIENT set but $ads_file missing; ads origins not allowed" >&2
+fi
+
+policy="default-src 'self'; script-src $script; style-src 'self' 'unsafe-inline'; img-src $img; font-src 'self' data:; connect-src $connect; media-src 'self' https:; frame-src $frame; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'"
 if [ -n "${CSP_REPORT_URI:-}" ]; then
     policy="$policy; report-uri ${CSP_REPORT_URI}"
 fi

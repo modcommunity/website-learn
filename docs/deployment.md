@@ -77,3 +77,24 @@ browser console before going back to `enforce`.
 
 src/lib/security-headers.test.ts checks that every location with its own
 `add_header` repeats all seven lines, and the script's output per mode.
+
+## Ads (Google AdSense)
+
+Off unless `PUBLIC_ADSENSE_CLIENT` (a `ca-pub-<digits>` id) is set at **build**
+time; slots, test mode and consent waiting are the other `PUBLIC_ADSENSE_*`
+vars in `.env.ex`. The logic is `src/lib/ads.ts` over
+`@modcommunity/shared/ads`; placements are inserted by
+`src/lib/remark-ads.mjs` (in-article after paragraph 3, again on long pages;
+`list-row` every 8 cards), `DocsLayout.astro` (end of content; sidebar below
+the first screen on pages of 600+ words) and `Layout.astro` (consent banner,
+config tag, lazy init). The shared deny list keeps `/learn/account/*`,
+`/learn/api/*` and the 404 ad-free, so the advertising page itself carries none.
+
+- `/ads.txt` is built to the container root; the host nginx must forward
+  `/ads.txt` to this container, since crawlers read it only at the host root.
+- With a publisher id, `docker/25-security-headers.sh` adds the AdSense origins
+  from `/etc/learn/ads-csp.txt`, which `scripts/gen-ads-csp.mjs` writes in the
+  build stage (the runtime has no node). The container's `.env` must carry the
+  same `PUBLIC_ADSENSE_CLIENT` as the build.
+- The consent banner uses Consent Mode v2 defaults. Serving EEA/UK traffic needs
+  a Google-certified CMP; set `PUBLIC_ADSENSE_WAIT_FOR_CONSENT=1` until then.

@@ -29,6 +29,10 @@ COPY . .
 # with no .env at all is exactly the production build.
 RUN --mount=type=secret,id=env,target=/app/.env npm run build
 
+# The AdSense CSP origins, from the shared package, for the runtime stage's
+# 25-security-headers.sh (no node there). Used only when the build had ads.
+RUN node scripts/gen-ads-csp.mjs /app/ads-csp.txt
+
 FROM nginx:alpine AS runtime
 ARG INTERNAL_PORT
 
@@ -42,6 +46,8 @@ COPY docker/nginx.conf.template /etc/nginx/templates/default.conf.template
 # at container start); the image's entrypoint runs every executable *.sh in
 # /docker-entrypoint.d before nginx.
 COPY --chmod=755 docker/25-security-headers.sh /docker-entrypoint.d/25-security-headers.sh
+
+COPY --from=build /app/ads-csp.txt /etc/learn/ads-csp.txt
 
 # The image ships a web root with its own index.html (the "Welcome to nginx!"
 # page) and 50x.html in it, and COPY MERGES into a directory rather than

@@ -7,6 +7,7 @@ import {
 } from '@modcommunity/shared'
 import { isDocsPath, mainUrl } from '../../lib/site'
 import { getT } from '../../i18n/t'
+import AdSlot from './AdSlot.astro'
 
 /**
  * The component vocabulary an `.mdx` documentation page can use.
@@ -428,6 +429,8 @@ export const MDX_COMPONENTS = {
     Details,
     Related,
     Badge,
+    // Inserted by src/lib/remark-ads.mjs, never written by authors.
+    AdSlot,
 }
 
 /**

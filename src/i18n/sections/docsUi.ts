@@ -41,6 +41,8 @@ type DocsUi = {
         keyClose: string
     }
     badge: { new: string; updated: string; draft: string }
+    /** Advertising: the slot label and the consent banner (see src/lib/ads.ts). */
+    ads: { label: string; consent: string; accept: string; reject: string; privacy: string }
     code: { copy: string; copied: string; failed: string }
     field: { required: string; optional: string; default: string }
     related: string
@@ -49,6 +51,14 @@ type DocsUi = {
 export const docsUi: Record<LocaleT, DocsUi> = {
     en: {
         brand: 'The Modding Community Docs',
+        ads: {
+            label: 'Advertisement',
+            consent:
+                'We use cookies to show and measure ads. You can accept personalised ads or keep them non-personalised.',
+            accept: 'Accept',
+            reject: 'Reject',
+            privacy: 'Advertising and cookies',
+        },
         home: 'Docs',
         fallback:
             'This page has not been translated yet, so it is shown in English.',
@@ -82,6 +92,14 @@ export const docsUi: Record<LocaleT, DocsUi> = {
 
     es: {
         brand: 'Documentación de The Modding Community',
+        ads: {
+            label: 'Publicidad',
+            consent:
+                'Usamos cookies para mostrar y medir anuncios. Puedes aceptar anuncios personalizados o mantenerlos no personalizados.',
+            accept: 'Aceptar',
+            reject: 'Rechazar',
+            privacy: 'Publicidad y cookies',
+        },
         home: 'Documentación',
         fallback:
             'Esta página aún no está traducida, por lo que se muestra en inglés.',
@@ -119,6 +137,14 @@ export const docsUi: Record<LocaleT, DocsUi> = {
 
     fr: {
         brand: 'Documentation de The Modding Community',
+        ads: {
+            label: 'Publicité',
+            consent:
+                'Nous utilisons des cookies pour afficher et mesurer des publicités. Vous pouvez accepter les publicités personnalisées ou les garder non personnalisées.',
+            accept: 'Accepter',
+            reject: 'Refuser',
+            privacy: 'Publicité et cookies',
+        },
         home: 'Documentation',
         fallback:
             "Cette page n'est pas encore traduite, elle s'affiche donc en anglais.",
@@ -156,6 +182,14 @@ export const docsUi: Record<LocaleT, DocsUi> = {
 
     de: {
         brand: 'Dokumentation von The Modding Community',
+        ads: {
+            label: 'Werbung',
+            consent:
+                'Wir verwenden Cookies, um Werbung anzuzeigen und zu messen. Du kannst personalisierte Werbung akzeptieren oder nicht personalisierte Werbung beibehalten.',
+            accept: 'Akzeptieren',
+            reject: 'Ablehnen',
+            privacy: 'Werbung und Cookies',
+        },
         home: 'Dokumentation',
         fallback:
             'Diese Seite ist noch nicht übersetzt und wird daher auf Englisch angezeigt.',
@@ -193,6 +227,14 @@ export const docsUi: Record<LocaleT, DocsUi> = {
 
     ru: {
         brand: 'Документация The Modding Community',
+        ads: {
+            label: 'Реклама',
+            consent:
+                'Мы используем файлы cookie для показа и измерения рекламы. Вы можете разрешить персонализированную рекламу или оставить неперсонализированную.',
+            accept: 'Принять',
+            reject: 'Отклонить',
+            privacy: 'Реклама и файлы cookie',
+        },
         home: 'Документация',
         fallback:
             'Эта страница ещё не переведена, поэтому показана на английском.',
@@ -234,6 +276,14 @@ export const docsUi: Record<LocaleT, DocsUi> = {
 
     nl: {
         brand: 'Documentatie van The Modding Community',
+        ads: {
+            label: 'Advertentie',
+            consent:
+                'We gebruiken cookies om advertenties te tonen en te meten. Je kunt gepersonaliseerde advertenties accepteren of ze niet-gepersonaliseerd houden.',
+            accept: 'Accepteren',
+            reject: 'Weigeren',
+            privacy: 'Advertenties en cookies',
+        },
         home: 'Documentatie',
         fallback:
             'Deze pagina is nog niet vertaald en wordt daarom in het Engels getoond.',
@@ -275,6 +325,14 @@ export const docsUi: Record<LocaleT, DocsUi> = {
 
     ja: {
         brand: 'The Modding Community ドキュメント',
+        ads: {
+            label: '広告',
+            consent:
+                '広告の表示と効果測定のために Cookie を使用します。パーソナライズ広告を許可するか、非パーソナライズのままにするかを選べます。',
+            accept: '同意する',
+            reject: '拒否する',
+            privacy: '広告と Cookie',
+        },
         home: 'ドキュメント',
         fallback:
             'このページはまだ翻訳されていないため、英語で表示しています。',
@@ -308,6 +366,14 @@ export const docsUi: Record<LocaleT, DocsUi> = {
 
     zh: {
         brand: 'The Modding Community 文档',
+        ads: {
+            label: '广告',
+            consent:
+                '我们使用 Cookie 来展示和衡量广告。你可以接受个性化广告，也可以保持非个性化。',
+            accept: '接受',
+            reject: '拒绝',
+            privacy: '广告与 Cookie',
+        },
         home: '文档',
         fallback: '本页尚未翻译，因此以英文显示。',
         anchor: '链接到本节',
@@ -340,6 +406,14 @@ export const docsUi: Record<LocaleT, DocsUi> = {
 
     pt: {
         brand: 'Documentação da The Modding Community',
+        ads: {
+            label: 'Publicidade',
+            consent:
+                'Usamos cookies para mostrar e medir anúncios. Pode aceitar anúncios personalizados ou mantê-los não personalizados.',
+            accept: 'Aceitar',
+            reject: 'Rejeitar',
+            privacy: 'Publicidade e cookies',
+        },
         home: 'Documentação',
         fallback:
             'Esta página ainda não foi traduzida, por isso é apresentada em inglês.',

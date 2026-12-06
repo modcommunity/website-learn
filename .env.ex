@@ -66,3 +66,12 @@ INTERNAL_PORT=3000
 # enforce (default) = blocking, report = Content-Security-Policy-Report-Only, off = none
 # CSP_MODE=enforce
 # CSP_REPORT_URI=
+
+# ---- Google AdSense — off unless PUBLIC_ADSENSE_CLIENT is a ca-pub-<digits> id.
+# Build-time (the static output inlines them); the same value must be in the
+# container's .env so 25-security-headers.sh allows the ad origins.
+# PUBLIC_ADSENSE_CLIENT=ca-pub-0000000000000000
+# Slot ids by placement: in-article, end-of-content, sidebar, list-row
+# PUBLIC_ADSENSE_SLOTS=in-article=0000000000,end-of-content=0000000001,sidebar=0000000002,list-row=0000000003
+# PUBLIC_ADSENSE_WAIT_FOR_CONSENT=1   # no ad script until a consent choice (EEA/UK)
+# PUBLIC_ADSENSE_TEST=1               # Google test ads

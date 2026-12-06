@@ -5,6 +5,8 @@ import tailwindcss from '@tailwindcss/vite'
 
 import react from '@astrojs/react'
 import mdx from '@astrojs/mdx'
+import { satteri } from '@astrojs/markdown-satteri'
+import { adsPlugin } from './src/lib/remark-ads.mjs'
 
 // https://astro.build/config
 export default defineConfig({
@@ -73,6 +75,9 @@ export default defineConfig({
     },
 
     markdown: {
+        // Ad slots inside doc bodies; inert unless PUBLIC_ADSENSE_CLIENT is set.
+        // Astro 7's Sätteri processor does not run remark plugins; this is its own.
+        processor: satteri({ mdastPlugins: [adsPlugin] }),
         /*
          * Two Shiki themes, not one. The shared <ThemeToggle/> is in this
          * site's header (unlike website-processing, which is dark-only), so a
