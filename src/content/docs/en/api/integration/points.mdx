@@ -1,0 +1,130 @@
+---
+title: App points
+description: A game's own currency — earned from signed events its dedicated servers report, spent only in that game's store.
+navTitle: App points
+order: 61
+keywords:
+  - "app points"
+  - "points"
+  - "currency"
+  - "POINTS_WRITE"
+  - "signed events"
+source:
+  - docs/app-points.md
+---
+
+`APP_POINTS` is a currency belonging to one app. Players earn it from events the
+app's dedicated servers report, spend it only in that app's
+[store](/learn/api/integration/store), and it never converts into anything else.
+A server's own store cannot charge it.
+
+The server says **what happened**; the site decides what it is worth. There is
+no amount field.
+
+## Set it up
+
+1. A site admin turns points on, and the app's earn rules list each event key
+   and its amount. An unlisted key earns nothing.
+2. Each server gets a credential with `POINTS_WRITE`.
+3. Each server registers a public key, so its batches can be verified. The app's
+   owner manages keys under **Dashboard → Apps → Points**, or with
+   `/api/app/v1/apps/<id>/points/keys`. A new key revokes the server's previous
+   one.
+
+<Callout type="warning" title="Enrolment does not grant this">
+The credential a server gets by [enrolling](/learn/api/integration/enrolment)
+has no `POINTS_WRITE` and no key is registered for it. Both are set up by hand.
+</Callout>
+
+## Report events
+
+<Endpoint method="POST" path="/api/integration/v1/points/events" auth="Integration" scope="POINTS_WRITE">
+A signed batch from a dedicated server.
+</Endpoint>
+
+The body is `{batch, sig, ts?, nonce?}`. `batch` is a **string** holding this
+JSON, and `sig` is the base64 signature (Ed25519, or RSA-SHA256 with at least
+2048 bits) over exactly those bytes:
+
+```json
+{
+  "v": 1,
+  "app": 3,
+  "server": 4821,
+  "events": [
+    {
+      "eventId": "r42-kill-7",
+      "eventKey": "kill",
+      "player": "<scoped key>",
+      "at": 1766400000,
+      "count": 1,
+      "meta": { "humans": 6, "vsBot": false }
+    }
+  ]
+}
+```
+
+`eventKey` is 1 to 64 of `a-z0-9._:-`. `count` defaults to 1. Sign the string you
+send; re-serialising it changes the bytes.
+
+The answer is `{ok: true, accepted, duplicate, refused, results}`, one result per
+event:
+
+```json
+{ "eventId": "r42-kill-7", "status": "accepted", "amount": 10, "ledgerId": "…" }
+```
+
+A refused event has `status: "refused"`, a `code` and a `detail`. The codes
+include `unknown_event`, `rule_disabled`, `too_old`, `in_future`, `bot_match`,
+`player_unknown`, `player_excluded`, `overflow` and the `cap_*` family.
+
+<Callout type="info" title="Sending a batch twice is safe">
+Events are unique on app, server and `eventId`. A repeat comes back as
+`duplicate` and pays nothing.
+</Callout>
+
+### Refused batches
+
+The whole request fails with `{ok: false, error, detail}`:
+
+| Status | `error` |
+| --- | --- |
+| `400` | `bad_batch` |
+| `401` | `bad_signature` |
+| `403` | `server_only`, `points_disabled`, `wrong_target`, `no_key`, `not_dedicated`, `excluded`, `pending`, `not_approved` |
+| `404` | `not_found` |
+| `413` | `batch_too_large` |
+| `429` | `rate_limited` |
+
+Retry only a network failure, a `5xx` or a `429`, with the same bytes.
+
+## Limits
+
+Events are refused after a day by default. Caps per event, per player per day,
+per player in total and per server per hour are site settings, unlimited when
+`0`. By default an event with `meta.vsBot` set, or one or no humans, earns
+nothing.
+
+## From Godot
+
+`GSPointsReporter`, in `gs-achievements`, batches, signs and retries for you.
+Signing needs [`gs-cloud`](/learn/godot/addons/gs-cloud).
+
+```gdscript
+var reporter := GSPointsReporter.new()
+add_child(reporter)
+# set `reporter.client` to your GSBackboneClient, then:
+reporter.configure(config)        # GSPointsReporterConfig; test-signs at boot
+reporter.report(player_key, "kill", 1, {"humans": 6, "vsBot": false})
+```
+
+It reads `app_id`, `server_id` and one of `private_key_path` or
+`private_key_pem` (a PEM is refused from the environment or command line), from a
+JSON file, `GS_POINTS_*` or `--points-<key>=`. Unsent events are journalled to
+disk, one queue per server process. A batch refused with any other `4xx` is
+dropped, logged as an error and announced by `batch_dropped`.
+
+<Related>
+- [Store API](/learn/api/integration/store)
+- [Server enrolment](/learn/api/integration/enrolment)
+</Related>

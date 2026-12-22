@@ -1,0 +1,105 @@
+---
+title: Store API
+description: What a player owns and what is for sale, read by a game or its server — signed entitlements, the keys to verify them, and a feed of changes.
+navTitle: Store
+order: 60
+keywords:
+  - "store"
+  - "entitlements"
+  - "purchases"
+  - "loadout"
+  - "STORE_READ"
+source:
+  - docs/api/store-in-game.md
+---
+
+A game server reads what a player owns; it never sells anything. These routes
+need an [integration credential](/learn/api/integration) with `STORE_READ`.
+
+**Base URL:** `https://api.moddingcommunity.com/api/integration/v1`. `player` is
+the [scoped key](/learn/api/authentication) your credential was given, not a
+user id.
+
+<Callout type="warning" title="There is no server purchase route">
+A purchase is made by the player, on the site or with the player's own game
+token. An integration credential can never spend, and no such route is planned.
+</Callout>
+
+## Catalogue
+
+<Endpoint method="GET" path="/api/integration/v1/store/items" auth="Integration" scope="STORE_READ">
+`?player=<key>`. The items on sale now, with whether this player owns each, and
+their points balance.
+</Endpoint>
+
+Each item has `id`, `store` (such as `app:3`), `key`, `name`, `kind`, `price`,
+`currency` and `owned`. `points` is `{enabled, balance, label}`: `balance` is
+`null` while points are off and `0` for a player the site does not know. A
+server credential sees the game's store and its own; where the game requires
+store approval, an unapproved server sees only its own.
+
+## Entitlements
+
+<Endpoint method="GET" path="/api/integration/v1/store/entitlements" auth="Integration" scope="STORE_READ">
+`?player=<key>&include=points,loadout`. What the player owns, also as a signed
+token.
+</Endpoint>
+
+The answer carries `items`, the optional `points` and `loadout`, and `token`,
+`ttl`, `alg` (`Ed25519`), `publicKey`, `kid` and `keys`. The token signs the
+points and loadout too. An unknown `include` word is a `400`; an unknown player
+owns nothing and gets a `200`.
+
+<Callout type="warning" title="Verify the token, not just the JSON">
+Check the signature, that `aud` is **your** credential's scope (see
+[`GET /me`](/learn/api/integration#get-me)), that `sub` is the player you asked
+about and that it has not expired. It lasts about 300 seconds.
+</Callout>
+
+In a Godot game, [`GSLoadoutSiteSource`](/learn/godot/addons/gs-store#the-site-store-in-a-game)
+does all of this.
+
+## Verification keys
+
+<Endpoint method="GET" path="/api/integration/v1/store/keys" auth="None">
+`{keys: [{kid, alg, publicKey, current}]}`, the current key first. Cached for
+300 seconds.
+</Endpoint>
+
+Fetch again when a token names a `kid` you do not have.
+
+## Changes
+
+<Endpoint method="GET" path="/api/integration/v1/store/changes" auth="Integration" scope="STORE_READ">
+`?since=<cursor>` returns the players whose entitlements changed.
+</Endpoint>
+
+The answer is `{ok, cursor, reset, more, players}`. Without `since` it only
+hands you a starting cursor. Poll every few seconds; if `more` is true, call
+again at once. `reset: true` means your cursor is too old (ten minutes by
+default, a site setting) or from the future: re-read every connected player.
+
+## Buying, for a player
+
+These are app API routes, called with the player's own device session or a web
+game token, never with an integration credential.
+
+| Route | |
+| --- | --- |
+| `GET /api/app/v1/store/front?appId=` or `?serverId=` | The storefront, the wallet and what is owned. Sign-in optional. |
+| `POST /api/app/v1/store/purchase` | `{itemId, idemKey, price, currency}`. `201` for a new purchase, `200` for a replay. |
+| `GET /api/app/v1/store/purchases` | History. Device session only. |
+| `GET` and `PUT /api/app/v1/store/loadout` | What is equipped in each slot. Avatar wearables use `/api/app/v1/avatar/wearables`. |
+
+`currency` is `POINTS`, `CREDITS` or `APP_POINTS`, and `price` is what you showed
+the player, so a price that changed under them is refused with `409`.
+
+<Callout type="warning" title="Keep the idempotency key on a failure">
+`idemKey` is 8 to 64 characters of `A-Za-z0-9_-`. After a network error or a
+`5xx`, retry with the **same** key: a new one can charge the player twice.
+</Callout>
+
+<Related>
+- [App points](/learn/api/integration/points)
+- [`gs-store`](/learn/godot/addons/gs-store)
+</Related>

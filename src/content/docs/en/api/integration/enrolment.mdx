@@ -1,0 +1,85 @@
+---
+title: Server enrolment
+description: How a game server gets its own integration credential on first boot, by proving it runs at the address its listing names.
+navTitle: Enrolment
+order: 62
+keywords:
+  - "enrolment"
+  - "enrollment"
+  - "server token"
+  - "tmc_enroll"
+  - "credential"
+source:
+  - dev02:godot/gs-server-deploy/docs/enrollment.md
+---
+
+Enrolment gives a server its [integration](/learn/api/integration) token without
+anyone copying one by hand. The server asks, the site hands it a challenge, the
+server publishes the challenge in its A2S rules, and the site reads it back from
+the address **it already has** for the listing.
+
+## Start
+
+<Endpoint method="POST" path="/api/integration/v1/server/enroll" auth="None">
+`{host?, ports}`, with one to four ports. 10 a minute per address.
+</Endpoint>
+
+The answer is `{enrollment, challenge, rule, server_id, query_address,
+expires_at}`. `rule` is `tmc_enroll`, and it all expires after ten minutes.
+`enrollment` is the secret; the challenge is public and useless without it.
+
+| Status | `error` |
+| --- | --- |
+| `400` | `bad_request`, `no_port` |
+| `403` | `foreign_listing` |
+| `404` | `unknown_server` |
+| `409` | `unclaimed`, `no_address` |
+| `413` | Body over 4096 bytes |
+| `429` | `rate_limited` |
+
+## Complete
+
+Publish `challenge` as the A2S rule named by `rule`, then:
+
+<Endpoint method="POST" path="/api/integration/v1/server/enroll/complete" auth="None">
+`{enrollment}`, the 64 hex characters from the start. 30 a minute.
+</Endpoint>
+
+Success is `{token, scopes, server_id}`. `202` with `{pending: true}` and a
+`code` of `in_progress`, `challenge_not_seen` or `no_answer` means try again.
+`404 unknown_enrollment`, `409 already_completed`, `unclaimed` or `no_address`,
+and `410` (expired) are final.
+
+<Callout type="warning" title="Enrolling again revokes the last token">
+It revokes the previous credential named "Enrolled by the server". Credentials
+you made by hand are left alone, and a token you put in the server's file is
+never replaced.
+</Callout>
+
+## What the token can do
+
+`SERVER_STATS`, `SERVER_USERS`, `USER_LOOKUP`, `AVATAR_READ`, `PARTY_READ`,
+`PARTY_STATE`, `PARTY_SESSION`, `PARTY_STATS`, `STATS_READ`, `STATS_WRITE`,
+`LEADERBOARD_WRITE`, `RATING_READ`, `RATING_WRITE`, `ACHIEVEMENTS_WRITE`,
+`PROFILE_READ`, `PROFILE_WRITE` and `STORE_READ`.
+
+No chat scopes, no `ACHIEVEMENTS_READ` and no `POINTS_WRITE`
+(see [App points](/learn/api/integration/points)). Importing a game's
+achievement or leaderboard definitions needs a game credential, not a server one.
+
+## With the Godot server image
+
+`gs-server-deploy` does all of this at boot (`host/tmc_enroll.gd`). It needs A2S
+on. It waits up to 30 seconds, then carries on and keeps trying in the
+background; a token that arrives late is used for the listing and sign-in at
+once, and for party and avatar reads after the next restart or game change. The
+result is written to `listing.json`, readable only by the server's user.
+
+Set `TMC_ENROLL=off` to turn it off. It runs only on a real server boot, not on
+a self-test.
+
+<Related>
+- [Integration API](/learn/api/integration)
+- [Hosting a server](/learn/godot/hosting)
+- [Reporting from a server](/learn/servers/reporting)
+</Related>
