@@ -36,6 +36,7 @@ The Astro + React static site for The Modding Community's documentation: guides 
 - `search` is a reserved first path segment under `/learn`. ([deployment](docs/deployment.md#sitemap-and-reserved-paths))
 - English is the reference tree: a locale only overlays pages and never adds one; an untranslated page renders English behind a notice. ([authoring](docs/authoring.md#content-lives-in-mdx-not-in-typescript))
 - Page prose is MDX, not TypeScript strings; only the shell's strings live in `src/i18n/sections/`. ([authoring](docs/authoring.md))
+- Islands translate from `window.__I18N__`, one locale per page, which Layout inlines (`src/i18n/client.ts`; the 404 carries all nine): never import `i18n/messages` into client code.
 - Do not import the MDX components in a page; they are in scope. `<Param required>` is tri-state. ([authoring](docs/authoring.md#components-available-in-mdx))
 - Quote numeric `keywords`; put synonyms there, not title words. ([search](docs/search.md#keywords))
 - `hidden` and `badge: draft` keep a page out of the nav, search and sitemap but it still builds. ([authoring](docs/authoring.md#frontmatter))
@@ -49,7 +50,7 @@ The Astro + React static site for The Modding Community's documentation: guides 
 - Icons are `lucide-react` (colour with `text-*`), `react-icons/fa6` only for brand marks. Re-run `shared:local` after any `npm install`. ([shell](docs/shell.md#dependencies))
 - Ads are OFF without `PUBLIC_ADSENSE_CLIENT` (build-time); placements come from `remark-ads.mjs`, `AdSlot.astro` and the layouts, never from page prose; the shared policy keeps account/api/404 ad-free. ([deployment](docs/deployment.md#ads-google-adsense))
 - Third-party source cloned to be read lives in `/extra/external/` (see its README): look there before designing something from scratch; never a dependency.
-- **The docs home and every section index open with `DocsHero` (`helper/DocsHero.astro`), wired in `DocsLayout`**: eyebrow rule, display headline, two-palette backdrop (pale wash in light, deep in dark; same vocabulary as processing and city). Leaf pages keep the plain header.
+- **The docs home and every section index open with `DocsHero` (`helper/DocsHero.astro`), wired in `DocsLayout`**: eyebrow pill, display headline, two-palette backdrop (pale wash in light, deep in dark; same vocabulary as processing and city). Leaf pages keep the plain header.
 
 ## Read before
 

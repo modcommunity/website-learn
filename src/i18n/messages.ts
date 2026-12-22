@@ -361,47 +361,53 @@ const SHELL: Record<LocaleT, DeepPartial<Messages>> = {
 // Filled by iterating LOCALES, so every key is present. Built with a typed
 // accumulator rather than Object.fromEntries, whose `{ [k: string]: … }` return
 // type can't be cast to a Record with required locale keys.
-const BY_LOCALE = {} as Record<LocaleT, Record<string, unknown>>
+// A pure IIFE rather than a top-level loop: the loop is a side effect, which
+// would keep all nine catalogues in the island bundle (see ./t.ts).
+function byLocale(): Record<LocaleT, Record<string, unknown>> {
+    const out = {} as Record<LocaleT, Record<string, unknown>>
 
-for (const loc of LOCALES) {
-    BY_LOCALE[loc] = {
-        ...SHELL[loc],
-        // Header nav labels/descriptions, shared verbatim with website-city.
-        nav: shellNav[loc],
-        /*
-         * Primary-sidebar labels, likewise ported from city. Its own namespace
-         * rather than a merge into the shell strings above: the rail needs ~35
-         * strings, most of which (Overview, My Mods, Live now, …) mean nothing
-         * outside it, and keeping them together is what makes "does this match
-         * city's SIDEBAR_SECTIONS?" answerable by reading one file.
-         */
-        rail: shellSidebar[loc],
-        /*
-         * Footer slogan, copyright, headings and link labels, ported from
-         * city's `locales/<lang>/footer.json`. Its own namespace for the same
-         * reason as `rail`: it mirrors ONE of city's catalogues one-to-one, so
-         * "does this match city's footer?" is a single-file diff. The labels
-         * used to be spread through a generic `common.*` block that no other
-         * surface read, which is how the two footers drifted apart.
-         */
-        footer: shellFooter[loc],
-        /*
-         * The 404 copy. Also its own namespace because 404.astro ships the
-         * whole catalogue to the browser and picks a locale at runtime — the
-         * static build cannot know which language an unmatched URL was meant
-         * to be.
-         */
-        notFound: notFound[loc],
-        /*
-         * The documentation shell's own strings. Its own namespace, like the
-         * three above — but unlike them it mirrors nothing in website-city,
-         * because the docs chrome is a surface only this site has.
-         */
-        docs: docsUi[loc],
-        // The sidebar footer's app switcher, ported from city's nav.json.
-        appSwitcher: appSwitcher[loc],
+    for (const loc of LOCALES) {
+        out[loc] = {
+            ...SHELL[loc],
+            // Header nav labels/descriptions, shared verbatim with website-city.
+            nav: shellNav[loc],
+            /*
+             * Primary-sidebar labels, likewise ported from city. Its own namespace
+             * rather than a merge into the shell strings above: the rail needs ~35
+             * strings, most of which (Overview, My Mods, Live now, …) mean nothing
+             * outside it, and keeping them together is what makes "does this match
+             * city's SIDEBAR_SECTIONS?" answerable by reading one file.
+             */
+            rail: shellSidebar[loc],
+            /*
+             * Footer slogan, copyright, headings and link labels, ported from
+             * city's `locales/<lang>/footer.json`. Its own namespace for the same
+             * reason as `rail`: it mirrors ONE of city's catalogues one-to-one, so
+             * "does this match city's footer?" is a single-file diff. The labels
+             * used to be spread through a generic `common.*` block that no other
+             * surface read, which is how the two footers drifted apart.
+             */
+            footer: shellFooter[loc],
+            /*
+             * The 404 copy. Also its own namespace because 404.astro ships the
+             * whole catalogue to the browser and picks a locale at runtime — the
+             * static build cannot know which language an unmatched URL was meant
+             * to be.
+             */
+            notFound: notFound[loc],
+            /*
+             * The documentation shell's own strings. Its own namespace, like the
+             * three above — but unlike them it mirrors nothing in website-city,
+             * because the docs chrome is a surface only this site has.
+             */
+            docs: docsUi[loc],
+            // The sidebar footer's app switcher, ported from city's nav.json.
+            appSwitcher: appSwitcher[loc],
+        }
     }
+
+    return out
 }
 
 /** Every locale's shell strings plus the docs chrome. */
-export const MESSAGES: Record<LocaleT, Record<string, unknown>> = BY_LOCALE
+export const MESSAGES: Record<LocaleT, Record<string, unknown>> = /* @__PURE__ */ byLocale()

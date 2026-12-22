@@ -6,6 +6,18 @@ import { MESSAGES } from './messages'
 // the prefix into all nine catalogues. `(?!\/)` skips protocol-relative URLs.
 const INTERNAL_HREF = /href="(\/(?!\/)[^"]*)"/g
 
+// The island bundle must not carry nine catalogues: in the browser the strings
+// are the ones Layout inlined for this page (see ./client.ts).
+const FULL_CATALOGUE = import.meta.env.SSR || import.meta.env.MODE === 'test'
+
+declare global {
+    interface Window {
+        __I18N__?: Record<string, unknown>
+        /** Only on the 404, whose locale is not known until it is served. */
+        __I18N_ALL__?: Partial<Record<string, Record<string, unknown>>>
+    }
+}
+
 /** A translate function: dot-path key + optional `{var}` params. */
 export type TFunc = (
     key: string,
@@ -24,12 +36,14 @@ function lookup(obj: unknown, path: string): string | undefined {
 /**
  * Build a translate function for a locale. Missing keys fall back to English, so
  * a partially-translated locale still renders. Works on the server (Astro
- * components) and the client (React islands) — the catalogue is plain data.
+ * components) and the client (React islands).
  */
 export function getT(locale: string | undefined): TFunc {
     const loc = isLocale(locale) ? locale : DEFAULT_LOCALE
-    const dict = MESSAGES[loc]
-    const fallback = MESSAGES[DEFAULT_LOCALE]
+    const dict = FULL_CATALOGUE
+        ? MESSAGES[loc]
+        : (window.__I18N_ALL__?.[loc] ?? window.__I18N__)
+    const fallback = FULL_CATALOGUE ? MESSAGES[DEFAULT_LOCALE] : undefined
 
     return (key, params) => {
         let val = lookup(dict, key) ?? lookup(fallback, key) ?? key

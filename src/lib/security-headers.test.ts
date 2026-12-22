@@ -142,13 +142,13 @@ describe('25-security-headers.sh', () => {
         const adsFile = join(dir, 'ads-csp.txt')
         writeFileSync(adsFile, 'script-src https://pagead2.googlesyndication.com https://*.adtrafficquality.google\nconnect-src https://pagead2.googlesyndication.com\n')
         const off = Run({ ADS_CSP_FILE: adsFile })
-        expect(off.ro).not.toContain('googlesyndication')
+        expect(off.enf).not.toContain('googlesyndication')
         const on = Run({ ADS_CSP_FILE: adsFile, PUBLIC_ADSENSE_CLIENT: 'ca-pub-1234567890123456' })
-        expect(on.ro).toContain("script-src 'self' 'unsafe-inline' https://pagead2.googlesyndication.com https://*.adtrafficquality.google;")
-        expect(on.ro).toContain("connect-src 'self' https://pagead2.googlesyndication.com;")
+        expect(on.enf).toContain("script-src 'self' 'unsafe-inline' https://pagead2.googlesyndication.com https://*.adtrafficquality.google;")
+        expect(on.enf).toContain("connect-src 'self' https://moddingcommunity.com https://pagead2.googlesyndication.com;")
         // A missing generated file is not fatal: the policy simply stays as it was.
         const missing = Run({ ADS_CSP_FILE: join(dir, 'nope.txt'), PUBLIC_ADSENSE_CLIENT: 'ca-pub-1234567890123456' })
-        expect(missing.ro).not.toContain('googlesyndication')
+        expect(missing.enf).not.toContain('googlesyndication')
     })
 
     it('adds report-uri and refuses a quote', () => {
