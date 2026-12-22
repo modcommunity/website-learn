@@ -8,12 +8,38 @@ import mdx from '@astrojs/mdx'
 import { satteri } from '@astrojs/markdown-satteri'
 import { adsPlugin } from './src/lib/remark-ads.mjs'
 
+/*
+ * The addon pages were renamed from `dot-*` to `gs-*`; these keep old links
+ * working in every locale.
+ */
+const RENAMED_ADDONS = `
+    2d achievements audio auth browser chat cloud combat console core
+    economy effects entity friends fx game inventory leaderboard lighting
+    loadout locale log map match matchmaking menu moderation net npc-ai-
+    director npc objective party peer-to-peer physics player-char player-
+    class player-controller player procedural-generation props replay
+    server-query server-security server settings spawn spectate sql stats
+    team timer ui user-avatar user vehicle voice vote weapon
+`
+    .trim()
+    .split(/\s+/)
+const REDIRECTS = Object.fromEntries(
+    ['', '/es', '/fr', '/de', '/ru', '/nl', '/ja', '/zh', '/pt'].flatMap((prefix) =>
+        RENAMED_ADDONS.map((name) => [
+            `${prefix}/learn/godot/addons/dot-${name}`,
+            `${prefix}/learn/godot/addons/gs-${name}`,
+        ]),
+    ),
+)
+
 // https://astro.build/config
 export default defineConfig({
     // Astro's HTML compressor collapses a newline between text and an inline
     // element into nothing rather than a single space, so wrapped markup
     // renders words jammed together. Gzip makes the size difference negligible.
     compressHTML: false,
+
+    redirects: REDIRECTS,
 
     /*
      * The canonical origin, used for the sitemap and for absolute URLs in the
