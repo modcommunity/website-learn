@@ -1,0 +1,115 @@
+---
+title: gs-player-class
+description: Classes as a bounded document a server can check without loading content — health, armour, movement multipliers, per-team limits and entitlements, with refusals that say why. A class change lands on the next spawn.
+navTitle: gs-player-class
+order: 50
+badge: new
+keywords:
+  - "class"
+  - "classes"
+  - "loadout"
+  - "armour"
+  - "armor"
+  - "limits"
+  - "entitlement"
+  - "team shooter"
+  - "respawn"
+source:
+  - dev02:godot/gs-player-class/README.md
+---
+
+`gs-player-class` describes what a player *is* — health, armour, movement
+multipliers, ability and loadout ids, team restrictions and limits — as a
+document a dedicated server can validate without loading a mesh, an animation
+set or a weapon.
+
+Requires `gs-core` and `gs-player`.
+
+## Usage
+
+```gdscript
+var classes := GSPlayerClassManager.new()
+classes.catalogue = GSPlayerClassCatalogue.team_shooter()
+classes.rules     = GSPlayerClassRules.standard()
+classes.team_fn   = func(key): return teams.team_of(key)
+classes.alive_fn  = func(key): return roster.get_record(key).alive
+add_child(classes)
+classes.setup()
+
+var res := classes.request("ada", &"sniper")
+if not res.ok:
+    hud.say(res.error.message)   # "Your side already has 2 Sniper."
+```
+
+## A change lands on the next spawn
+
+Changing class while somebody is shooting at you changes your health, your speed
+and your weapons mid-fight. A request is recorded instead, and the next spawn
+honours it:
+
+```gdscript
+classes.request("ada", &"medic")     # accepted, but not yet
+classes.pending_of("ada")            # &"medic"
+classes.class_of("ada")              # still &"assault"
+
+var spawning_as := classes.apply_pending("ada")   # on spawn: &"medic"
+```
+
+A player who is already dead gets the change immediately — there is nothing to
+exploit, and making them wait for a second death is confusing.
+
+## What is in it
+
+| | |
+| --- | --- |
+| `GSPlayerClassDef` | One class: health, armour and its absorption, movement multipliers, mass, content ids, abilities, team restrictions, limits, entitlement. |
+| `GSPlayerClassCatalogue` | The set. Three presets: `single`, `team_shooter` (six classes tuned as relations) and `asymmetric`. |
+| `GSPlayerClassRules` | When a choice may be made and when it lands. Four presets, and a `GSConfig`. |
+| `GSPlayerClassManager` | Current class, pending class, limits, entitlements, and a mirror for clients. |
+| `GSPlayerClassApply` | Writes a class's numbers onto what uses them — `to_health(def, health)`, `to_movement(def, tunables)`, `knockback_scale(def)` — duck-typed, so neither gs-combat nor gs-player-controller is named. Before it, the manager decided who was what and the numbers on the document reached nothing. |
+
+`single()` exists so a game with no classes still has one: modelling it as *no
+catalogue* makes every consumer branch on whether classes exist.
+
+## Everything is a number or an id
+
+A class **names** its loadout, model, animation set and abilities; it does not
+contain them. Resolution happens on a client, through a catalogue, through
+[gs-cloud](/learn/godot/addons/gs-cloud). The addon's self-test loads no
+content, which is the check on that promise.
+
+## Refusals say why
+
+Every entry point returns a `GSResult`, because each refusal has a sentence a
+player needs to read.
+
+| | |
+| --- | --- |
+| `limit_per_team` | "Your side already has 2 Sniper." |
+| `teams` | "Breacher is not available to your side." |
+| `requires_entitlement` | "You do not have Heavy." The check itself is the game's — an addon that decided entitlement would be one a client could patch. |
+| `allow_midround_change` | "Classes are locked once the round has started." |
+
+`options_for(key)` returns every class with `available`, `why`, `taken` and
+`limit` — the difference between a greyed-out button and a greyed-out button
+with a tooltip.
+
+## The armour arithmetic
+
+```gdscript
+var hit := def.absorb(50.0, current_armour)
+health -= hit["health_damage"]
+armour  = hit["armour_left"]
+```
+
+It lives here rather than in [gs-combat](/learn/godot/addons/gs-combat)
+because the numbers that decide it are here, and a game doing the arithmetic
+itself is a game where the class screen and the damage model disagree about what
+150 armour means.
+
+<Related>
+- [gs-player](/learn/godot/addons/gs-player) · [gs-player-char](/learn/godot/addons/gs-player-char)
+- [gs-loadout](/learn/godot/addons/gs-loadout) — what you take in
+- [gs-team](/learn/godot/addons/gs-team) — the sides a limit counts against
+- [gs-combat](/learn/godot/addons/gs-combat) — what the armour is spent on
+</Related>

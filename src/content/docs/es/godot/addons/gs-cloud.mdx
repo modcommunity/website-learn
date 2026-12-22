@@ -1,0 +1,215 @@
+---
+title: gs-cloud
+description: Entrega de contenido en tiempo de ejecución para Godot — manifiestos firmados, una caché direccionada por contenido, descargas paralelas reanudables y montaje con espacio de nombres por versión, también en el navegador.
+navTitle: gs-cloud
+order: 130
+badge: updated
+keywords:
+  - "CDN"
+  - "descarga"
+  - "manifiesto"
+  - "pck"
+  - "paquete de recursos"
+  - "montar"
+  - "caché"
+  - "firma"
+  - "DLC"
+  - "parches"
+  - "requires.json"
+  - "api level"
+  - "namespace"
+  - "uid"
+  - "_imported"
+source:
+  - dev02:godot/gs-cloud/README.md
+  - dev02:godot/gs-cloud/CLAUDE.md
+  - dev02:godot/gs-cloud/docs/sources.md
+  - dev02:godot/gs-cloud/docs/publishing.md
+  - dev02:godot/gs-cloud/docs/client.md
+  - dev02:godot/gs-cloud/docs/trust.md
+---
+
+Un servidor entrega a un cliente un manifiesto; el cliente descarga lo que le
+falta, lo verifica y lo monta — en Windows, macOS, Linux, Android, iOS y en el
+navegador.
+
+```gdscript
+var cloud := GSCloudClient.new()
+add_child(cloud)
+
+cloud.config = GSCloudConfig.new()
+cloud.config.trusted_keys = {"default": PUBLIC_KEY_PEM}
+await cloud.start()
+
+cloud.phase_changed.connect(func(_p, text): status_label.text = text)
+cloud.progress_changed.connect(func(p): bar.value = p.fraction * 100.0)
+
+var res := await cloud.acquire("https://cdn.example.com/dm_arena/manifest.json")
+if res.ok:
+    get_tree().change_scene_to_file(res.value)
+```
+
+Publicar es una CLI sin interfaz que produce un **directorio estático** — un
+`manifest.json` más un árbol `objects/` — que cualquier servidor web o CDN sirve
+sin configuración:
+
+```bash
+godot --headless --path . --script addons/gs_cloud/publish/gs_cloud_cli.gd -- \
+    keygen --private keys/content.key --public keys/content.pub
+
+godot --headless --path . --script addons/gs_cloud/publish/gs_cloud_cli.gd -- \
+    publish --source content/dm_arena --out dist/dm_arena \
+    --id dm_arena --version 1.2.0 --entry arena.tscn --key keys/content.key
+```
+
+El archivo fuente de un recurso importado (el `.glb` o `.png` detrás de la salida importada) se deja fuera de un pack por defecto, porque el pack ya incluye la salida; `--with-sources` lo vuelve a incluir. Un archivo que no está bajo la fuente, por ejemplo uno que deriva un paso de compilación, entra mediante `GSCloudPublisher.extra_files` (ruta del pack a archivo) en lugar de escribirse en el checkout de otra persona.
+
+## Las dos restricciones que lo moldearon todo
+
+**Godot no puede desmontar un paquete de recursos.** Ni despacio ni con un
+truco: la API no existe. Por eso cada conjunto de contenido recibe su propia ruta
+versionada, `res://<root>/<content_id>/<version>/`, y nunca hay que reemplazar
+nada. «Descargar» significa soltar referencias, no recuperar la tabla de
+archivos. Ese único hecho es lo que hace que cambiar de juego en tiempo de
+ejecución funcione siquiera.
+
+**El contenido sin firmar es ejecución remota de código.** Un paquete de Godot
+puede contener scripts, así que un manifiesto decide qué se ejecuta.
+`require_signed_manifests` viene activado y la configuración se niega a validar
+sin una clave de confianza. Puedes desactivarlo para una red local o un servidor
+propio; avisará cada vez.
+
+## Qué hace
+
+- **Caché direccionada por contenido.** Los archivos se guardan bajo su SHA-256,
+  así que dos juegos que comparten un recurso lo descargan una vez y republicar
+  solo vuelve a descargar lo que cambió.
+- **Descargas paralelas reanudables.** Conmutación entre réplicas, reanudación
+  por rangos HTTP, un cortacircuitos por fuente, limitación de ancho de banda, y
+  progreso y estimación honestos.
+- **Tres fuentes.** HTTP/CDN, un directorio local (desarrollo, red local,
+  contenido incluido) y en banda por la conexión del juego para un servidor sin
+  hosting web.
+- **Conciencia de cuota.** Estimaciones de almacenamiento del navegador, techos
+  para móvil, y desalojo del menos usado recientemente que nunca desaloja
+  contenido en uso.
+
+## Qué comprueba el montaje
+
+Entre la descarga y el montaje, un paquete se somete a cuatro reglas que nacieron
+cada una de un fallo que alguien midió:
+
+- **Su `requires.json` se lee primero.** Los scripts de un paquete se compilan
+  contra los complementos del anfitrión, así que uno que necesitaba un
+  complemento más nuevo fallaba al analizarse a mitad de la carga. Ahora se
+  rechaza antes de cargar ningún script, con *«This game needs gs-net API level
+  3 or newer; this build has level 2.»* — mira los
+  [niveles de API de los complementos](/learn/godot/addons/gs-core#addon-api-levels-gsaddonapi).
+  `host_role` nombra el lado.
+- **Un id de contenido puede nombrar a su dueño: `<owner>/<name>`.** `/` no
+  puede aparecer en ninguna de las dos mitades, así que una clave con ámbito
+  `alice/*` es exacta — un `alice_bob` aplanado no distinguiría `alice` +
+  `bob_x` de `alice_bob` + `x`. Cada segmento debe ser un slug; un id sin dueño,
+  que es lo que tiene todo paquete propio, sigue validando.
+- **Un id no puede significar dos cosas.** Un segundo manifiesto para el mismo
+  `content_id@version` de un editor distinto se rechaza con `CODE_CONFLICT` en
+  lugar de entregarle el montaje del primero — un paquete puede contener
+  scripts, y «el del primero» es código de otra persona. Un manifiesto igual
+  releído de la red sigue siendo una operación nula barata.
+- **Un paquete montado registra sus propios uids, y no puede tomar los de nadie
+  más.** Un recurso importado (un `.glb`, un `.png`) se refiere a sus vecinos por
+  UID, que no sobrevive a montarse en otro sitio; el montador apunta cada UID a
+  la copia montada. Un UID que el anfitrión ya posee se rechaza y se informa, o
+  cada `load("uid://…")` de la compilación podría redirigirse a contenido
+  descargado.
+
+<Callout type="warning" title="Las salidas importadas se publican bajo `_imported/`, nunca bajo `.godot/`">
+Un paquete publicado lleva las salidas importadas del motor, y antes estaban en
+su ruta real, `.godot/imported/`. Linux las lee perfectamente; **una exportación
+web no puede**, y todo el juego se negaba a arrancar en el navegador. Ahora las
+salidas se publican bajo `_imported/`, con cada marcador `.import` reescrito para
+nombrar dónde quedó la salida. Si no, el arte que falta en un paquete montado
+solo aparece como avisos — el paquete verifica, se monta y carga con sus
+texturas ausentes.
+</Callout>
+
+## Provides, etiquetas de sesión y el Workshop
+
+Un pack puede declarar qué aporta. Un `provides.json` en la raíz de su fuente (tipos como mapas, armas, props, NPC, sonidos y scripts, cada uno con entradas y, opcionalmente, los juegos a los que va dirigido) lo valida el publicador y lo firma en el manifiesto como `provides`. Cuando se monta un pack así, el cliente registra sus entradas en `GSContentIndex` (en `gs-core`), y así un menú de mapas o de aparición encuentra el contenido entregado sin nombrar nunca una ruta de pack. Un pack de juego declara un bloque `accepts` con los tipos que admite; un juego sin él no admite suscripciones.
+
+El publicador también fija `runs_code` en `provides`, calculado por `GSCloudScriptScan` a partir de los archivos y no tomado del autor. Tómalo como una etiqueta para packs honestos, no como un sandbox.
+
+Cada pack del índice lleva las sesiones para las que se montó, `solo` u `online`, y solo las entradas de la sesión actual son visibles. `GSCloudClient.session_tag` (por defecto `online`) etiqueta lo que montan `ensure()` y `acquire()`, y `ensure_for_session(content_id, version, session, source, options)` pasa la etiqueta y las opciones de montaje de forma explícita. Un montaje de suscripción usa `uid_policy = "add_only"`, de modo que un pack descargado nunca puede reapuntar un UID que el juego ya posee, y un overlay `addon` procedente de una suscripción se rechaza como `CODE_FORBIDDEN`.
+
+`GSCloudWorkshop` (nombre de registro `gs_workshop`) es el cliente de sincronización del juego en solitario: pide al sitio los packs a los que el jugador está suscrito, los descarga y los monta para un inicio en solitario, y nunca se ejecuta en una sesión online. Si se montó un pack que ejecuta código, unirse a un servidor online reinicia primero el proceso, porque los scripts residentes no se pueden descargar. Su `GSCloudWorkshopConfig` fija, entre otras, `workshop_script_packs` (`never`, `approved` o `any`; por defecto `approved`), `workshop_metered` (`ask`, `allow`, `never`) y `workshop_key_ids`, las claves de firma que debe llevar una suscripción, deliberadamente distintas de las que se aceptan para el contenido de un servidor. El host aporta `token_fn` para el bearer del jugador con sesión iniciada y `ask_fn` para la pregunta «¿descargar N MB?».
+
+## Por dónde se engancha un juego
+
+<Params>
+  <Param name="Subclase de GSCloudSource">
+    `source_name()`, `is_supported()`, `can_serve(manifest)`, `fetch(...)`. Vienen
+    tres — `GSCloudSourceHttp`, `GSCloudSourceLocal`, `GSCloudSourceNetchan` —
+    y la cuarta es tuya: un torrent, un CDN específico de plataforma, un
+    generador de URLs firmadas de S3.
+
+    Un `fetch` **debe** escribir en `GSCloudStore.partial_path` para el hash del
+    archivo, reanudar desde `partial_size` cuando pueda, y terminar por
+    `commit_partial`. Ese es el único sitio donde se verifica el hash, y escribir
+    directamente en el directorio de objetos es exactamente cómo se acaba
+    montando contenido sin verificar.
+  </Param>
+  <Param name="can_serve() frente a is_supported()">
+    La distinción se gana su sitio. Una fuente puede estar perfectamente sana y
+    aun así no tener forma de alcanzar *este* manifiesto — una fuente HTTP sin
+    `base_urls` frente a un manifiesto sin réplicas. Devolver un fallo desde
+    `can_serve` significa «sáltame para este manifiesto, y esta es la razón», y
+    **no** cuenta contra el cortacircuitos.
+  </Param>
+  <Param name="priority" type="int">
+    En todas las fuentes. El número más bajo va primero; el respaldo en banda
+    queda deliberadamente el último.
+  </Param>
+  <Param name="GSCloudConfig">
+    `trusted_keys`, `require_signed_manifests`, `cache_bytes`,
+    `mobile_cache_bytes`, `web_quota_fraction`, `parallel_downloads`,
+    `max_attempts_per_file`, `throttle_bytes_per_sec`, `file_timeout_sec`, `cache_dir`,
+    `verify_before_mount`, `verify_cache_on_start`, `resume_downloads`,
+    `enforce_mount_prefix`. Por capas como cualquier `GSConfig`.
+  </Param>
+  <Param name="manifest_url_template / manifest_url_fallbacks" type="GSCloudClient">
+    Dónde se pide un manifiesto, a partir de una URL base, un id y una versión. El valor por defecto es `{base}/{id}/{version}/manifest.json`, que es lo que publica el sitio; `manifest_url_fallbacks` lista otras formas que se prueban después, por base, porque un mismo origen puede contener paquetes publicados con dos disposiciones y republicarlos todos no es una condición previa para arrancar.
+  </Param>
+  <Param name="Señales">
+    En `GSCloudClient`: `phase_changed`, `progress_changed`, `content_ready`, `content_released`, `failed`. El detalle por archivo está en el descargador: `file_finished`, `sync_finished`.
+  </Param>
+</Params>
+
+## La interfaz de contenido que esperan otros complementos
+
+Registra un `GSCloudClient` y se publica bajo `gs_cloud_client`. El cargador de
+`gs-map` y el cambio de juego de `gs-server` llegan a él por ese nombre y
+llaman a:
+
+```gdscript
+ensure(content_id: StringName, version: String = "", groups := PackedStringArray(), manifest_url := "") -> GSResult
+is_mounted(content_id: StringName, version: String = "") -> bool
+```
+
+La mayoría de los complementos llegan a ellas a través de `GSContent` en
+[`gs-core`](/learn/godot/addons/gs-core#downloadable-content-gscontent), el
+llamador compartido — que es la razón de que las partes de avatar, los props, los
+NPC, los vehículos y los objetos que nombran contenido ahora lo descarguen de
+verdad.
+
+<Callout type="warning" title="Un cliente de contenido ausente es una configuración legítima">
+Todos los sitios que lo usan tratan «no hay `gs_cloud_client`» como «este
+despliegue incluye su contenido en la compilación» — lo cual es una elección legítima para tu propio juego, y por tanto indistinguible de un cliente que no llegó a
+registrarse. El despliegue propio de TMC no incluye ningún contenido en su compilación: cada juego, cada mapa importado y el vestíbulo es un paquete que este complemento descarga. Cuando un mapa o un juego entregado no hace nada en silencio, mira
+primero el registro.
+</Callout>
+
+<Related>
+- [`gs-map`](/learn/godot/addons/gs-map) — mapas como contenido
+- [`gs-server`](/learn/godot/addons/gs-server) — cambiar de juego con jugadores dentro
+- [Convenciones](/learn/godot/conventions#the-browser-decides-half-of-this)
+</Related>

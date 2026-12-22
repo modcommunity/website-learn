@@ -1,0 +1,210 @@
+---
+title: gs-cloud
+description: Contentlevering tijdens het draaien voor Godot — ondertekende manifesten, een op inhoud geadresseerde cache, hervatbare parallelle downloads en aankoppelen onder een naamruimte per versie, ook in de browser.
+navTitle: gs-cloud
+order: 130
+badge: updated
+keywords:
+  - "CDN"
+  - "download"
+  - "manifest"
+  - "pck"
+  - "resourcepakket"
+  - "aankoppelen"
+  - "cache"
+  - "handtekening"
+  - "DLC"
+  - "patchen"
+  - "requires.json"
+  - "api level"
+  - "namespace"
+  - "uid"
+  - "_imported"
+source:
+  - dev02:godot/gs-cloud/README.md
+  - dev02:godot/gs-cloud/CLAUDE.md
+  - dev02:godot/gs-cloud/docs/sources.md
+  - dev02:godot/gs-cloud/docs/publishing.md
+  - dev02:godot/gs-cloud/docs/client.md
+  - dev02:godot/gs-cloud/docs/trust.md
+---
+
+Een server geeft een client een manifest; de client downloadt wat hij mist,
+verifieert het en koppelt het aan — op Windows, macOS, Linux, Android, iOS en in
+de browser.
+
+```gdscript
+var cloud := GSCloudClient.new()
+add_child(cloud)
+
+cloud.config = GSCloudConfig.new()
+cloud.config.trusted_keys = {"default": PUBLIC_KEY_PEM}
+await cloud.start()
+
+cloud.phase_changed.connect(func(_p, text): status_label.text = text)
+cloud.progress_changed.connect(func(p): bar.value = p.fraction * 100.0)
+
+var res := await cloud.acquire("https://cdn.example.com/dm_arena/manifest.json")
+if res.ok:
+    get_tree().change_scene_to_file(res.value)
+```
+
+Publiceren gaat via een headless CLI die een **statische map** oplevert — een
+`manifest.json` plus een `objects/`-boom — die elke webserver of CDN zonder
+configuratie serveert:
+
+```bash
+godot --headless --path . --script addons/gs_cloud/publish/gs_cloud_cli.gd -- \
+    keygen --private keys/content.key --public keys/content.pub
+
+godot --headless --path . --script addons/gs_cloud/publish/gs_cloud_cli.gd -- \
+    publish --source content/dm_arena --out dist/dm_arena \
+    --id dm_arena --version 1.2.0 --entry arena.tscn --key keys/content.key
+```
+
+Het bronbestand van een geïmporteerde asset (de `.glb` of `.png` achter de geïmporteerde uitvoer) blijft standaard buiten een pack, omdat het pack de uitvoer al bevat; `--with-sources` neemt het weer mee. Een bestand dat niet onder de bron staat, bijvoorbeeld een door een buildstap afgeleid bestand, gaat via `GSCloudPublisher.extra_files` (packpad naar bestand) in plaats van in andermans checkout te worden geschreven.
+
+## De twee beperkingen die alles hebben gevormd
+
+**Godot kan een resourcepakket niet afkoppelen.** Niet langzaam, niet met een
+truc — de API bestaat niet. Daarom krijgt elke contentset zijn eigen
+geversioneerde pad, `res://<root>/<content_id>/<version>/`, en hoeft er nooit iets
+vervangen te worden. "Ontladen" betekent verwijzingen loslaten, niet de
+bestandstabel terugwinnen. Dat ene feit is waarom het wisselen van game tijdens
+het draaien überhaupt werkt.
+
+**Niet-ondertekende content is remote code execution.** Een Godot-pakket kan
+scripts bevatten, dus een manifest bepaalt wat er wordt uitgevoerd.
+`require_signed_manifests` staat standaard aan en de configuratie weigert te
+valideren zonder vertrouwde sleutel. Je kunt het uitzetten voor een LAN of een
+eigen server; hij waarschuwt elke keer.
+
+## Wat het doet
+
+- **Op inhoud geadresseerde cache.** Bestanden staan onder hun SHA-256, dus twee
+  games die een asset delen downloaden het één keer, en opnieuw publiceren haalt
+  alleen op wat veranderd is.
+- **Hervatbare parallelle downloads.** Omschakelen tussen mirrors, hervatten via
+  HTTP-ranges, een circuit breaker per bron, bandbreedtebeperking, en eerlijke
+  voortgang en resttijd.
+- **Drie bronnen.** HTTP/CDN, een lokale map (ontwikkeling, LAN, meegeleverde
+  content), en in-band via de gameverbinding voor een server zonder webhosting.
+- **Quotabewustzijn.** Opslagschattingen van de browser, mobiele plafonds, en
+  least-recently-used-verdringing die nooit content verdringt die in gebruik is.
+
+## Wat het aankoppelen controleert
+
+Tussen download en aankoppelen wordt een pakket aan vier regels gehouden, die elk
+voortkwamen uit een mislukking die iemand heeft gemeten:
+
+- **Zijn `requires.json` wordt eerst gelezen.** De scripts van een pakket
+  compileren tegen de add-ons van de host, dus een pakket dat een nieuwere add-on
+  nodig had, kon halverwege het laden niet parsen. Nu wordt het geweigerd voordat
+  er een script laadt, met *"Deze game heeft gs-net API-niveau 3 of nieuwer nodig;
+  deze build heeft niveau 2."* — zie
+  [add-on-API-niveaus](/learn/godot/addons/gs-core#addon-api-levels-gsaddonapi).
+  `host_role` noemt de kant.
+- **Een content-id mag zijn eigenaar noemen: `<owner>/<name>`.** `/` kan in geen
+  van beide helften voorkomen, dus een sleutel met bereik `alice/*` is exact — een
+  platgeslagen `alice_bob` kon `alice` + `bob_x` niet onderscheiden van
+  `alice_bob` + `x`. Elk segment moet een slug zijn; een kaal id, wat elk
+  first-partypakket is, valideert nog steeds.
+- **Eén id kan geen twee dingen betekenen.** Een tweede manifest voor dezelfde
+  `content_id@version` van een andere uitgever wordt geweigerd met
+  `CODE_CONFLICT` in plaats van de aankoppeling van het eerste te krijgen — een
+  pakket kan scripts bevatten, en "die van het eerste" is andermans code. Een
+  gelijk manifest dat opnieuw van de lijn wordt gelezen, blijft een goedkope no-op.
+- **Een aangekoppeld pakket registreert zijn eigen uid's, en mag die van niemand
+  anders overnemen.** Een geïmporteerde asset (een `.glb`, een `.png`) verwijst
+  per UID naar zijn buren, en dat overleeft het elders aankoppelen niet; de
+  aankoppelaar laat elke UID naar de aangekoppelde kopie wijzen. Een UID die de
+  host al heeft, wordt geweigerd en gemeld, anders zou elke `load("uid://…")` in de
+  build naar gedownloade content kunnen worden omgeleid.
+
+<Callout type="warning" title="Geïmporteerde uitvoer wordt onder `_imported/` geleverd, nooit onder `.godot/`">
+Een gepubliceerd pakket bevat de geïmporteerde uitvoer van de engine, en die
+stond vroeger op zijn echte pad, `.godot/imported/`. Linux leest dat probleemloos
+terug; **een webexport kan het niet**, en de hele game weigerde in de browser te
+starten. Uitvoer wordt nu onder `_imported/` geleverd, met elke `.import`-markering
+herschreven zodat hij noemt waar de uitvoer terecht is gekomen. Ontbrekende art in
+een aangekoppeld pakket verschijnt anders alleen als waarschuwingen — het pakket
+verifieert, koppelt aan en laadt zonder zijn texturen.
+</Callout>
+
+## Provides, sessietags en de Workshop
+
+Een pack kan zeggen wat het bijdraagt. Een `provides.json` in de root van de bron (soorten zoals kaarten, wapens, props, NPC's, geluiden en scripts, elk met items en eventueel de games waarvoor het bedoeld is) wordt door de publisher gevalideerd en als `provides` in het manifest ondertekend. Wordt zo'n pack aangekoppeld, dan registreert de client de items in `GSContentIndex` (in `gs-core`); zo vindt een kaart- of spawnmenu geleverde inhoud zonder ooit een packpad te noemen. Een gamepack declareert een `accepts`-blok met de soorten die het accepteert; een game zonder dat blok accepteert geen abonnementen.
+
+De publisher zet ook `runs_code` in `provides`, berekend door `GSCloudScriptScan` uit de bestanden en niet van de auteur overgenomen. Zie het als een label voor eerlijke packs, niet als sandbox.
+
+Elk pack in de index draagt de sessies waarvoor het is aangekoppeld, `solo` of `online`, en alleen items van de huidige sessie zijn zichtbaar. `GSCloudClient.session_tag` (standaard `online`) tagt wat `ensure()` en `acquire()` aankoppelen, en `ensure_for_session(content_id, version, session, source, options)` geeft tag en koppelopties expliciet mee. Een abonnementskoppeling gebruikt `uid_policy = "add_only"`, zodat een gedownload pack nooit een UID kan omleggen die de game al heeft, en een `addon`-overlay uit een abonnement wordt geweigerd als `CODE_FORBIDDEN`.
+
+`GSCloudWorkshop` (registernaam `gs_workshop`) is de synchronisatieclient voor solospel: hij vraagt de site naar de packs waarop de speler is geabonneerd, downloadt en koppelt ze voor een solostart aan en draait nooit voor een onlinesessie. Is er een pack aangekoppeld dat code uitvoert, dan herstart het deelnemen aan een onlineserver eerst het proces, omdat resident scripts zich niet laten ontladen. Zijn `GSCloudWorkshopConfig` stelt onder meer `workshop_script_packs` (`never`, `approved` of `any`; standaard `approved`), `workshop_metered` (`ask`, `allow`, `never`) en `workshop_key_ids` in, de ondertekeningssleutels die een abonnement moet dragen en die bewust los staan van de sleutels die voor serverinhoud worden vertrouwd. De host levert `token_fn` voor de bearer van de ingelogde speler en `ask_fn` voor de vraag „N MB downloaden?”.
+
+## Waar een game aansluit
+
+<Params>
+  <Param name="Subklasse van GSCloudSource">
+    `source_name()`, `is_supported()`, `can_serve(manifest)`, `fetch(...)`. Er
+    worden er drie meegeleverd — `GSCloudSourceHttp`, `GSCloudSourceLocal`,
+    `GSCloudSourceNetchan` — en de vierde is van jou: een torrent, een
+    platformspecifiek CDN, een generator van ondertekende S3-URL's.
+
+    Een `fetch` **moet** naar `GSCloudStore.partial_path` voor de hash van het
+    bestand schrijven, waar mogelijk hervatten vanaf `partial_size`, en afronden
+    via `commit_partial`. Dat is de enige plek waar de hash wordt geverifieerd, en
+    direct in de objectenmap schrijven is precies hoe ongeverifieerde content
+    aangekoppeld raakt.
+  </Param>
+  <Param name="can_serve() tegenover is_supported()">
+    Het onderscheid verdient zijn plek. Een bron kan volstrekt gezond zijn en toch
+    geen manier hebben om *dit* manifest te bereiken — een HTTP-bron zonder
+    `base_urls` tegenover een manifest zonder mirrors. Een mislukking teruggeven
+    uit `can_serve` betekent "sla me over voor dit manifest, en dit is waarom", en
+    telt **niet** mee voor de circuit breaker.
+  </Param>
+  <Param name="priority" type="int">
+    Op elke bron. Lager gaat eerst; de in-band terugval staat bewust achteraan.
+  </Param>
+  <Param name="GSCloudConfig">
+    `trusted_keys`, `require_signed_manifests`, `cache_bytes`,
+    `mobile_cache_bytes`, `web_quota_fraction`, `parallel_downloads`,
+    `max_attempts_per_file`, `throttle_bytes_per_sec`, `file_timeout_sec`, `cache_dir`,
+    `verify_before_mount`, `verify_cache_on_start`, `resume_downloads`, `enforce_mount_prefix`. Gelaagd zoals elke `GSConfig`.
+  </Param>
+  <Param name="manifest_url_template / manifest_url_fallbacks" type="GSCloudClient">
+    Waar een manifest wordt opgevraagd, vanuit een basis-URL, een id en een versie. De standaard is `{base}/{id}/{version}/manifest.json`, wat de site publiceert; `manifest_url_fallbacks` noemt andere vormen die daarna per basis worden geprobeerd, omdat één bron pakketten kan bevatten die onder twee indelingen zijn gepubliceerd en ze allemaal opnieuw publiceren geen voorwaarde is om te kunnen starten.
+  </Param>
+  <Param name="Signalen">
+    Op `GSCloudClient`: `phase_changed`, `progress_changed`, `content_ready`, `content_released`, `failed`. Detail per bestand zit op de downloader: `file_finished`, `sync_finished`.
+  </Param>
+</Params>
+
+## De contentinterface die andere add-ons verwachten
+
+Registreer een `GSCloudClient` en hij publiceert zichzelf onder
+`gs_cloud_client`. De lader van `gs-map` en de gamewissel van `gs-server`
+bereiken hem via die naam en roepen aan:
+
+```gdscript
+ensure(content_id: StringName, version: String = "", groups := PackedStringArray(), manifest_url := "") -> GSResult
+is_mounted(content_id: StringName, version: String = "") -> bool
+```
+
+De meeste add-ons bereiken ze via `GSContent` in
+[`gs-core`](/learn/godot/addons/gs-core#downloadable-content-gscontent), de
+ene gedeelde aanroeper — waardoor avatar-onderdelen, props, NPC's, voertuigen en
+items die content noemen die nu ook echt ophalen.
+
+<Callout type="warning" title="Een afwezige cloudclient is een legitieme configuratie">
+Elke aanroepplek behandelt "geen `gs_cloud_client`" als "deze uitrol levert zijn
+content mee in de build" — wat een legitieme keuze is voor je eigen game, en dus niet
+te onderscheiden is van een client die zich niet heeft geregistreerd. De eigen uitrol van TMC levert helemaal geen content mee in zijn build: elke game, elke geïmporteerde map en de lobby is een pakket dat deze add-on ophaalt. Als een
+geleverde map of game stilletjes niets doet, kijk dan eerst in de registry.
+</Callout>
+
+<Related>
+- [`gs-map`](/learn/godot/addons/gs-map) — maps als content
+- [`gs-server`](/learn/godot/addons/gs-server) — van game wisselen met spelers erop
+- [Conventies](/learn/godot/conventions#the-browser-decides-half-of-this)
+</Related>

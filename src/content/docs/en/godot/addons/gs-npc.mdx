@@ -1,0 +1,135 @@
+---
+title: gs-npc
+description: What an NPC is — a catalogue checkable without loading a scene, a population budget, perception that commits to a target, and navigation generated from the constants a code-built map was drawn from.
+navTitle: gs-npc
+order: 320
+badge: new
+keywords:
+  - "npc"
+  - "ai"
+  - "bots"
+  - "navigation"
+  - "navmesh"
+  - "pathfinding"
+  - "perception"
+  - "cover"
+  - "population"
+source:
+  - dev02:godot/gs-npc/README.md
+---
+
+`gs-npc` is the NPC layer: a catalogue of definitions, a spawner with a
+population budget and a per-kind cap, perception, health handed to gs-combat
+when it is present, and a navigation graph. A 2D world is its XZ plane, which is
+what lets the senses, the steering and the navigation run there unchanged.
+
+Requires `gs-core`.
+
+## Usage
+
+```gdscript
+var npcs := GSNpcSpawner.new()
+npcs.authoritative = true                       # on the server only
+npcs.catalogue = catalogue
+npcs.limits = GSNpcLimits.new()
+npcs.world_ref = GSNodeRef.of_path(^"../World")
+add_child(npcs)
+
+npcs.set_nav_data(load("res://maps/pg_lobby.nav.tres"))   # once per map change
+
+# Every simulated tick:
+npcs.set_candidates(players_as_candidates())
+npcs.tick(delta)
+```
+
+<Details title="Example: a definition and a brain">
+
+```gdscript
+var zombie := GSNpcDef.make(&"zombie", "res://npcs/zombie.tscn")
+zombie.brain_script_path = "res://npcs/zombie_brain.gd"   # a PATH, never a class name
+zombie.faction = &"hostile"
+zombie.max_health = 100.0
+zombie.sight_range = 30.0
+zombie.hearing_range = 12.0
+zombie.meta = {"speed": 3.4}
+catalogue.add(zombie)
+```
+
+```gdscript
+extends "res://addons/gs_npc/runtime/gs_npc_brain.gd"
+
+func _npc_think(delta: float) -> void:
+    if not npc.has_target():
+        return
+    steer_along_path(target_position(), tune(&"speed", 3.0), delta)
+```
+
+</Details>
+
+<Callout type="warning" title="Server-authoritative, and not predicted">
+An NPC's position is the output of a pathfinder, a steering pass and, for a
+rigid-body NPC, a physics solver — none of which is reproducible across
+machines. The server owns every NPC; a client draws what it is told,
+interpolated a few tens of milliseconds behind.
+</Callout>
+
+## Perception commits to a target
+
+Hysteresis and a grace period, rather than re-picking the nearest candidate
+every tick. An NPC that re-evaluates continuously flickers between two players
+standing near each other and never finishes an attack against either.
+
+## Navigation
+
+The maps this was written for — the ones the NPC-carrying games play on — are
+built in code from constants, so there is no authored geometry to bake a
+`NavigationMesh` from. `GSNpcNavBuilder` generates
+a point graph from the same constants the geometry was built from, and
+`GSNpcNavData.source_digest` is what a suite compares to catch a map that moved
+and a graph that did not.
+
+A game with authored geometry should use Godot's own `NavigationRegion3D`
+instead, and nothing here stops it: a spawner with no nav data spawns anywhere,
+and a brain owning a `NavigationAgent3D` paths with that.
+
+What the graph does beyond A*, read out of Recast & Detour and twenty years of
+shipped navigation-mesh practice:
+
+| | |
+| --- | --- |
+| Smoothing | A two-metre grid can only turn eight ways, so a path across an open room is a visible staircase. `find_smooth_path` removes corners the world does not have. On by default. |
+| Areas | A point can be water, a hazard, a doorway. `GSNpcNavFilter` gives an area a cost, so an NPC goes round the pond and wades when going round is worse. |
+| Flags | Crouch, jump, avoid, door. `nav_exclude_flags` says what one kind of NPC cannot use: a crouch tunnel is a fact about the map, and whether it is a way through is a fact about the NPC. |
+| Partial paths | An unreachable goal gives the best path toward it, and `GSNpcPath.partial` says so. Following one is correct; believing it arrives is not. |
+| Cover | Wall positions and facings are recorded at generation time, so a brain can ask "where do I hide from that" — a runtime handed a graph cannot raycast the map it came from. |
+
+```gdscript
+var filter := GSNpcNavFilter.new()
+filter.set_area_cost(GSNpcNavData.AREA_WATER, 6.0)
+graph.filter = filter
+
+var path := graph.find_smooth_path(from, to, 2.0, true)   # smoothed, may be partial
+var spot := nav.cover_position_from(npc.position(), enemy_position)
+```
+
+Native search is the default: `find_path` runs `AStar3D` (one per filter signature, built on first use), which took a busy wave's path searches from most of a tick to a fraction of a millisecond. `use_native_search = false` keeps the script search, which the suite uses as its reference. `can_walk_straight` probes no wider than three quarters of a grid spacing, so smoothing no longer cuts an obstacle's corner, and `GSNpcSpawner.smooth_horizon` smooths only a path's first points (0, the default, smooths all of it), because a follower repaths long before it reaches the far end. A follower pressed into a door jamb its smoothed path clipped can be told `GSNpcPath.go_rough(now, seconds)`: unsmoothed corners and a half-metre arrive radius for a few seconds.
+
+## Seeds are per spawn, not per object
+
+Every NPC has a `GSNpcInstance.seed` (API 2), set by the spawner before the brain binds, so a brain's first choice already sees it. It comes from `GSNpcSpawner.seed_base` (set it from the session's seed so a replay can be given the recorded run's; left at zero every server makes the same choices for the same sequence of spawns) and the spawner's count of spawns, or from the game's own number when `seed_source` answers one, usually the NPC's entity id. **Never return `get_instance_id()`:** an engine object id depends on how many objects the process created first, which made two servers running the same round diverge. `instance_id` stays the identity everything keys by; the seed is only for choices.
+
+The spawner holds every scene and brain it loads, and `warm()` loads every kind's at map load, because a kind's first spawn used to cost a script compile in the middle of play.
+
+## Three addons, on purpose
+
+**gs-npc** is what an NPC is.
+[**gs-npc-ai**](/learn/godot/addons/gs-npc-ai) is how one decides.
+[**gs-npc-ai-director**](/learn/godot/addons/gs-npc-ai-director) is population
+and pacing. A game that wants a catalogue and a budget does not install a
+decision engine it will not use.
+
+<Related>
+- [gs-npc-ai](/learn/godot/addons/gs-npc-ai) · [gs-npc-ai-director](/learn/godot/addons/gs-npc-ai-director)
+- [gs-combat](/learn/godot/addons/gs-combat) — where an NPC's damage goes when present
+- [gs-spawn](/learn/godot/addons/gs-spawn) — the other thing that decides where something appears
+</Related>

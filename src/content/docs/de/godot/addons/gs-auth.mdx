@@ -1,0 +1,198 @@
+---
+title: gs-auth
+description: Meldet einen Spieler beim Backend an und weist einem community-betriebenen Spielserver dann nach, wer er ist — ohne diesem Server je eine Credential für sein Konto zu geben.
+navTitle: gs-auth
+order: 90
+keywords:
+  - "Authentifizierung"
+  - "Anmeldung"
+  - "Login"
+  - "Gerätecode"
+  - "PKCE"
+  - "Ticket"
+  - "JWT"
+  - "RS256"
+  - "Refresh-Token"
+  - "Gast"
+  - "2FA"
+source:
+  - dev02:godot/gs-auth/README.md
+  - dev02:godot/gs-auth/CLAUDE.md
+  - dev02:godot/gs-auth/docs/strategies.md
+  - dev02:godot/gs-auth/docs/backbone.md
+  - dev02:godot/gs-auth/docs/security.md
+---
+
+Ein community-betriebener Server muss wissen, wer ein Spieler ist. Er darf
+**keine** Credential für dessen ganzes Konto bekommen — wer sie hat, kann als
+jeder Spieler handeln, der je beigetreten ist. `gs-auth` ist die Antwort darauf
+und hat dieselbe Form wie die Session-Tickets, die die großen PC-Storefronts an Spielserver ausgeben.
+
+```
+Client ──(Gerätecode + PKCE)──> Backend          wer bin ich
+Client ──(Access-Token)───────> GSAuthIssuer    erstanbieterisch, vom Herausgeber betrieben
+Client <──(signiertes Ticket)── GSAuthIssuer    ein Server, wenige Minuten
+Client ──(Ticket)─────────────> Spielserver      OFFLINE verifiziert
+```
+
+Das Ticket ist auf eine Zielgruppe beschränkt, kurzlebig, einmalig verwendbar und
+RS256-signiert. Ein Server kann es prüfen, aber nicht ausstellen, und ein auf
+einem Server abgefangenes Ticket weisen alle anderen zurück. Serverbetreiber
+bekommen einen öffentlichen Schlüssel und sonst nichts.
+
+## Client
+
+```gdscript
+var auth := GSAuthClient.new()
+add_child(auth)
+auth.config = GSAuthConfig.new()
+auth.config.backbone_url = "https://moddingcommunity.com"
+auth.config.client_name = "Mein Spiel"
+
+auth.device_code_ready.connect(func(user_code, url, _expires):
+    code_label.text = user_code
+    OS.shell_open(url))
+
+var res := await auth.sign_in()
+```
+
+Ein Gerätecode-Ablauf statt eines Passwortfelds — das Passwort wird also nur auf
+der Website eingetippt, und derselbe Code funktioniert auf Desktop, Mobilgerät,
+Konsole und im Browser. Wiederkehrende Spieler sehen nie einen Code:
+`sign_in()` stellt aus einem gespeicherten rotierenden Refresh-Token wieder her.
+
+## Server
+
+```gdscript
+var auth := GSAuthServer.new()
+auth.config.strategy = GSAuthConfig.Strategy.TICKET
+auth.config.server_id = "eu-west-1"
+auth.config.ticket_public_key = ISSUER_PUBLIC_KEY
+add_child(auth)
+
+var res := await auth.authenticate({"ticket": from_client}, peer_address)
+```
+
+Die Prüfung läuft offline — kein Backend-Roundtrip pro Beitritt.
+
+## Vier Strategien
+
+| | |
+| --- | --- |
+| `TICKET` | Öffentliche Server. Der Ablauf oben. |
+| `INTROSPECT` | Nur erstanbieterische Server — der Betreiber hält eine gültige Konto-Credential. Warnt beim Start. |
+| `LOCAL` | LAN und Entwicklung. Konten in einer JSON-Datei. |
+| `ANONYMOUS` | Alle sind Gäste. Sperren können nichts bedeuten. Warnt. |
+
+`INTROSPECT` hat eine zweite, begrenzte Form. Gib `GSAuthServer.backbone` den eigenen `GSBackboneClient` des Servers, und er schickt das Token des Spielers an `integration/v1/player/introspect` **als dieser Server** und bekommt statt der Konto-Id den Schlüssel des Spielers im Geltungsbereich dieses Servers zurück: Die Identität ist `tmc:<key>`, mit dem Schlüssel im Claim `scoped_key`; das ist die eine Kennung, die die Avatar-, Profil- und Statistikrouten der Seite für diesen Server auflösen, und eine, die andere Betreiber nicht korrelieren können. Ungesetzt liest er wie zuvor `/me`. `scoped_only` verweigert einen Beitritt, solange kein Backbone-Client übergeben wurde, statt zurückzufallen, damit ein Spieler, der während des Starts hereingelassen wird, nicht eine Minute lang so und danach anders verschlüsselt ist.
+
+## Konten ohne Cloud
+
+`allow_local_profiles` erlaubt einer Besucherin, sich ein Konto anzulegen, das
+**auf genau diesem Server und nirgends sonst** lebt — mit Profil und Avatar, über
+Besuche hinweg beständig. Es ist ein *Provider* und keine Strategie, also lässt es
+sich kombinieren: Ein Server kann Backbone-Tickets und lokale Profile zugleich
+annehmen.
+
+**Der Server stellt die Credential aus — der Client beansprucht keine Identität.**
+Das ist der Unterschied zu Offline-Konten anderswo, wo der Name *die* Identität
+ist und jede, die deinen tippt, du ist.
+
+<Callout type="info" title="Eine Maschinen-Id wird bewusst nicht benutzt">
+`OS.get_unique_id()` ist auf Web und iOS leer, kommt vom Client und ist damit
+genau so fälschbar wie ein Name — und alle, die diesen Rechner benutzen, teilen
+sie. Sie wird als Hinweis vermerkt und nur protokolliert. (Sie ist auch keine
+Frage, die still scheitert: Die Engine wirft einen Fehler *und* gibt dann `""`
+zurück, weshalb es `GSPlatform.has_unique_id()` gibt, um vorher zu fragen.)
+</Callout>
+
+Die ausgestellte Id ist ein 22-Zeichen-Spielerschlüssel derselben Form, die alles
+andere hier benutzt — also legen
+[`gs-user`](/learn/godot/addons/gs-user) und
+[`gs-user-avatar`](/learn/godot/addons/gs-user-avatar) Profil und Avatar einer
+lokalen Spielerin über ihre gewöhnlichen lokalen Backends ab. Eine vollständige
+Plattform, ganz ohne Backend.
+
+## Wo sich ein Spiel einklinkt
+
+<Params>
+  <Param name="GSAuthProvider-Unterklasse">
+    `_provider_name()`, `_handles(credential)`, `_authenticate(credential)`,
+    `_validate()`. Mit `GSAuthServer.add_provider` registrieren. Hier kommen
+    die Identität eines Storefronts, ein Bot einer Chat-Plattform oder dein
+    eigener Dienst hinein.
+
+    Halte `_handles` billig und rein strukturell: „Enthält dieses Dictionary mein
+    Feld?“ Ein Provider, der dort Netzwerkarbeit macht, macht sie bei jedem
+    Anmeldeversuch — auch bei denen, die für jemand anderen gedacht waren. Und ein
+    Provider, der eine Credential beansprucht und sie dann ablehnt, **hat
+    entschieden**: Der Server geht danach nicht zum nächsten weiter.
+  </Param>
+  <Param name="GSAuthAdminSource">
+    Bildet Site-Gruppen, -Rollen und -Claims auf Berechtigungs-Flags und
+    Immunitätsstufen von [`gs-server`](/learn/godot/addons/gs-server) ab —
+    `group_flags`, `role_flags`, `claim_flags`, `user_flags`, `group_immunity`,
+    `base_immunity`. So ist „alle in der Site-Gruppe `moderators` dürfen hier
+    kicken“ eine Regel statt einer handgepflegten Benutzerliste. Jedes Objekt mit
+    `lookup()` und `source_name()` kann an ihre Stelle treten.
+
+    Gäste bekommen nie Rechte, und Site-Rollen gewähren nichts, solange du sie
+    nicht abbildest.
+  </Param>
+  <Param name="GSBackboneClient">
+    Ein dedizierter Server, der seine eigene Spielerzahl, Karte und
+    Anwesenheitsliste an seinen Site-Eintrag meldet, mit dem Replay-Schutz, den
+    die [Integrations-API](/learn/api/integration) verlangt. `roster_provider` und
+    `stats_provider` sind die beiden `Callable`, die sagen, was gemeldet wird.
+  </Param>
+  <Param name="GSAuthIssuer">
+    Die einzige Komponente, die den privaten Schlüssel braucht. Sie läuft
+    eigenständig und nutzt nur bereits vorhandene Backend-Endpunkte — der
+    Ticket-Ablauf lässt sich also ohne jede Backend-Änderung ausrollen.
+  </Param>
+  <Param name="GSAuthSessionReporter">
+    Mit `single_session` verweigert der Issuer einem Spieler ein Ticket für einen zweiten Server, solange er auf einem anderen ist. Das hier sagt ihm, wer angekommen und wer gegangen ist: Alle `session_report_interval_sec` schickt es die gesamte Spielerliste des Servers an den Issuer unter `session_report_url`, authentifiziert mit dem serverspezifischen `session_report_key`, und wer fehlt, ist weg. `GSAuthServer` baut ihn selbst, sobald `session_report_url` gesetzt ist. Ein Server, der nichts meldet, hält seine Spieler nach ihrem Ticket für `session_lease_sec` fest und lässt sie dann los.
+  </Param>
+  <Param name="GSAuthConfig">
+    `strategy`, `server_id`, `ticket_ttl_sec`, `ticket_leeway_sec`, `ticket_replay_memory_sec`, `allow_guests`, `single_session`, `session_lease_sec`, `session_report_url`, `session_report_key`, `auth_attempts_per_minute`, `encrypt_token_store`. `allowed_server_ids` und `tickets_per_minute` werden an `GSAuthIssuer` gesetzt, `web_handoff` an `GSAuthClient`.
+  </Param>
+  <Param name="Signale">
+    `device_code_ready`, `awaiting_approval`, `signed_in`, `signed_out`,
+    `token_refreshed`, `session_revoked`, `session_conflict`, `authenticated`,
+    `rejected`, `ticket_issued`, `request_refused`, `profile_created`,
+    `profile_recognised`, `reported`.
+  </Param>
+</Params>
+
+## Zwei Dinge, die schwächer sind, als sie aussehen
+
+**`GSAuthServer.hash_password` ist gesalzenes SHA-256 × 4096, kein argon2.**
+Godot liefert keine Passwort-KDF mit. Es existiert, damit ein LAN-Server keine
+Klartextpasswörter speichert; echte Konten gehören ins Backend.
+
+**Im Web ist die Verschlüsselung des Token-Speichers Verschleierung**, weil
+Schlüssel und Chiffrat sich eine Herkunft teilen.
+
+Beides ist dort dokumentiert, wo es zählt, statt so zu tun, als wäre es mehr.
+
+<Callout type="warning" title="Ein Standard-Endpunkt ist eine Sicherheitseigenschaft">
+`backbone_url` zeigte einmal auf eine Domain, die niemandem gehörte. Jede
+Bereitstellung, die sie nicht überschrieb, richtete die erste Anfrage eines
+Authentifizierungsablaufs auf einen Namen, den jede Fremde hätte kaufen können.
+Sie scheiterte nur deshalb laut, weil der Name nicht auflöste — an dem Tag, an dem
+jemand ihn registriert hätte, hätte sie angefangen, *still* zu scheitern. Der
+richtige Host ist `moddingcommunity.com`.
+</Callout>
+
+<Callout type="info" title="Ein Browser hat weder Umgebung noch argv">
+`GS_AUTH_BACKBONE_URL` kann einen Web-Client also nicht erreichen. Stattdessen
+ist es eine JSON-Datei im Export — bewusst **kein** Query-Parameter, denn diese
+URL entscheidet, wo ein einmaliger Anmeldecode eingelöst wird, und ein Link, der
+sie umlenken könnte, wäre ein Link zum Weiterleiten von Credentials.
+</Callout>
+
+<Related>
+- [`gs-user`](/learn/godot/addons/gs-user) — das Profil hinter der Identität
+- [`gs-platform`](/learn/godot/addons/gs-platform) — alles davon zusammengeführt
+- [App-API](/learn/api/app/auth) — die Backend-Hälfte des Gerätecode-Ablaufs
+</Related>

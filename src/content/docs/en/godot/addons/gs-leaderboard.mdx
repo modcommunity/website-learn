@@ -1,0 +1,119 @@
+---
+title: gs-leaderboard
+description: Boards — an ordering over one number per player, scoped by string keys — plus per-player statistics, ranking points, a store interface and a batched reporter for the TMC backbone.
+navTitle: gs-leaderboard
+order: 390
+keywords:
+  - "leaderboard"
+  - "board"
+  - "ranking"
+  - "rank"
+  - "top"
+  - "scores"
+  - "points"
+  - "statistics"
+source:
+  - dev02:godot/gs-leaderboard/README.md
+  - dev02:godot/gs-leaderboard/CLAUDE.md
+  - dev02:godot/gs-leaderboard/docs/backbone.md
+---
+
+A board is **an ordering over one number per player, scoped by string keys** —
+so "fastest time on surf_beginner, main track, normal style", "most kills this
+week" and "highest arena score" are one thing with three configurations.
+
+Requires `gs-core`. `gs-auth` is optional and is never imported.
+
+```gdscript
+var boards := GSLeaderboardManager.new()
+boards.store = GSLeaderboardStoreMemory.new()
+add_child(boards)
+
+var fastest := GSLeaderboardDef.make(&"fastest", GSLeaderboardDef.Kind.TIME)
+fastest.display_name = "Fastest time"
+fastest.publish = true                # opt in to the site leaderboard
+boards.define(fastest)
+
+# one definition, one board per (map, track, style)
+await boards.submit(&"fastest",
+    {"map": "surf_beginner", "track": "0", "style": "normal"},
+    player_id, player_name, run.time())
+
+var page := await boards.page(&"fastest", {"map": "surf_beginner", ...})
+```
+
+Four orderings — `TIME`, `SCORE`, `POINTS`, `PENALTY` — and rendering that knows
+a time from a score. **The in-memory store materialises ranks on write**, because "am I first"
+is asked far more often than a board is written to; the SQL store computes them on read (ties share a rank), since a stored rank costs a write per player on the board for every submission.
+
+## Statistics
+
+```gdscript
+var session := GSStatSet.new()
+session.add(&"jumps", stats.jumps)
+session.add(&"distance", metres)
+session.set_best(&"top_speed", stats.max_speed)
+
+await boards.add_stats(player_id, session)
+await boards.publish_stat(&"most_jumps", {}, player_id, player_name, &"jumps")
+```
+
+Any counter can become a board. Boards and statistics are different problems —
+one number ordered, versus many numbers accumulated — which is why
+[`gs-stats`](/learn/godot/addons/gs-stats) exists beside this for the second
+one.
+
+## Where a game plugs in
+
+<Params>
+  <Param name="GSLeaderboardStore subclass">
+    `put`, `page`, `entry_for`, `count_on`, `remove`, `add_stats`,
+    `stats_for`. Two implementations ship: `GSLeaderboardStoreMemory`, and `GSLeaderboardStoreSql`, which keeps boards and statistics in real tables through a `gs-sql` driver (held duck-typed, so `gs-leaderboard` does not depend on `gs-sql`). Every SQL call suspends, so with it use `submit_async`, `page_async` and `entry_for_async`; the plain forms refuse it. Swap between them and nothing above changes. **The manager sorts, the store does not have to.**
+  </Param>
+  <Param name="GSLeaderboardDef">
+    Kind, display name, scope keys, value formatting, and `publish` — the opt-in
+    to the site leaderboard.
+  </Param>
+  <Param name="GSLeaderboardReporter">
+    Batches submissions to the backbone, keeps its queue through an outage, and
+    is bounded so a backbone down for a day cannot exhaust the server.
+    `boards.reporter.client` takes `gs-auth`'s `GSBackboneClient`.
+  </Param>
+  <Param name="Signals">
+    `entry_accepted`, `entry_refused`, `stats_changed`.
+  </Param>
+</Params>
+
+## Reporting to the site
+
+```gdscript
+boards.report_to_backbone = true
+boards.reporter.client = backbone_client
+```
+
+Needs the `LEADERBOARD_WRITE` scope on a server- or app-scoped integration.
+Nothing is sent per event: entries are queued and flushed in batches.
+
+<Callout type="info" title="Pseudonymous, deliberately">
+A server asserting "this player is that member" is a server that can put
+anybody's name on anybody's score, so the link has to be proved by the *player*
+— which is what the device-code and ticket flows in
+[`gs-auth`](/learn/godot/addons/gs-auth) are for.
+</Callout>
+
+<Callout type="warning" title="`to_dictionary()` must not hand out its own dictionary">
+A `Dictionary` is a reference in GDScript, and `GSLeaderboardDef.scoped()`
+round-trips through one — so every scoped board and the template it came from
+were **one object**, and every board on the server ended up with the last scope
+anybody asked for. The same aliasing was then found in three other places.
+</Callout>
+
+<Callout type="warning" title="Scope keys sort by text">
+`scope_key()` builds the board's address from the scope's keys in order. `Array.sort()` orders StringNames by where each was interned, not by their text, so the same scope could address a different board (a store row, a site address) in each process. It sorts by text now, and `StringName` and mixed `String` / `StringName` keys give the same board.
+</Callout>
+
+<Related>
+- [`gs-stats`](/learn/godot/addons/gs-stats)
+- [`gs-timer`](/learn/godot/addons/gs-timer)
+- [Integration API](/learn/api/integration/leaderboards)
+</Related>
