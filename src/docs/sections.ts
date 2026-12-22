@@ -1,4 +1,5 @@
 import {
+    GraduationCap,
     Rocket,
     Boxes,
     UserCog,
@@ -36,6 +37,7 @@ export const SECTION_META: Record<string, SectionMeta> = {
     // the surfaces you configure, then the two subsystems with the most
     // surprising behaviour, and the machine-readable reference last.
     start: { icon: Rocket, order: 10 },
+    tutorials: { icon: GraduationCap, order: 15 },
     content: { icon: Boxes, order: 20 },
     account: { icon: UserCog, order: 30 },
     community: { icon: Users, order: 40 },

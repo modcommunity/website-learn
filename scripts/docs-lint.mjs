@@ -23,7 +23,7 @@
  * Exit code 1 on a broken link, 0 otherwise. Orphans never fail the run.
  */
 
-import { readdirSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, relative, sep } from 'node:path'
 
 const ROOT = new URL('..', import.meta.url).pathname
@@ -122,6 +122,12 @@ for (const file of files) {
 
         // `/learn` -> '', `/learn/api/content` -> 'api/content'
         const path = target.slice(MOUNT.length).replace(/^\//, '').replace(/\/$/, '')
+
+        // An image is a file under `public/`, not a page.
+        if (/\.(webp|png|gif|jpe?g|svg)$/i.test(target)) {
+            if (!existsSync(join(ROOT, 'public', target))) broken.push({ from, raw, why: 'no such image' })
+            continue
+        }
 
         const page = pages.get(path)
 
