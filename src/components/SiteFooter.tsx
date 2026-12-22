@@ -1,6 +1,5 @@
 import { Footer } from '@modcommunity/shared'
-// The mark as a file, not the data URI; see SiteHeader.
-import lockup from '@modcommunity/shared/logo01.webp'
+import BrandLogo from './BrandLogo'
 import { learnChrome } from '../i18n/chrome'
 import { localeLink } from '../i18n/link'
 
@@ -18,7 +17,7 @@ export default function SiteFooter({ locale = 'en' }: { locale?: string }) {
             columns={footer}
             socials={socials}
             linkComponent={Link}
-            logoSrc={lockup}
+            logo={<BrandLogo linkComponent={Link} />}
             copyright={copyright}
         />
     )
