@@ -1,0 +1,120 @@
+---
+title: Cloud saves
+description: A signed-in player's save data for your app, stored on the site, written by your game server.
+navTitle: Cloud saves
+order: 56
+keywords:
+  - "cloud save"
+  - "save data"
+  - "progress"
+  - "SAVES_READ"
+  - "SAVES_WRITE"
+  - "if_sha256"
+source:
+  - docs/api/cloud-saves.md
+---
+
+A cloud save is a small text document kept for one player in one app. Your game
+server reads it when the player joins and writes it as they play, so their
+progress follows them to their next visit and to another of your servers.
+
+The server decides what is saved. A player's own token cannot read or change
+these saves, so you can trust what you read back.
+
+## From Godot
+
+On a game built with [`gs-game`](/learn/godot/addons/gs-game), name a slot on
+your server module:
+
+```gdscript
+func _cloud_save_slot() -> String:
+    return "main"
+
+func _cloud_save_loaded(session: GSClientSession, payload: Dictionary) -> void:
+    _gold[session.userid] = int(payload.get("gold", 0))    # {} on a first visit
+
+func _gold_changed(session: GSClientSession) -> void:
+    save_to_cloud(session, {"gold": _gold[session.userid]})
+```
+
+`save_to_cloud` returns `false` when nothing was stored: the player is a guest,
+or their save has not been read yet. Until `_cloud_save_loaded` runs, treat the
+player's progress as unknown, not as zero.
+
+Without `gs-game`, use `GSSaveCloud` from the `gs-save` addon:
+
+```gdscript
+var opened := await cloud.open(scoped_key)    # the key the site gave you for the player
+if opened.ok:
+    var slots: GSSaveSlots = opened.value
+    slots.save("main", {"gold": 120})
+await cloud.close(scoped_key)                 # they left
+```
+
+Writes are grouped and sent every few seconds, when the player leaves, and when
+the server quits. A server that is killed can lose the last few seconds.
+
+## Over HTTP
+
+Use an integration credential with `SAVES_READ` and `SAVES_WRITE`. A server that
+[enrols](/learn/api/integration/enrolment) gets both. `player` is the scoped key
+the site gave this credential when the player joined, as for
+[profiles](/learn/api/integration/profiles).
+
+<Endpoint method="GET" path="/api/integration/v1/saves" auth="Integration" scope="SAVES_READ">
+`?player=` lists the player's saves. Add `&key=` to read one; `save` is `null`
+when there is none.
+</Endpoint>
+
+<Endpoint method="POST" path="/api/integration/v1/saves" auth="Integration" scope="SAVES_WRITE">
+Stores `{player, key, text, if_sha256?}`.
+</Endpoint>
+
+<Endpoint method="POST" path="/api/integration/v1/saves/delete" auth="Integration" scope="SAVES_WRITE">
+Deletes `{player, key}`.
+</Endpoint>
+
+```json
+{ "player": "<scoped key>", "key": "main", "text": "{\"gold\":120}", "if_sha256": "" }
+```
+
+`key` is 1 to 128 of `A-Za-z0-9._/-`. `text` is any text; encode binary data as
+base64.
+
+<Callout type="info" title="Send if_sha256 so two servers cannot overwrite each other">
+Pass the `sha256` you last read. If the save has changed since, you get a `409`
+`conflict` and nothing is written. An empty string means "only if there is no
+save yet".
+</Callout>
+
+## Who can reach a save
+
+- The app comes from the credential, never from the request, so no one can name
+  another app's saves.
+- An app credential uses the app's saves.
+- A server credential uses that server's own saves. It shares the app's saves
+  only when the app's owner allows shared profiles and the server takes part.
+- An unknown player is a `404` `unknown_player`. A guest has no scoped key, so a
+  guest has no saves.
+
+## Limits
+
+The site's administrator sets every limit, and `0` means unlimited: the size of
+one save, the number of saves, the total size per player, and reads and writes
+per minute per player.
+
+| Status | `code` |
+| --- | --- |
+| `403` | `server_not_allowed` |
+| `404` | `unknown_player` |
+| `409` | `conflict`, `too_many_saves` |
+| `413` | `payload_too_large`, `quota_exceeded` |
+| `429` | `rate_limited`; wait for `Retry-After` |
+
+Retry a network failure, a `5xx` or a `429`. Any other refusal gives the same
+answer again.
+
+<Related>
+- [Player profiles](/learn/api/integration/profiles)
+- [App points](/learn/api/integration/points)
+</Related>
