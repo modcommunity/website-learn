@@ -1,0 +1,97 @@
+---
+title: "Ein Spiel integrieren"
+description: "Was ein Server-Plugin oder Spiel-Mod meldet, was die Party dadurch gewinnt, und die zwei Regeln, die jeden überraschen, der eines schreibt."
+navTitle: "Ein Spiel integrieren"
+order: 50
+source:
+  - docs/api/integration-api.md
+---
+
+Das Melden des Partystatus aus dem Spiel heraus bringt ein Spiel von [`THIRD_PARTY` zu `THIRD_PARTY_SUPPORTED`](/learn/parties/tech-levels). Diese Seite ist die konzeptionelle Hälfte; die Endpunkt-Referenz ist [die Integrations-API](/learn/api/integration/parties).
+
+## Was du gewinnst
+
+| | Ohne Integration | Mit Integration |
+| --- | --- | --- |
+| Spielerliste auf dem Server | Per Namensabgleich geraten | Verbindlich |
+| Anwesenheit | Überall als abgeleitet gekennzeichnet | Bestätigt |
+| Punktestände | Mitglieder werden nachträglich gefragt | Pro Runde gemeldet |
+| Sitzungszeiten | Auf das Scan-Intervall gerundet | Exakt |
+| Chat | Getrennte Räume | In beide Richtungen weitergeleitet |
+| Scan-Takt | Die Party-Warteschlange, ~15 s | Nicht nötig – du bist die Quelle |
+
+## Was ein Melder sendet
+
+```
+# Once, at start-up: check the credential and the clock.
+GET  /me
+
+# Whenever a player joins or leaves the game.
+POST /party/session { partyId, event, player, ts, nonce }
+
+# Every 10-30 seconds, unconditionally.
+POST /party/state   { partyId, mapName, gameMode, players[], ts, nonce }
+
+# On round transitions.
+POST /party/match   { partyId, event: "start", mapName, gameMode, ts, nonce }
+POST /party/match   { partyId, event: "end",   players[], ts, nonce }
+
+# Optionally, per line of in-game chat.
+POST /chat          { partyId, player, body, ts, nonce }
+
+# And the other direction: inject what was typed on the site.
+GET  /chat/outbound?since=<last injected id>
+```
+
+Für eine korrekte Spielerliste brauchst du **keine** Sitzungsereignisse – allein die Statusmeldungen halten sie ehrlich. Sitzungen machen die *Dauern* exakt.
+
+## Die zwei Regeln, die alle überraschen
+
+### 1. Du kannst niemanden zum Mitglied einer Party machen
+
+Ein Melder sendet, was er weiß: einen Anzeigenamen und eine Plattform-ID, falls vorhanden. Wir gleichen das mit Mitgliedern ab, die **bereits selbst auf der Seite der Party beigetreten sind**. Ein Spieler, den wir nicht zuordnen können, wird zu einem unverknüpften Eintrag auf der Punktetafel – nie zu einem Mitglied.
+
+Dürfte ein Gameserver behaupten *„Spieler X ist Benutzer Y“*, könnte er jedes Konto in jede Party stecken und ihm Spielzeit zuschreiben.
+
+Der Abgleich erfolgt in der Reihenfolge der Verlässlichkeit: Plattform-ID → gemerkter Ingame-Name → Anzeigename auf der Seite. **Ein Name, der zu mehr als einem Mitglied passt, wird niemandem zugeordnet.**
+
+### Der Zustand ist absolut, nicht inkrementell
+
+Sende bei jedem Takt die **komplette** Spielerliste. Wir gleichen ab: Spieler in der Meldung sind anwesend, fehlende sind es nicht.
+
+Ein inkrementelles Protokoll würde verlangen, dass du die Zustellung jedes Beitritts und Austritts garantierst, und ein einziges verlorenes Paket ließe jemanden für immer „in“ einer Party.
+
+<Callout type="warning" title="In der Party und im Spiel sind zwei verschiedene Dinge">
+Diese API meldet immer nur das Zweite. Ein Spieler, der in einer Statusmeldung fehlt, wird als nicht im Spiel markiert; er wird **nicht** aus der Party entfernt.
+</Callout>
+
+## Partys von der Spielseite aus erstellen
+
+Zugangsdaten mit `PARTY_WRITE` können eine Party erstellen. Daraus folgen zwei Einschränkungen, die sich danach richten, wofür eine Maschine verantwortlich gemacht werden kann:
+
+- **Host ist der Inhaber der Zugangsdaten**, niemals ein Spieler, den du nennst. Eine Integration handelt als das Mitglied, das sie erstellt hat – nur dieses Konto kann zur Verantwortung gezogen werden, und nur dieses kann sie widerrufen.
+- Der Typ ist auf `PUBLIC` oder `FRIENDS` beschränkt. Eine von einer Maschine erstellte Passwort-Party hätte ein Passwort, das nur die Maschine kennt; eine private eine Einladungsliste, die niemand verwalten kann.
+
+Server-bezogene Zugangsdaten erstellen Partys auf ihrem eigenen Server. App-bezogene dürfen einen Server angeben, der gegen die App geprüft wird.
+
+## Uhr und Replay
+
+Jeder schreibende Endpunkt nimmt einen Zeitstempel und eine Nonce an. Der Zeitstempel darf höchstens fünf Minuten von unserer Uhr abweichen, was begrenzt, wie lange eine abgefangene Anfrage nutzbar bleibt; die Nonce wird für dieses Fenster gemerkt, sodass eine abgefangene Anfrage auch darin nicht wiederholt werden kann.
+
+`GET /me` liefert unsere Serverzeit – vergleiche beim Start deine Uhr damit, bevor du etwas sendest.
+
+Setze außerdem eine **IP-Allowlist** für die Zugangsdaten. Sie ist die günstigste Absicherung gegen ein durchgesickertes Token, und ein Plugin läuft auf einem bekannten Host.
+
+## Wo du suchst, wenn es nicht funktioniert
+
+Fehler bei Authentifizierung und Autorisierung liefern alle dasselbe vage `Unauthorized.` – eine Unterscheidung würde jemandem mit gestohlenen Zugangsdaten erlauben, deren Möglichkeiten auszukundschaften.
+
+Der **genaue** Grund steht in deinem eigenen Anfrageprotokoll unter **Konto → Integrationen → Anfrageprotokoll**. Dort ist die Antwort.
+
+Ein dauerhaft hohes `matched: 0` in deinen Statusantworten ist das Zeichen für ein Problem beim Namensabgleich, und dieselben Zahlen landen in diesem Protokoll, sodass du es siehst, ohne irgendetwas zu instrumentieren.
+
+<Related>
+- [Integrations-API – Partys](/learn/api/integration/parties)
+- [Tech-Stufen](/learn/parties/tech-levels)
+- [Serverstatistiken melden](/learn/servers/reporting)
+</Related>

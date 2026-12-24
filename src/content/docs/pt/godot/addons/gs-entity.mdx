@@ -1,0 +1,127 @@
+---
+title: "gs-entity"
+description: "O espaço de ids que todo objeto do mundo partilha — um alocador, uma tabela com busca nas duas direções e um registo mantido ao lado do node em vez de nele."
+navTitle: "gs-entity"
+order: 15
+badge: new
+keywords:
+  - "entity"
+  - "entity id"
+  - "id"
+  - "handle"
+  - "lookup"
+  - "registry"
+  - "despawn"
+  - "sweep"
+source:
+  - dev02:godot/gs-entity/README.md
+  - dev02:godot/gs-entity/CLAUDE.md
+  - dev02:godot/gs-entity/docs/history.md
+  - dev02:godot/gs-entity/docs/design.md
+---
+
+Ele distribui os ids pelos quais todos os outros addons indexam seus registos e substitui os esquemas incompatíveis que os jogos inventaram antes — um dos quais colidia em silêncio.
+
+Requer `gs-core` e mais nada.
+
+## O bug que ele existe para tornar impossível
+
+O [gs-combat](/learn/godot/addons/gs-combat) indexa hitboxes, vida, origens autoritativas e seu sinal `entity_killed` por um `entity_id: int`. O que a família não tinha era de onde vinha esse número, então cada jogo inventava um:
+
+| | jogadores | todo o resto |
+| --- | --- | --- |
+| um deathmatch 3D | o id do peer | `1_000_000 + (instance_id % 1_000_000)` |
+| um jogo assimétrico por rodadas | um contador entregue no spawn | — |
+| um servidor de cronômetro de movimento | os dígitos extraídos de um userid `"u123"` | — |
+
+Três espaços de ids, três grafias feitas à mão de "isto é um jogador", e uma delas sujeita a colisão: dois nodes cujos ids de instância do motor diferem por um múltiplo de um milhão produzem o **mesmo** id de entidade, então o segundo regista sua vida por cima do primeiro e o perdedor simplesmente para de tomar dano.
+
+<Callout type="warning" title="Nada gera erro, e nada pode">
+Esse é o formato de toda a classe de bugs. Uma colisão de ids não é um crash — é um monstro que não pode ser morto e um registo de vida apontando para um node liberado há vinte minutos.
+</Callout>
+
+## O que é um id
+
+```
+id = kind * 1_000_000_000_000 + serial
+```
+
+```gdscript
+var id := GSEntity.make_id(GSEntity.KIND_NPC, 41)
+
+GSEntity.kind_of(id)                          # GSEntity.KIND_NPC
+GSEntity.is_kind(id, GSEntity.KIND_PLAYER)   # false
+GSEntity.describe_id(id)                      # "npc#41"
+```
+
+**Um id carrega o próprio tipo**, porque a pergunta feita com mais frequência sobre ele não é "qual entidade" e sim "que tipo de coisa" — um kill feed decidindo se escreve um nome, uma regra de dano decidindo se o fogo amigo vale, um espectador decidindo se vale a pena seguir. Cada jogo respondia com uma constante mágica e uma verificação de intervalo; aqui é uma divisão.
+
+**Um passo decimal em vez de um layout de bits**, porque esses números são lidos por pessoas muito mais do que decodificados por máquinas. Aparecem em kill feeds, em dumps de `describe()`, em logs de servidor e em relatos de bugs, e `2000000000041` é visivelmente o quadragésimo primeiro NPC.
+
+## A tabela
+
+```gdscript
+var table := GSEntityTable.new()
+
+var opened := table.open(GSEntity.KIND_PLAYER, body, &"", player.userid)
+if opened.ok:
+    var handle: GSEntityHandle = opened.value
+    combat.register_health(handle.id, health)
+
+# ... on despawn, in this order:
+table.close(handle.id, GSEntityTable.REASON_KILLED)
+combat.forget(handle.id)
+```
+
+`open()` recusa um node que já é uma entidade, uma chave que já nomeia uma, um tipo que esta build não tem e um node nulo — cada um com um `GSResult` no qual o chamador pode ramificar. Uma recusa não consome número serial nem deixa entrada de índice escrita pela metade.
+
+`close()` **não** libera o node. Quem colocou o node no mundo o retira; isto só esquece a contabilidade. A ordem acima importa: feche o handle primeiro, para que um ouvinte de `closed` ainda possa ler onde a entidade estava.
+
+### As duas direções, porque ambas são perguntadas o tempo todo
+
+| | |
+| --- | --- |
+| `id_for_node(node)` | um trace retorna um `Node` e o dano é indexado por id, então isto roda uma vez por chumbo |
+| `id_for_key(&"u123")` | um jogo identifica os jogadores por um nome próprio e o gs-combat por int |
+| `key_for_id(id)` | o inverso, **consultado e nunca reconstruído** |
+
+Essa última linha é o motivo de `key` ser um campo armazenado e não uma fórmula. As duas pontas de uma serialização são tão capazes de nunca se encontrar quanto as duas pontas de um fio, e um chamador que faça hash de um nome produz um número estável, plausível e que não é o usado pela vida e pelas hitboxes.
+
+### A varredura
+
+`sweep()` fecha todo handle cujo node foi liberado sem que ninguém chamasse `close()` — um recarregamento de cena, um `queue_free` num pai, um reset de rodada. Retorna quantos foram e **avisa quando não é zero**, porque um órfão é recuperável, mas significa que algum caminho de despawn não está chamando `close()`.
+
+Defina `auto_sweep` na tabela e toda listagem varre antes (incluindo `count_of_kind`, `ids_of_kind`, `handles_of_kind` e `handles_of_owner`; até pouco tempo atrás esses quatro não o faziam e podiam devolver o handle de um node liberado).
+
+## O registo vive ao lado do node, nunca nele
+
+Metadados num node são invisíveis para tudo que não os colocou, sobrevivem numa cena guarda e ficam inalcançáveis no instante em que o node é liberado — e o tick em que o registo de uma entidade mais importa é o tick em que ela morre, que é o tick em que o node some. gs-props, gs-npc e gs-vehicle chegaram a isso cada um por conta própria.
+
+`GSEntityHandle` é **apenas a metade comum**. Um objeto é segurado, um NPC pensa, um veículo tem assentos: esses registos devem manter seus próprios campos e ganhar um handle, mas gs-props, gs-npc e gs-vehicle ainda não usam `GSEntityHandle`.
+
+Tudo é independente de dimensão — um jogo 2D recebe um `Node2D` no handle e o resto funciona sem mudanças.
+
+## O que deliberadamente não está aqui
+
+**Nenhuma classe base `Node` para as entidades herdarem.** Esta família mantém o estado num registo ao lado do node justamente para que nada precise disso; uma classe base obrigatória é um ponto de fork, e o `Node` do motor não é nosso.
+
+**Ainda não há spawner, catálogo ou orçamentos partilhados.** Essa base está projetada mas não construída; ela chega de uma vez por gs-props, gs-npc e gs-vehicle e pela dúzia de jogos que os ligam. Uma base abstrata que ninguém estende é pior do que nenhuma base.
+
+## Quem usa
+
+| | o que substituiu | o que aquilo custava |
+| --- | --- | --- |
+| game-fatal-contact | `1_000_000 + (instance_id % 1_000_000)` para monstros | dois monstros separados por um milhão de ids de instância dividiam um id, e o perdedor era imortal |
+| mg-buses-from-hell | um contador `_next_entity_id` e nenhum `forget()` em lugar algum | um `GSHealth` por jogador que já entrou, apontando para um node liberado |
+| game-airdrift | `"u123"` → `123`, uma função fazendo dois trabalhos | nada ainda; um nome de ficheiro de loadout e uma busca de sessão dependiam de um handle de execução |
+| game-playlot | um contador numa camada, um **hash de nome** em outra | um jogador tinha dois ids conforme os modos ligados |
+| mg-smash-copter | nada — foi escrito contra a tabela desde o início | — |
+| game-hide-n-seek, game-zombie-zone, mg-deathrun, mg-prop-hunt, mg-wipeout | nada — abertos pela tabela desde o início | — |
+
+Os três jogos que não o usam (game-hungario, mg-dangerous-delivery, mg-look-at-me) são os três sem nenhum id de entidade de combate.
+
+<Related>
+- [gs-combat](/learn/godot/addons/gs-combat) — o addon cujas chaves são estas
+- [gs-props](/learn/godot/addons/gs-props) · [gs-npc](/learn/godot/addons/gs-npc) · [gs-vehicle](/learn/godot/addons/gs-vehicle)
+- [Convenções](/learn/godot/conventions)
+</Related>

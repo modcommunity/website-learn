@@ -1,0 +1,255 @@
+---
+title: "Parties, amis et présence"
+description: "Ce que parle un client de jeu pour être social — rejoindre et animer une party, la phase de préparation, les réservations, les demandes d'ami et indiquer aux amis où se trouve un joueur."
+navTitle: "Parties et amis"
+order: 45
+badge: new
+keywords:
+  - "party"
+  - "friends"
+  - "friend request"
+  - "presence"
+  - "online status"
+  - "ready check"
+  - "invite"
+  - "reservation"
+  - "gs-party"
+  - "gs-friends"
+source:
+  - docs/api/app-social.md
+  - src/app/api/app/v1/party
+  - src/app/api/app/v1/friends
+  - src/app/api/app/v1/presence
+  - src/lib/party/limits.ts
+---
+
+Voici les routes qu'un **client de jeu** appelle pour être social : les routes de party qu'appelle `GSPartyBackendApp` de [gs-party](/learn/godot/addons/gs-party), et les routes d'amis et de présence qu'appelle `GSFriendsBackendApp` de [gs-friends](/learn/godot/addons/gs-friends).
+
+Toutes sont sous `/api/app/v1`, prennent le propre jeton du joueur, répondent en cross-origin (préflight compris) et **acceptent un jeton de jeu** — l'identifiant que détient un jeu dans [le lecteur web](/learn/api/app/auth#le-relais-vers-le-lecteur-web). Un jeton d'appareil fonctionne aussi.
+
+La moitié côté *serveur* de jeu — lire l'effectif d'une party, signaler son état, apprendre qu'il a été réservé — est l'API d'intégration : voir [Parties](/learn/api/integration/parties).
+
+## Une implémentation, deux portes d'entrée
+
+**Chaque route est une mince enveloppe autour de la fonction qu'appelle la procédure de party ou d'amis du site web lui-même**, avec les contrôles et la limite de débit de cette procédure — sous le même nom de bucket. Un membre qui alterne entre un onglet de navigateur et un jeu obtient ce que chacun obtient seul, pas le double.
+
+C'est aussi pourquoi un refus a cette forme.
+
+<Params>
+  <Param name="code est la clé de traduction du site">
+    `party.join.deny.full`, `friends.request.deny.cooldown` — exactement la clé que le site web lève et que sa page traduit. `message` est la phrase anglaise correspondante. Branchez sur `code` ; gs-party et gs-friends la placent dans `GSError.detail`.
+  </Param>
+  <Param name="Un refus sans clé propre">
+    Se replie sur un code générique selon sa nature : `not_found`, `forbidden`, `conflict`, `invalid`, `rate_limited`.
+  </Param>
+  <Param name="Les refus propres au pipeline ne changent pas">
+    `unauthorized`, `token_expired`, `wrong_credential`, `bad_request` (le corps ne correspondait pas), `rate_limited` avec `retryAfter`, et `internal_error`. Voir [l'enveloppe](/learn/api/app#lenveloppe).
+  </Param>
+</Params>
+
+<Callout type="info" title="Un identifiant de jeu n'atteint que son propre jeu">
+Toute route visant une party refuse celle d'une autre application avec `party.deny.otherApp` ; `party/mine` et `party/invites` ne listent que celles de leur jeu ; `party/create` tire l'application du jeton et refuse un `appId` discordant. Un identifiant d'appareil n'est lié à aucune application et n'est pas restreint.
+</Callout>
+
+## Parties
+
+Les identifiants sont des **chaînes** décimales — ils peuvent dépasser 2^53. Les dates sont des chaînes ISO. Pour la signification des étapes et des rôles, voir [le cycle de vie d'une party](/learn/parties/lifecycle).
+
+| Route | Corps / requête | `data` | Par 5 min |
+| --- | --- | --- | --: |
+| `GET party/mine` | — | la party, ou `null` | 600 |
+| `GET party/{id}` | — | la party | 200 |
+| `POST party/create` | l'entrée de création du site web ; `appId` facultatif avec un jeton de jeu | la party | 5 |
+| `POST party/join` | `{ id, password?, token? }` | `{ partyId, role, leftPartyId }` | 30 |
+| `POST party/leave` | `{ id, silent? }` | `{ left, ended }` | 60 |
+| `POST party/heartbeat` | `{ id }` | `null` | 120 |
+| `POST party/kick` | `{ id, userId, ban? }` | `null` | 60 |
+| `POST party/role` | `{ id, userId, role }` — `CO_HOST` ou `MEMBER` | `null` | 60 |
+| `POST party/transfer` | `{ id, userId }` | `null` | 10 |
+| `POST party/invite` | `{ id, userIds[1..25], message? }` | les identifiants d'invitation créés | 3 |
+| `GET party/invites` | — | `[{ id, partyId, partyName, inviterId, message }]` | 240 |
+| `POST party/invite/respond` | `{ inviteId, accept }` | `null`, ou comme `join` si acceptée | 60 |
+| `POST party/start` | `{ id, serverId? }` | la vue de préparation | 20 |
+| `GET party/{id}/ready` | — | la vue de préparation | 400 |
+| `POST party/ready` | `{ id, ready? }` — `ready` vaut `true` par défaut | la vue de préparation | 60 |
+| `POST party/connected` | `{ id }` | `null` | 60 |
+| `POST party/force-start` | `{ id }` | `null` | 20 |
+| `POST party/cancel` | `{ id }` | `null` | 30 |
+| `POST party/end` | `{ id }` | `null` | 20 |
+| `GET party/{id}/reserve/offer?serverId=` | — | l'offre de réservation | 240 |
+| `POST party/reserve` | `{ partyId, serverId, minutes, private?, note? }` | la réservation | 10 |
+| `POST party/reserve/cancel` | `{ reservationId }` | la réservation | 30 |
+
+Chaque limite est par membre et, hormis les deux lectures par interrogation ci-dessous, partagée avec le bucket du même nom du site web. `POST party/start` avec un `serverId` puise aussi dans le bucket de définition de serveur du site web (30 par 5 minutes), de sorte qu'on ne peut pas s'en servir pour changer le serveur d'une party plus vite que le site ne le permet. `POST party/create` a aussi les contrôles du site web : un hôte qui a déjà une party active est refusé avec un `409` (`conflict`), et celui qui a dépassé le budget quotidien de parties reçoit un `429` (`rate_limited`) avec l'attente dans le message. Les deux sont ici des refus nommés, alors que la création de l'API d'intégration répond encore par un `500` nu. Une limite atteinte est un `429` avec `retryAfter`.
+
+### L'objet party
+
+Plat : la [party de l'API d'intégration](/learn/api/integration/parties#lire-une-party) avec `stage` et `members` à l'intérieur.
+
+```json
+{
+  "id": "4471", "name": "Scrim", "type": "PUBLIC", "techType": "NATIVE",
+  "maxUsers": 10, "users": 4, "stage": "LOBBY",
+  "startTime": "2026-09-23T20:00:00.000Z", "endTime": null,
+  "mapName": null, "gameMode": null, "hostId": "clx…", "appId": 3, "serverId": null,
+  "members": [
+    {
+      "userId": "clx…", "displayName": "Ashley", "gameName": null,
+      "role": "HOST", "state": "JOINED", "presence": "NONE",
+      "joinedAt": "…", "leftAt": null, "readyAt": null, "connectedAt": null,
+      "score": 0, "kills": 0, "deaths": 0, "assist": 0
+    }
+  ]
+}
+```
+
+Elle est contrôlée exactement comme la page de la party. La visibilité même de la party, la transmission de son effectif, et chaque membre via la [résolution de confidentialité](/learn/account/privacy) propre au lecteur — un membre anonyme, un membre qui s'est retiré des listes et un membre bloqué par l'un ou l'autre côté sont **omis** plutôt que nommés. `hostId` vaut `null` quand l'hôte est quelqu'un que ce lecteur n'a pas le droit de nommer.
+
+<Callout type="warning" title="La ligne de l'appelant est toujours là">
+Quel que soit son état, et même après que la party lui est devenue invisible. Un jeu interroge ceci pour apprendre ce qui est arrivé à son joueur, et expulsé, banni et parti sont des choses différentes à lui dire. Un membre expulsé d'une party `PRIVATE` ne pourrait plus la voir selon la règle ordinaire — sans cela, l'expulsion se lirait comme la disparition de la party.
+</Callout>
+
+### Là où cela diffère du site web
+
+<Params>
+  <Param name="heartbeat">
+    Refuse avec `party.heartbeat.deny.member` quand le joueur n'est plus dans la party — expulsé, ou retiré après un silence suffisant — là où la procédure du site web répond `{ alive: false }`. Un client traite le refus comme « vous êtes dehors ».
+  </Param>
+  <Param name="invite/respond">
+    Accepter **rejoint** aussi, via l'adhésion ordinaire, la capacité et les bannissements décident donc toujours. Une party qui s'est remplie depuis l'invitation répond `party.join.deny.full`, et l'invitation reste utilisable.
+  </Param>
+  <Param name="start">
+    Ouvre la phase de préparation sur un serveur — `serverId` s'il est donné (ce doit être le jeu de la party), sinon celui que la party a déjà, et `party.search.err.noServer` quand il n'y en a pas. La [recherche](/learn/parties/matchmaking) par critères du site web n'est **pas** proposée ici : un jeu qui veut qu'on trouve un serveur en choisit un lui-même.
+  </Param>
+  <Param name="{id}/ready">
+    Un `GET` qui **fait avancer** la phase, comme celui du site web : sa lecture est ce qui déclenche un démarrage automatique dont le compte à rebours a expiré. Il est idempotent, l'interroger est donc sans risque.
+  </Param>
+  <Param name="create">
+    Saute le captcha du formulaire du site web — l'appelant détient un jeton émis pour un membre connecté, ce qu'un captcha représente — et conserve tous les autres contrôles, y compris le budget quotidien de parties.
+  </Param>
+</Params>
+
+La réservation est `{ id, partyId, serverId, status, private, startsAt, endsAt, releasedAt, requestedById, note }` — la même forme que celle que le serveur réservé lit depuis [`GET /party/reservation`](/learn/api/integration/parties#apprendre-quun-serveur-est-réservé).
+
+### Budgets d'interrogation
+
+Deux lectures n'ont pas de procédure du site web à qui emprunter une limite, elles ont donc des buckets propres à l'application :
+
+| Route | Bucket |
+| --- | --- |
+| `GET party/mine` | `app:party-mine` |
+| `GET party/invites` | `app:party-read` |
+
+Les limites sont dans le tableau ci-dessus (600 et 240 par 5 minutes). `party/mine` est dimensionné pour **trois clients sur un même compte** interrogeant la phase de préparation toutes les 1,5 seconde. Les deux partageaient auparavant un bucket, jusqu'à ce qu'un joueur avec le lecteur web ouvert dans un onglet *et* le jeu de bureau lancé se provoque des 429 en pleine phase.
+
+## Amis
+
+Le flux d'amitié du site web, règle pour règle :
+
+- **Une ligne par paire**, quel que soit celui qui a demandé en premier.
+- **Demander à quelqu'un qui vous a déjà demandé vaut acceptation.**
+- Après un refus, **seul l'expéditeur refusé attend** sept jours ; une nouvelle demande réutilise la ligne, retournée vers le nouveau demandeur.
+- Seul le destinataire peut répondre. Retirer supprime la ligne.
+
+| Route | Corps / requête | `data` | Limite |
+| --- | --- | --- | --- |
+| `GET friends` | — | `[{ userId, displayName, avatarUrl, presence }]` | 120 par minute |
+| `GET friends/requests` | — | `{ incoming: [Request], outgoing: [Request] }` | 120 par minute |
+| `POST friends/request` | `{ userId }` | `{ id }` | 20 par 5 minutes, durable |
+| `POST friends/respond` | `{ requestId, accept }` | `null` | 60 par 5 minutes, durable |
+| `POST friends/cancel` | `{ requestId }` — l'`id` d'une demande `outgoing` | `null` | 20 par 5 minutes, durable |
+| `POST friends/remove` | `{ userId }` | `null` | 30 par 5 minutes, durable |
+
+Un `Request` est `{ id, userId, displayName, createdAt }`. `id` est un **entier** et repart comme `requestId` ; `userId` désigne toujours l'*autre* personne.
+
+`GET friends` liste ceux que liste le dock d'amis du site web : un blocage dans un sens ou l'autre, ou un membre qui s'est retiré des listes sociales, est omis.
+
+<Details title="Codes de refus">
+
+| `code` | Quand |
+| --- | --- |
+| `friends.request.deny.self` | Se demander soi-même |
+| `friends.request.deny.notFound` | Aucun membre de ce genre, **ou bloqué** — jamais distingués |
+| `friends.request.deny.closed` | Le membre a désactivé les demandes d'ami |
+| `friends.request.deny.already` | Déjà amis |
+| `friends.request.deny.pending` | Vous avez déjà demandé et il n'a pas répondu |
+| `friends.request.deny.cooldown` | Il vous a refusé il y a moins de sept jours |
+| `friends.respond.deny.notFound` | Pas une demande en attente qui vous est adressée (un demandeur bloqué lit la même chose) |
+| `friends.cancel.deny.notFound` | Pas une demande en attente que vous avez envoyée — déjà répondue, retirée, ou celle de quelqu'un d'autre |
+| `friends.remove.deny.notFriends` | Pas amis |
+
+</Details>
+
+<Callout type="info" title="Introuvable et bloqué se lisent pareil à dessein">
+Une réponse « bloqué » distincte apprendrait à quiconque a été bloqué qu'il l'a été.
+</Callout>
+
+## Présence
+
+Ce qu'un jeu signale sur l'endroit où se trouve son joueur, pour que ses amis puissent le suivre.
+
+<Endpoint method="POST" path="/api/app/v1/presence" auth="Token">
+Signaler où est le joueur. Répond `{ ttlSec }`. Limité à 60 par minute.
+</Endpoint>
+
+```json
+{ "status": "in_game", "serverId": 4821, "partyId": "4471", "joinable": true, "detail": "Round 3" }
+```
+
+<Endpoint method="GET" path="/api/app/v1/presence?userIds=a,b" auth="Token">
+La présence des amis, indexée par identifiant d'utilisateur. Au plus 100 identifiants, séparés par des virgules. Limité à 120 par minute.
+</Endpoint>
+
+```json
+{
+  "status": "in_game",
+  "appId": 3, "appName": "Fatal Contact",
+  "serverId": 4821, "serverName": "EU #1",
+  "partyId": "4471",
+  "joinable": true,
+  "detail": "Round 3",
+  "updatedAt": "2026-09-23T20:00:10.000Z"
+}
+```
+
+`status` vaut `offline`, `online`, `in_game` ou `away`.
+
+<Params>
+  <Param name="Un envoi vit ttlSec après le dernier">
+    Ensuite elle se lit comme hors ligne ; publier `offline` l'efface aussitôt. Envoyez le battement bien à l'intérieur de la fenêtre — gs-friends publie assez souvent pour que deux envois perdus ne fassent pas clignoter un joueur hors ligne.
+  </Param>
+  <Param name="Chaque envoi remplace toute la présence">
+    Un champ omis est effacé, pas conservé.
+  </Param>
+  <Param name="L'appli est celle du jeton, jamais celle de l'envoi">
+    Un `serverId` caché ou d'un autre jeu, et un `partyId` dont le joueur n'est pas membre, sont **retirés** de l'envoi plutôt que refusés. `joinable` ne veut rien dire sans l'un d'eux et est retiré avec eux.
+  </Param>
+  <Param name="Seul un jeton de jeu situe son joueur">
+    Un jeton d'appareil n'est lié à aucun jeu, son envoi conserve donc `status` et `detail` et abandonne `serverId`, `partyId` et `joinable` — sans jeu auquel les confronter, il pourrait sinon nommer le serveur de n'importe quel jeu.
+  </Param>
+  <Param name="Sans envoi récent du jeu">
+    Un ami lit la présence propre au site web : actif sur le site vaut `online`, inactif vaut `away`, tout le reste hors ligne.
+  </Param>
+</Params>
+
+**Hors ligne est vide** : chaque champ pouvant être nul est null, `joinable` false, `updatedAt` null. C'est la réponse pour un envoi expiré, un `offline` publié et **un membre dont les [paramètres de confidentialité](/learn/account/privacy) masquent l'activité** — qui se lit hors ligne pour tous, amis compris.
+
+Ce qu'on dit à un lecteur est vérifié contre ce qu'il pourrait voir sur le site : une party `PRIVATE`, ou terminée, n'est pas nommée, ni un serveur caché.
+
+<Callout type="warning" title="Amis seulement — et pas « hors ligne » pour les inconnus">
+`GET presence` **omet** quiconque n'est pas ami de l'appelant, au lieu de répondre hors ligne pour lui. « Hors ligne » confirmerait encore que l'identifiant désigne quelqu'un.
+</Callout>
+
+| `code` de refus | Quand |
+| --- | --- |
+| `presence.deny.status` | `status` n'est pas l'un des quatre |
+| `presence.deny.detail` | `detail` de plus de 128 caractères |
+| `presence.deny.batch` | Plus de 100 identifiants |
+
+<Related>
+- [Les parties, conceptuellement](/learn/parties)
+- [Rejoindre une party](/learn/parties/joining)
+- [Les parties dans l'API d'intégration](/learn/api/integration/parties) — la moitié serveur
+- [Confidentialité](/learn/account/privacy)
+- [gs-party](/learn/godot/addons/gs-party) et [gs-friends](/learn/godot/addons/gs-friends)
+</Related>

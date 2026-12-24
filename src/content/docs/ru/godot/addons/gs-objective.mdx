@@ -1,0 +1,80 @@
+---
+title: "gs-objective"
+description: "То, ради чего идёт раунд: контрольная точка, бомба для установки и разминирования, груз на маршруте, захват флага, сопровождение и таймер удержания. Шесть видов, без тела, формы столкновения и узла."
+navTitle: "gs-objective"
+order: 300
+badge: new
+keywords:
+  - "objective"
+  - "control point"
+  - "capture"
+  - "bomb"
+  - "payload"
+  - "cart"
+  - "flag"
+  - "ctf"
+  - "escort"
+  - "holdout"
+source:
+  - dev02:godot/gs-objective/README.md
+---
+
+`gs-objective` решает, когда цель раунда достигнута. В [gs-match](/learn/godot/addons/gs-match) есть `report_objective` — число, которое увеличивает игра, — и ничего, что решало бы, *когда* его вызывать.
+
+Цель здесь — это правило о месте: без тела, формы столкновения и узла, поэтому она работает в headless-режиме, в 2D на плоскости XZ и в зеркалирующем клиенте. Требуется только `gs-core`. Всё, что она знает о мире, приходит через callable на `GSObjectivePresence`: четыре, которые принимает `of()` и требует `validate()` (кто играет, где каждый, его команда, жив ли он), и три необязательных (`capture_value_fn`, `may_capture_fn`, `may_block_fn`). Завершения уходят ещё через один — `score_fn` менеджера.
+
+## Шесть видов
+
+Это форматы раундов, к которым пришли командные и кооперативные шутеры, сведённые к минимальному набору, ещё различающему их. Игра без них — это deathmatch, что один gs-match уже умеет.
+
+| | |
+| --- | --- |
+| `CAPTURE` | Контрольная точка. |
+| `BOMB` | Установить и разминировать. |
+| `PAYLOAD` | Тележка, которую толкают по маршруту. |
+| `FLAG` | Принести их флаг к своему. |
+| `RESCUE` | Вывести кого-то под охраной. |
+| `HOLDOUT` | Владеть или выжить в течение N. |
+
+## Использование
+
+```gdscript
+var objectives := GSObjectiveManager.new()
+objectives.presence = GSObjectivePresence.of(
+    roster.keys, world.position_of, match_node.team_of, world.is_alive
+)
+objectives.score_fn = func(id, team, by, points, player_points):
+    match_node.report_objective(by, id, tick, points)
+
+var res := objectives.setup(map.objectives)
+if not res.ok:
+    push_error(res.error.message)
+add_child(objectives)
+
+# Once per physics tick, from the game's own tick loop:
+objectives.advance(tick)
+```
+
+Клиент зеркалит, а не решает:
+
+```gdscript
+mirror.authoritative = false
+mirror.setup(map.objectives)
+mirror.apply_wire(wire_from_the_server)
+```
+
+## Всё дело в числах
+
+Каждому двадцать лет, и каждое несущее:
+
+- **Больше захватчиков — быстрее захват, с убывающей отдачей.** n-й игрок добавляет `1/n`. Линейность превращает точку в подсчёт голов.
+- **Две команды одновременно ставят захват на паузу** (`block_style` по умолчанию; старый ломающий стиль — другой вариант), а защитник получает зачёт, только если атакующие дошли хотя бы до половины: поощряя игрока за стояние на своей точке, вы учите его стоять на своей точке.
+- **Брошенный захват убывает** за девяносто секунд, а не отскакивает назад, в овертайме в шесть раз быстрее.
+- **Тележка едет со скоростью 0.55, 0.77 и 1.0** от полной при одном, двух и трёх и более толкающих. Подобрано вручную, а не кривой, чтобы второй толкающий имел смысл, а четвёртого лучше отправить куда-то ещё.
+- **Склон работает сам.** На спуске тележка катится без людей, поэтому защитник, переставший толкать наверху, всё равно проиграл склон.
+
+<Related>
+- [gs-match](/learn/godot/addons/gs-match) — что засчитывает то, о чём здесь сообщается
+- [gs-team](/learn/godot/addons/gs-team) — стороны, между которыми идёт борьба за захват
+- [gs-map](/learn/godot/addons/gs-map) — откуда берётся расстановка целей
+</Related>

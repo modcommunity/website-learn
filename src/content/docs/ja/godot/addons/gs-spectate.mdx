@@ -1,0 +1,72 @@
+---
+title: "gs-spectate"
+description: "誰が誰を観ているか、サーバーが何を見せるか、カメラがどこにあるか。観戦モード、強制カメラの方針、デスカメラの連鎖、配信ディレイを扱います。"
+navTitle: "gs-spectate"
+order: 210
+badge: new
+keywords:
+  - "spectate"
+  - "spectator"
+  - "observer"
+  - "camera"
+  - "death cam"
+  - "freeze cam"
+  - "broadcast delay"
+source:
+  - dev02:godot/gs-spectate/README.md
+---
+
+`gs-spectate` は観戦者が誰を観てよいかを決め、そのカメラの位置を計算します。カメラである前に競技の公正さを守る仕組みです。カメラ自体はベクトル演算 4 行で、残りは観戦視点が不正に使われるために存在します。
+
+`gs-core` が必要です。
+
+## 使い方
+
+```gdscript
+var spectate := GSSpectatorManager.new()
+spectate.participants_fn = roster.keys
+spectate.team_fn = match_node.team_of
+spectate.alive_fn = world.is_alive
+spectate.pose_fn = world.eye_transform_of     # eyes, not the body's origin
+spectate.setup()
+add_child(spectate)
+
+spectate.next_target(me)
+spectate.set_mode(me, GSSpectatorView.Mode.CHASE)
+```
+
+次に、別途、ティックごとに 1 回、フレームごとに 1 回呼びます。
+
+```gdscript
+spectate.advance(tick)
+camera.global_transform = spectate.camera_of(me)
+```
+
+トランスフォームを計算するだけでカメラには触れません。だから 1 つのマネージャーで 3D リグ、2D リグ（`camera_2d_of` は位置と角度を返します）、ヘッドレスのスイートに対応できます。
+
+クライアントは `targets_for(me)` から切り替えリストを作り、`may_watch(me, them)` で項目をグレー表示するため、サーバーが拒否する名前は表示されません。
+
+## サーバー側の 2 つのルール
+
+| | |
+| --- | --- |
+| **強制カメラ** | `all`、自チームのみ、または誰も不可。番号は運営者が覚えて打っているものと同じです。「自チームのみ」は一人称も強制します。味方の後ろの追従カメラは、その味方には見えない角の先が見えるからです。 |
+| **配信ディレイ** | カメラは過去のティックを参照するため、観戦者がリアルタイムの偵察情報にはなりません。配信では 90 秒が一般的な既定値で、競技サーバーでは数秒です。 |
+
+## デスカメラの連鎖
+
+```gdscript
+spectate.on_death("ada", where_they_fell, "bob", tick)
+```
+
+死体を映すデスカム、キラーを映すフリーズカム、そして実際の観戦対象へと、3 つのタイマーが順に引き継ぎます。最後の引き継ぎは、自作するゲームがよく抜かすもので、リスポーンまでキラーを見続けることになります。
+
+何も調べずに計算した追従カメラやデスカメラは壁の中に入ることがあります。3D の観戦カメラを描くクライアントでは `camera_world`（と、レベルの衝突レイヤーを指定した `camera_mask`）を設定してください。両方とも gs-core の `GSCameraProbe` でレベルの外に出されます。追従カメラは対象の目の方向へ、デスカメラは倒れた場所の上の点へ移動してからキラーに向け直します。デスカメラとキラーの間にレベルがある場合は、キラーと反対側に死体から離れて死体を見ます。これは死亡ごとに 1 回だけ判定するので、キラーがドアを通ってもカメラが 2 か所の間で切り替わりません。プローブは観戦者ごとに 1 つで、`forget` まで保持されます。その緩和は壁に入らないためだけのもので、スムージングではありません。未設定ならトランスフォームは以前とまったく同じで、サーバーや 2D ゲームに適しています。
+
+タイマーが動く側、つまり権威側で呼んでください。ミラーするクライアントはタイマーを動かさないため、そこでの `on_death` は拒否されます。クライアントはビューのワイヤー形式を通じて連鎖を知らされます。そこに死亡位置が含まれるので、デスカメラがワールド原点から描かれることはありません。
+
+<Related>
+- [gs-team](/learn/godot/addons/gs-team): この上に重ねる陣営を考慮した方針
+- [gs-player](/learn/godot/addons/gs-player): 観戦者は体を持たない参加者
+- [gs-match](/learn/godot/addons/gs-match): 「ラウンド終了」の出どころ
+</Related>

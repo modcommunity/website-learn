@@ -1,0 +1,85 @@
+---
+title: "gs-achievements"
+description: "プレイヤーが獲得したものを、数値に対するルールとして扱います。カウンター、自己ベスト、段階、非表示と秘密の項目、サーバーが起動時に検証するカタログ、差し替え可能なストア、バックボーンへのバッチ報告です。"
+navTitle: "gs-achievements"
+order: 410
+badge: new
+keywords:
+  - "achievements"
+  - "unlocks"
+  - "progress"
+  - "tiers"
+  - "hidden"
+  - "secret"
+  - "stats"
+source:
+  - dev02:godot/gs-achievements/README.md
+---
+
+`gs-achievements` は実績を、付与する側のコードではなくデータ（プレイヤーごとの数値に対するルール）として記述します。付与コード内の条件は、一覧にも、進捗表示にも、セーブの照合にも使えません。
+
+`gs-core` が必要です。数値の自然な供給元は [gs-stats](/learn/godot/addons/gs-stats) で、バックボーンクライアントは [gs-auth](/learn/godot/addons/gs-auth) が提供します。どちらもソースでは名指ししません。
+
+## 使い方
+
+```gdscript
+var catalogue := GSAchievementCatalogue.of([
+    GSAchievement.counter(&"k10",  "First Blood", &"kills", 10),
+    GSAchievement.counter(&"k100", "Centurion",   &"kills", 100),
+    GSAchievement.make(&"flawless", "Flawless", [
+        GSAchievementRule.make(&"round_wins", 1),
+        GSAchievementRule.make(&"deaths", 0, GSAchievementRule.Op.AT_MOST),
+    ]),
+])
+
+var tracker := GSAchievementTracker.new()
+tracker.catalogue = catalogue
+tracker.store = GSAchievementStoreFile.new("user://achievements")
+tracker.unlocked.connect(func(player: String, a: GSAchievement) -> void:
+    hud.toast("%s unlocked" % a.display_name))
+add_child(tracker)
+
+await tracker.begin(player_key)         # loads their lifetime numbers
+tracker.record(player_key, &"kills", 1)
+await tracker.end(player_key)           # saves
+```
+
+`record()` はルールが宣言した種類に従って統合します。カウンターは加算し、ベストは良い方を残します。1 回の呼び出しですべての統計を扱え、ゲームが取り違えることはありません。
+
+カタログの検証はメッシュもアイコンもシーンも読み込まないため、専用サーバーが誰が何を獲得したか判定して報告できます。[gs-loadout](/learn/godot/addons/gs-loadout) と同じ規則です。
+
+## gs-stats と使う
+
+```gdscript
+var link := GSAchievementStatsLink.new()
+link.tracker = tracker
+link.stats = stats_tracker
+add_child(link)
+```
+
+<Callout type="warning" title="セッション合計は通算の差分ではない">
+gs-stats の `recorded` シグナルはプレイヤーの**セッション**合計を運びますが、実績は通算を対象にします。`record()` に直結すると、キルのたびに累計が加算されます。2 回目で 3、3 回目で 6、4 回目で 10 です。
+
+連携はベースラインを保持して差分を登録し、合計が下がった場合は負の差分ではなく新しいセッションとして扱います。
+</Callout>
+
+## 表示する
+
+```gdscript
+for row in tracker.listing(player_key):
+    print(row["name"], row.get("progress", row.get("unlocked")))
+```
+
+非表示の項目は獲得まで現れず、秘密の項目は説明なしで届きます。絞り込みは UI ではなくここで行います。描画側で隠した説明も、クライアントには送られているからです。
+
+## バックボーンへの報告
+
+`report_to_backbone` を設定すると、トラッカーが自身の `GSAchievementReporter` を動かします。`report_interval` 秒ごと（既定は 10）にカタログを一度宣言し（到達できない間は待ち時間を倍にして再試行し、拒否されたら破棄）、待機中の解除を 1 バッチで送ります。そのためラウンド終了で 12 個付与しても 1 リクエストです。`report_app` は宣言と一緒に送るアプリ ID で、`await tracker.report()` は必要時の送信です。終了しようとするホストは代わりに `await tracker.drain()` を呼びます。変更のあった全プレイヤーを保存し、キューにあるものをすべて送り、`report()` ならすぐに戻る場面でも、進行中の送信があれば完了を待ちます。一時的な理由で失敗したバッチは、キューの先頭に戻ります。タイマーをトラッカーが持つのは、ホストがすでに配置する唯一のノードだからです。以前はファミリーの誰もキューを流さず、解除は上限で捨てられるまで残り続けました。
+
+サイトはレポーターが使う 3 つのルート（`define`、`unlock`、`player`）を送信形式のまま提供します。200 が `refused` の解除（サイトに定義のない実績）を挙げた場合、レポーターは ERROR で記録します。その解除は失われ、以前は誰も知らせませんでした。
+
+<Related>
+- [gs-stats](/learn/godot/addons/gs-stats) — 数値の自然な供給元
+- [gs-leaderboard](/learn/godot/addons/gs-leaderboard) — バックボーンが保存するもう一つのもの
+- [Integration API](/learn/api/integration) — レポーターのバックボーン側
+</Related>

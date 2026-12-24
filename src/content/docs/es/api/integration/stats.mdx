@@ -1,0 +1,182 @@
+---
+title: "Estadísticas"
+description: "Cifras por jugador que guarda un juego: declararlas, registrar lecturas y cómo se combina una lectura con el valor ya guardado."
+navTitle: "Estadísticas"
+order: 40
+keywords:
+  - "counter"
+  - "gauge"
+  - "kills"
+  - "playtime"
+  - "metrics"
+  - "telemetry"
+  - "player stats"
+source:
+  - docs/api/integration-api.md
+  - src/app/api/integration/v1/stats
+  - src/app/api/app/v1/stats
+---
+
+Las estadísticas son los números que un juego guarda **por jugador**: bajas, saltos, metros recorridos, segundos jugados, un nivel, una velocidad máxima.
+
+<Callout type="info" title="Una estadística no es una clasificación">
+Una [tabla de clasificación](/learn/api/integration/leaderboards) es un número por jugador, ordenado. Una estadística son muchos números por jugador, acumulados, y aquí nada ordena nada al escribir.
+
+«Más bajas» es una tabla que un juego puede declarar sobre su estadística `kills`, o la lectura `top` de abajo. **La estadística es el hecho y la tabla es una vista de él.**
+</Callout>
+
+Como con las clasificaciones, nada en el cuerpo nombra una app o un servidor: el token decide de quién son las estadísticas. Una credencial con ámbito de app guarda las del juego; una con ámbito de servidor, las de ese servidor.
+
+## Declarar una estadística
+
+<Endpoint method="POST" path="/api/integration/v1/stats/define" auth="Integration" scope="STATS_WRITE">
+Declarar las estadísticas que guarda el juego. Idempotente: envía la tabla entera al arrancar y solo se mueven las que cambien.
+</Endpoint>
+
+```json
+{
+  "stats": [
+    { "key": "kills",     "name": "Kills",     "kind": "COUNTER" },
+    { "key": "level",     "name": "Level",     "kind": "GAUGE" },
+    { "key": "top_speed", "name": "Top speed", "kind": "BEST", "unit": "m/s", "decimals": 1 },
+    { "key": "best_lap",  "name": "Best lap",  "kind": "LOWEST", "decimals": 3 }
+  ],
+  "ts": 1735689600,
+  "nonce": "…"
+}
+```
+
+```json
+{ "ok": true, "created": 4, "updated": 0 }
+```
+
+Topes: **25 estadísticas por petición, 200 por propietario.** Por estadística, `key` es un identificador de 64 caracteres como máximo (letras, dígitos, punto, guion bajo, dos puntos, guion, empezando por letra o dígito), `name` de 1 a 120 caracteres, `description` 500 como máximo, `kind` es `COUNTER` por defecto, `decimals` de 0 a 6 (por defecto 0), `unit` 16 caracteres como máximo y `visible` es `true` por defecto. `define` y `submit` aceptan `POST` y `PUT`; las dos lecturas son solo `GET`, y cualquier otro verbo es un `405` con cabecera `Allow`. Una credencial no ligada a una app ni a uno de sus servidores es un `400`.
+
+### El tipo es todo el contrato
+
+Dice cómo una lectura nueva se combina con el valor guardado, y es lo único en lo que tienen que coincidir el servidor que cuenta, el informador que agrupa y este sitio:
+
+| Tipo | Ante una lectura nueva |
+| --- | --- |
+| `COUNTER` | La **suma**. Bajas, saltos, metros, segundos jugados |
+| `GAUGE` | **Reemplaza** el valor guardado. Un nivel, un rango, una puntuación |
+| `BEST` | Conserva el **mayor**. Velocidad máxima, racha más larga |
+| `LOWEST` | Conserva el **menor**. Una marca personal donde gana el menor |
+
+Una primera lectura queda tal cual sea cual sea el tipo: el primer delta de un contador es su primer total, y un `LOWEST` comparado con un cero implícito nunca podría superarse.
+
+<Callout type="danger" title="Un tipo nunca cambia">
+Un `define` que nombra una estadística existente con otro tipo se rechaza para esa estadística, en `refused[]`, y el resto se aplica.
+
+Un contador redefinido como gauge haría que cada total guardado se releyera como una lectura, y todos los valores estarían mal desde entonces **sin que nada falle**. Declara una clave nueva en su lugar.
+</Callout>
+
+## Registrar lecturas
+
+<Endpoint method="POST" path="/api/integration/v1/stats/submit" auth="Integration" scope="STATS_WRITE">
+Hasta cincuenta jugadores por petición, una lectura por estadística cada uno.
+</Endpoint>
+
+```json
+{
+  "players": [
+    {
+      "player": "srv-scoped-pseudonym",
+      "name": "Christian",
+      "stats": { "kills": 3, "level": 5, "top_speed": 41.2, "best_lap": 40.117 }
+    }
+  ],
+  "ts": 1735689600,
+  "nonce": "…"
+}
+```
+
+```json
+{ "ok": true, "players": 1, "readings": 4 }
+```
+
+`players` tiene de 1 a 50 entradas. Cada `player` es la clave del servidor (hasta 64 caracteres de letras, dígitos, punto, guion bajo, dos puntos, guion), `name` de 1 a 64 caracteres, y `stats` es un mapa de 1 a 200 lecturas, cada una un número finito dentro de ±1e12. Una lectura rechazada se nombra en `refused`, que se omite cuando está vacío.
+
+**Lo que llega es un delta, no un total.** Un informador funde todo lo que le pasó a un jugador desde su último envío en una sola fila, con las mismas reglas de tipo: `kills: 3` significa «suma tres» y `top_speed: 41.2` significa «lo mejor desde la última vez fue 41.2». Cada lectura se combina después con el valor guardado según el tipo de su estadística.
+
+Eso permite que dos servidores informen del mismo jugador sin que uno pise al otro, y hace irrelevante el orden en que llegan los lotes.
+
+**La estadística ya debe existir.** Una lectura de una no declarada se rechaza por nombre en `refused[]` — no tiene tipo, así que nada podría combinar la segunda lectura —, y el resto del lote se aplica.
+
+Un valor combinado que pase de ±1e12 se **recorta en vez de rechazarse**, porque el delta que lo pasó estaba bien por sí solo. Una estadística guarda valores de **50 000 jugadores** y, pasado eso, poda los peores según su tipo.
+
+`player` nunca es un id de usuario del sitio y nunca se resuelve a uno: la misma regla que en una [entrada de clasificación](/learn/api/integration/leaderboards#player-nunca-es-una-cuenta-del-sitio), por la misma razón. Como la clave está acotada a la *credencial*, un jugador en dos servidores de un juego son dos claves que nada puede unir. **Esa es la propiedad de privacidad, no un fallo.**
+
+## Volver a leerlas
+
+<Endpoint method="GET" path="/api/integration/v1/stats/player" auth="Integration" scope="STATS_READ">
+Todos los valores que un jugador tiene bajo el propietario de la credencial.
+</Endpoint>
+
+```
+GET /api/integration/v1/stats/player?player=srv-scoped-pseudonym
+```
+
+```json
+{
+  "ok": true,
+  "player": "…",
+  "name": "Christian",
+  "stats": [
+    { "key": "kills", "name": "Kills", "kind": "COUNTER", "unit": "", "decimals": 0, "value": 412 }
+  ]
+}
+```
+
+`player` es obligatorio. Para un marcador que muestre cifras de toda la vida junto a las de la sesión. Un jugador sin nada registrado responde una lista `stats` vacía y un `name` `null`.
+
+<Endpoint method="GET" path="/api/integration/v1/stats/top" auth="Integration" scope="STATS_READ">
+Una estadística leída como ranking.
+</Endpoint>
+
+```
+GET /api/integration/v1/stats/top?stat=kills&offset=0&limit=25&player=srv-scoped-pseudonym
+```
+
+```json
+{
+  "ok": true,
+  "stat": { "key": "kills", "name": "Kills", "kind": "COUNTER", "unit": "", "decimals": 0, "players": 1204 },
+  "rows": [ { "rank": 1, "player": "…", "name": "…", "value": 9130 } ],
+  "self": { "rank": 37, "player": "…", "name": "…", "value": 412 }
+}
+```
+
+`stat` es obligatorio, `offset` va de 0 a 100 000 (por defecto 0), `limit` de 1 a 100 (por defecto 25), y `player` es opcional y rellena `self` (si no, es `null`). Una estadística nunca declarada es un `404` con `No such stat.`
+
+Un `LOWEST` se ordena de menor a mayor; todo lo demás, de mayor a menor. Los puestos son derivados y `self` es el recuento de valores estrictamente mejores más uno, igual que en [la lectura de clasificaciones](/learn/api/integration/leaderboards#leer-una-tabla).
+
+## Cifras autodeclaradas
+
+El **propio cliente** de un jugador puede registrar lecturas sobre sí mismo, con la credencial del jugador en vez de la de una integración:
+
+<Endpoint method="POST" path="/api/app/v1/stats/submit" auth="App token">
+`{ "app": 12, "stats": { "launches": 1 } }`
+</Endpoint>
+
+`GET /api/app/v1/stats/me?app=<id>` y `GET /api/app/v1/stats/top?app=<id>&stat=<key>` las vuelven a leer. El `app` sale de un token de sesión de juego cuando lo hay y es obligatorio con un token de dispositivo; una sesión de juego que nombre otra app se rechaza en vez de obedecerse.
+
+La estadística debe ser una que la app haya declarado con `define`: **un cliente no puede declarar.**
+
+Estas van a las **mismas filas** que registra y lee una integración con ámbito de app, porque la clave del cliente es la clave del miembro para el ámbito `app:<id>`: exactamente a lo que resuelve el objetivo de una credencial con ámbito de app, y exactamente lo que [`play/scope-key`](/learn/api/app/play#la-clave-de-jugador-con-ámbito) entrega al cliente para ese ámbito. Así, el propio servicio de la app lee el diario autodeclarado de un jugador y las cifras de sus servidores con una sola llamada `stats/player`, y un servidor que ejecuta el juego ve a ese jugador con el mismo id.
+
+<Callout type="warning" title="Nada prueba una cifra autodeclarada">
+Un juego mantiene todo lo competitivo en su servidor y usa esto para arranques, tiempo en menús, preferencias: **un diario, no un marcador.**
+</Callout>
+
+## Por qué esto no es una columna en una tabla
+
+La tabla de roster del propio sitio supera los cien millones de filas, está cerrada a índices nuevos, y cada columna se cobra a cada fila de roster que el escáner escriba para siempre. Sus columnas son lo que *nosotros* medimos de cualquier servidor de cualquier juego; las estadísticas de un juego las nombra el juego, y un conjunto fijo de columnas anulables no sobrevive ni al segundo juego ni al tercer año.
+
+Una tabla por juego es la otra respuesta equivocada: una migración por juego y ninguna superficie compartida. Así que: **un esquema declarado y filas con esa clave.**
+
+<Related>
+- [Clasificaciones](/learn/api/integration/leaderboards)
+- [Avatares](/learn/api/integration/avatars): de dónde viene la clave de jugador con ámbito
+- [API de integración](/learn/api/integration)
+</Related>

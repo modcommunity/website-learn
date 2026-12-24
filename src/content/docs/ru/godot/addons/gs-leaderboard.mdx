@@ -1,0 +1,101 @@
+---
+title: "gs-leaderboard"
+description: "Доски (порядок по одному числу на игрока, ограниченный строковыми ключами), а также статистика игроков, рейтинговые очки, интерфейс хранилища и пакетная отправка в бэкбон TMC."
+navTitle: "gs-leaderboard"
+order: 390
+keywords:
+  - "leaderboard"
+  - "board"
+  - "ranking"
+  - "rank"
+  - "top"
+  - "scores"
+  - "points"
+  - "statistics"
+source:
+  - dev02:godot/gs-leaderboard/README.md
+  - dev02:godot/gs-leaderboard/CLAUDE.md
+  - dev02:godot/gs-leaderboard/docs/backbone.md
+---
+
+Доска — это **порядок по одному числу на игрока, ограниченный строковыми ключами**: «лучшее время на surf_beginner, основная трасса, обычный стиль», «больше всего убийств за неделю» и «лучший счёт арены» — одно и то же с тремя настройками.
+
+Требуется `gs-core`. `gs-auth` необязателен и никогда не импортируется.
+
+```gdscript
+var boards := GSLeaderboardManager.new()
+boards.store = GSLeaderboardStoreMemory.new()
+add_child(boards)
+
+var fastest := GSLeaderboardDef.make(&"fastest", GSLeaderboardDef.Kind.TIME)
+fastest.display_name = "Fastest time"
+fastest.publish = true                # opt in to the site leaderboard
+boards.define(fastest)
+
+# one definition, one board per (map, track, style)
+await boards.submit(&"fastest",
+    {"map": "surf_beginner", "track": "0", "style": "normal"},
+    player_id, player_name, run.time())
+
+var page := await boards.page(&"fastest", {"map": "surf_beginner", ...})
+```
+
+Четыре порядка (`TIME`, `SCORE`, `POINTS`, `PENALTY`) и вывод, отличающий время от счёта. **Хранилище в памяти материализует места при записи**, потому что «я первый?» спрашивают куда чаще, чем пишут; SQL-хранилище вычисляет их при чтении (равные делят место), так как сохранённое место стоит записи на каждого игрока доски при каждой отправке.
+
+## Статистика
+
+```gdscript
+var session := GSStatSet.new()
+session.add(&"jumps", stats.jumps)
+session.add(&"distance", metres)
+session.set_best(&"top_speed", stats.max_speed)
+
+await boards.add_stats(player_id, session)
+await boards.publish_stat(&"most_jumps", {}, player_id, player_name, &"jumps")
+```
+
+Любой счётчик может стать доской. Доски и статистика — разные задачи (одно упорядоченное число против многих накапливаемых), поэтому для второй рядом есть [`gs-stats`](/learn/godot/addons/gs-stats).
+
+## Где подключается игра
+
+<Params>
+  <Param name="Подкласс GSLeaderboardStore">
+    `put`, `page`, `entry_for`, `count_on`, `remove`, `add_stats`, `stats_for`. Есть две реализации: `GSLeaderboardStoreMemory` и `GSLeaderboardStoreSql`, хранящая доски и статистику в настоящих таблицах через драйвер `gs-sql` (через утиную типизацию, так что `gs-leaderboard` не зависит от `gs-sql`). Каждый вызов SQL приостанавливается, поэтому с ним используйте `submit_async`, `page_async` и `entry_for_async`; обычные формы его отклоняют. Меняйте их местами — выше ничего не меняется. **Сортирует менеджер, хранилище не обязано.**
+  </Param>
+  <Param name="GSLeaderboardDef">
+    Вид, отображаемое имя, ключи области, формат значений и `publish` — согласие на таблицу лидеров сайта.
+  </Param>
+  <Param name="GSLeaderboardReporter">
+    Отправляет записи в бэкбон пакетами, сохраняет очередь при сбое и ограничен, чтобы суточное отключение бэкбона не истощило сервер. `boards.reporter.client` принимает `GSBackboneClient` из `gs-auth`.
+  </Param>
+  <Param name="Сигналы">
+    `entry_accepted`, `entry_refused`, `stats_changed`.
+  </Param>
+</Params>
+
+## Отчёты на сайт
+
+```gdscript
+boards.report_to_backbone = true
+boards.reporter.client = backbone_client
+```
+
+Нужна область `LEADERBOARD_WRITE` у интеграции уровня сервера или приложения. По событиям ничего не отправляется: записи ставятся в очередь и сбрасываются пакетами.
+
+<Callout type="info" title="Намеренно псевдонимно">
+Сервер, утверждающий «этот игрок — тот участник», может поставить чьё угодно имя на чей угодно счёт, поэтому связь должен доказывать *игрок*; для этого служат коды устройства и тикеты в [`gs-auth`](/learn/godot/addons/gs-auth).
+</Callout>
+
+<Callout type="warning" title="`to_dictionary()` не должен отдавать свой словарь">
+`Dictionary` в GDScript — ссылка, а `GSLeaderboardDef.scoped()` проходит через него, поэтому каждая доска с областью и её шаблон были **одним объектом**, и все доски сервера получали последнюю запрошенную область. Такое же совмещение ссылок нашлось ещё в трёх местах.
+</Callout>
+
+<Callout type="warning" title="Ключи области сортируются по тексту">
+`scope_key()` строит адрес доски из ключей области по порядку. `Array.sort()` упорядочивает StringName по месту интернирования, а не по тексту, поэтому одна область могла в разных процессах указывать на разные доски (строку хранилища, адрес на сайте). Теперь сортировка по тексту, и ключи `StringName` или смешанные `String` / `StringName` дают одну доску.
+</Callout>
+
+<Related>
+- [`gs-stats`](/learn/godot/addons/gs-stats)
+- [`gs-timer`](/learn/godot/addons/gs-timer)
+- [Integration API](/learn/api/integration/leaderboards)
+</Related>

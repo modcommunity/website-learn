@@ -1,0 +1,100 @@
+---
+title: gs-voice
+description: "Godot 向けのボイスチャット。プッシュトゥトークまたは音声検出によるマイク取り込み、差し替え可能なコーデック、話者ごとのジッターバッファ、そして全員、チーム、半径へのサーバー側ルーティング。"
+navTitle: gs-voice
+order: 200
+keywords:
+  - "voice"
+  - "voice chat"
+  - "VoIP"
+  - "microphone"
+  - "push to talk"
+  - "opus"
+  - "codec"
+  - "jitter buffer"
+  - "proximity chat"
+  - "mute"
+source:
+  - dev02:godot/gs-voice/README.md
+  - dev02:godot/gs-voice/CLAUDE.md
+  - dev02:godot/gs-voice/docs/design.md
+---
+
+`gs-voice` はボイスチャットです。取り込み、差し替え可能なコーデック、話者ごとのジッターバッファ、そしてサーバーで決定するルーティングを提供します。
+
+`gs-core` が必要です。[`gs-moderation`](/learn/godot/addons/gs-moderation) や [`gs-server`](/learn/godot/addons/gs-server) と、どちらもインポートせずに連携します。
+
+| | |
+| --- | --- |
+| **取り込み** | プッシュトゥトーク、またはヒステリシスと余韻を持つ音声検出で、言葉が切れないようにします。 |
+| **コーデック** | `pcm16`（正確）と `adpcm`（帯域は 4 分の 1）。独自のものを登録しても、ほかは何も変わりません。 |
+| **通信** | 話者の完全な 32 ビットピア ID、シーケンス、フレーム長、チャンネル、コーデックを持つ 12 バイトのヘッダー。音声パケットは送信者が何か信頼に足ることをする前に届くため、すべてのフィールドを境界チェックします。 |
+| **再生** | 話者ごとのジッターバッファが並べ替え、重複を捨て、自分の増大に上限を設け、失われたフレームは無音に切らずにフェードします。 |
+| **ルーティング** | 全員、チーム、近接、または自分で書くフィルター。サーバーで決定します。 |
+| **ミュート** | モデレーターのミュートはサーバーで強制されます。プレイヤー自身のミュートリストはそのマシンで適用されます。これらは別の機能で、その違いは重要です。 |
+
+## 最初に知っておくべき 3 つのこと
+
+**何もマイクを勝手に開きません。** ready のときも、エクスポートした既定値で設定フラグが true だったからという理由でも開きません。`start_capture()` はプレイヤーが同意した後に明示的に呼ぶもので、画面に表示できる失敗を返します。
+
+**デバイスはインターフェースの裏にあり、だからこそテストスイートが存在します。** `GSVoiceSource` と `GSVoiceSink` には実装とバッファ実装があるため、スイートはオーディオデバイスをプロセスに持たずに、一方からサンプルを書き込みもう一方から音声を読み出します。ゲート、コーデック、パケット、ルーター、ジッターバッファはすべて、プレイヤーが実行するのと同じコードを走らせます。
+
+**両端は形式を一致させる必要があります。** サンプルレート、フレーム長、コーデックです。`GSVoiceConfig.format_fingerprint()` はハンドシェイクで交換する 1 つの数値です。不一致はエラーにはならず、雑音や速度のおかしい声になるからです。
+
+## サーバーのスイッチとゲームのチャンネル
+
+`sv_voice_enable` はルーターで音声をオフにし、ルーターは何も中継しなくなります（静かに、かつ件数は数えます）。`sv_voice_mode` はゲーム自身の設定より優先してチャンネルを強制します。権威を持つルーターで `GSVoiceRouter.bind_cvars(add, FLAG_REPLICATED)` を使って登録してください。クライアントは `GSVoiceManager.follow_cvars(link)` を呼んでキーを隠すだけで、強制はサーバーが行います。シェルがまだリンクを公開していなければ、`follow_cvars(null)` がそれを待ちます。
+
+**すべてのパケットはルーターの `default_channel` で中継され、クライアントが書いた値は使われません。** このフィールドが一度も読まれていなかった時期があり、チーム音声や近接音声を選んだゲームがすべて全員に中継していました。`honour_packet_channel` でパケットのフィールドに従う動作に戻せます。
+
+## 近接、ギャグ、ミュート
+
+近接音声は、サーバーがリスナーごとに計算してパケットのフラグバイトに載せるゲインです（バージョンは 2 のまま）。半径の外のパケットはそもそも送られず、ルーターはクライアントが書いたゲインビットをリセットします。cvar は `sv_voice_proximity_range`、`_min`、`_falloff`、`_occlusion`、`_occlusion_gain`、`_team_bypass`、`_global_bypass` です。遮蔽は、ゲームが `occlusion_fn` を設定して cvar を有効にするまでオフです。`GSVoiceProximity` は減衰カーブとレイによる遮蔽判定を持ちます。
+
+`GSVoiceLookMute` を使うと、プレイヤーは話者を見て操作できます。`voice_gag` を軽く押すと口封じ、`voice_mute` を 2 回押すとミュートです。どちらもキーを割り当て直せ、**そのプレイヤーのマシンに閉じた**設定で、チャットの `sm` と視線ミュートが打ち消し合わないよう `local_mutes` とは分けて管理します。サーバーは許可するかどうかだけを伝えます。`sv_voice_gag_allowed`、`sv_voice_mute_allowed`、`sv_voice_gag_default` です。
+
+## マイクは最初の押下で開く
+
+`GSVoiceManager.update_talk(held)` は、発話キー（`TALK_ACTION`、`gs_voice_talk`、既定は V）の最初の押下でマイクを開きます。その押下がプレイヤーの同意であり、ブラウザがマイクを許可する前に要求するユーザー操作でもあります。ブラウザ向けの音声ビルドにはプロジェクトの `audio/driver/enable_input` を有効にする必要があり、配信されるゲームではクライアントシェルの設定が効きます。位置に応じた再生には `speaker_position_fn` が必要で、ない場合は声は原点に置かれるのではなく平面的に再生されます。
+
+## ゲームとの接続点
+
+| 変えたいもの | 場所 |
+| --- | --- |
+| バイト列の送り先 | `GSVoiceManager.send_fn`、`GSVoiceRouter.send_fn` |
+| 音声の入力元 | `GSVoiceSource` のサブクラス |
+| 音声の出力先 | `GSVoiceSink` のサブクラス、または `GSVoiceManager.sink_factory` |
+| コーデック | `GSVoiceCodec` のサブクラスと `GSVoiceCodec.register` |
+| 誰の声が誰に届くか | `GSVoiceRouter.team_fn` / `position_fn` / `listener_filter` |
+| 近接範囲内のリスナーに実際に聞こえるか（壁、閉じた扉） | `GSVoiceRouter.can_hear_fn(listener, speaker, listener_at, speaker_at)`。範囲内のリスナーにだけ問い合わせます |
+| そもそも聞いてもらえる人 | `is_voice_muted(peer)` を持ち `gs_mute_source` として登録されたもの |
+| 感触と帯域 | `GSVoiceConfig` |
+
+<Params>
+  <Param name="GSVoiceCodec のサブクラス">
+    `id()`、`encode()`、`decode()`、`bytes_for()`、`is_stateful()`、`reset()`、`duplicate_codec()`。その後 `GSVoiceCodec.register(...)` します。**ここが Opus の GDExtension を差し込む継ぎ目です。** Godot は GDScript に Opus エンコーダーを公開しておらず、同梱の 2 つのコーデックはこの言語でできる範囲のものです。
+  </Param>
+  <Param name="GSVoiceSource / GSVoiceSink のサブクラス">
+    `start`、`stop`、`has_frame` / `can_accept`、`read_frame` / `write_frame`、`is_running`、`describe`。
+  </Param>
+  <Param name="シグナル">
+    `talking_changed`、`speaker_changed`、`frame_sent`、`speech_relayed`、`speech_refused`、`capture_failed`。これらと `input_level()` が音声 HUD に必要なものです。描画はゲーム、または [`gs-ui`](/learn/godot/addons/gs-ui) の担当です。
+  </Param>
+</Params>
+
+## 意図的に含めていないもの
+
+- **Opus。** コーデックのインターフェースは、GDExtension を差し込めるように用意しています。
+- **エコーキャンセルとノイズ抑制。** どちらも本格的な信号処理で、GDExtension で扱うべきものです。プッシュトゥトークがあるので、これらなしでも実用になります。
+- **音声の UI。**
+- **トランスポート。** `send_fn` は [`gs-net`](/learn/godot/addons/gs-net) とまったく同じくバイト列を受け取ります。
+- **マイクが動くことの証明。** デバイス層にはオーディオデバイスが必要なので、ヘッドレスのスイートではカバーできず、気づくのを任せる代わりにそう明記しています。
+
+<Callout type="warning" title="`AudioServer` はサウンドカードがなくても正常だと報告する">
+ヘッドレス実行では `get_mix_rate()` は 44100、`get_input_device_list()` は `["Default"]`、`get_output_latency()` は 0.0 です。`get_driver_name()` だけが `"Dummy"` と言います。ほかのいずれかを基にした能力チェックは、オーディオがまったくないマシンでも通ってしまい、症状は何も問題を報告しないまま取り込みが永遠に無音を返すことです。
+</Callout>
+
+<Related>
+- [`gs-moderation`](/learn/godot/addons/gs-moderation)：再接続しても残るミュート
+- [`gs-server`](/learn/godot/addons/gs-server)
+</Related>

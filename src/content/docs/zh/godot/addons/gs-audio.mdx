@@ -1,0 +1,98 @@
+---
+title: "gs-audio"
+description: "一个不附带任何音频的游戏音频系统——从 id 到路径的目录、按优先级抢占的播放器池、按 id 的并发上限与冷却、距离剔除、带线性滑块的总线、音乐交叉淡化和闪避。"
+navTitle: "gs-audio"
+order: 450
+badge: new
+keywords:
+  - "audio"
+  - "sound"
+  - "music"
+  - "mixer"
+  - "volume"
+  - "ducking"
+  - "voices"
+  - "headless"
+source:
+  - dev02:godot/gs-audio/README.md
+---
+
+`gs-audio` 决定听到什么、多大声、同时多少个，以及没有声卡的机器上会发生什么。
+
+需要 `gs-core`。
+
+## 声音就是一个 id 和一个路径
+
+绝不是已加载的 `AudioStream`。专用服务器无需声卡和文件即可校验整个目录，而以 [gs-cloud](/learn/godot/addons/gs-cloud) 包交付的游戏在运行时挂载，因此做 `preload` 的目录根本无法描述交付内容。
+
+因此 `validate()` 检查除文件是否存在之外的一切；`missing_files()` 是另一个问题，由即将需要它们的客户端提出。
+
+它不附带音频，没有任何文件的游戏仍可发声。`GSAudioSynth` 用正弦扫频、确定性哈希和起音衰减包络烘焙短音效，`GSAudioSinkGodot.bank` 把它们放在文件系统**之后**——一旦 def 已指定的路径上出现真实文件，该文件即胜出，无需改一行代码：
+
+```gdscript
+var bank := GSAudioSynth.bank(catalogue, {
+    &"fire_rifle": GSAudioSynth.Voice.SHOT,
+    &"hit_marker": GSAudioSynth.Voice.BLIP,
+})
+(audio.sink as GSAudioSinkGodot).bank = bank
+```
+
+颗粒感来自哈希而非 `randf()`，因此音效库在每台机器、每次运行中逐字节一致，测试可以对它做断言，而不是靠听。
+
+## 用法
+
+```gdscript
+var audio := GSAudioManager.new()
+audio.catalogue = my_catalogue
+add_child(audio)
+audio.setup()                        # picks a sink by asking the driver's name
+
+audio.listener_position = camera.global_position   # once a frame; culling needs it
+audio.play(&"ui_click")
+audio.play_at(&"rifle", muzzle.global_position)
+audio.play_music(&"combat", 1.5)     # crossfade; asking for what is playing does nothing
+audio.duck(&"radio")                 # reference-counted, so two ducks do not fight
+```
+
+正在播放的声音无需重启即可调整：`audio.shape(handle, volume_scale, pitch_scale)` 接受与 `play()` 相同的线性倍率，叠加在 def 的增益和句柄开始时随机出的音高之上，因此每帧调整的引擎循环两者都保留。一旦该声部结束或被抢占，它返回 `false`，即重新开始的信号；`audio.voice(handle)` 报告正在播放声部的设置。
+
+给它一个 [`GSRandomStream`](/learn/godot/addons/gs-core#可复现的随机性)，一次射击的音高和变体在服务器与每个观看的客户端上就一致，这让音频 bug 可复现：
+
+```gdscript
+audio.roll_source = rng.stream(&"audio")
+```
+
+<Callout type="warning" title="没有声卡时引擎也会报告声卡正常">
+无头运行时 `AudioServer.get_mix_rate()` 为 44100，设备列表为 `["Default"]`，输出延迟为 0.0。**只有 `get_driver_name()` 返回 `"Dummy"`。** 基于其他任何一项的能力检查在没有音频的机器上也会通过，症状是永远无声且没有任何东西报告问题。
+</Callout>
+
+这就是为什么有 `GSAudioSink` 接口，以及为什么 `GSAudioSinkNull` 不是 mock：真实的目录、剔除、冷却、上限和音乐状态机都在其上运行，只替换了会创建 `AudioStreamPlayer` 的那些行。这也让自己生成音频的游戏得以继续这样做。
+
+## 脚步声、环境音，以及所有游戏统一的响度
+
+- **`GSAudioFootsteps`** 让玩家、其他玩家和机器人每走过一个步幅就发出一步，因此由网络移动的身体按其移动速度迈步。`track(body, opts)` 跟踪一个身体，`keep(bodies, opts)` 跟踪一组。它先按射线击中的形状选择地面材质（碰撞体的 `surface` 元数据、`surface_wood` 分组、`Floor_Wood` 之类的名称，或 gs-player-controller 读取的 `gs_fps_surface` 元数据），每一步都发出 `stepped(body, surface, loudness)`。当身体自身的 `is_on_floor()` 过时时，改为询问地面。
+- **`GSAudioAmbience`** 按地图播放底噪（`set_map_bed()`），并在区域内（`add_zone(box, bed, priority)`）交叉淡化切换，使游戏在事件之间从不是数字静音。
+- **`GSAudioStock`** 包含内置脚步声和环境底噪（全部 CC0）。`GSAudioStock.add_to(catalogue)` 将其作为普通 def 加入，游戏自己的同 id def 胜出，`ids()` 列出所有内置 id 以便整表检查。它们也能从插件包播放：没有导入产物的文件直接由自身字节解码。
+- **响度标准。** `GSAudioLoudness` 规定目标（`TARGET_LUFS` -17）和 -1 dBTP 的真峰值上限。`GSAudioManager.limit_master` 默认开启，安装采样上限为 -2 dBFS 的主限制器。`loudness_trim_db` 是全游戏微调，会加到每个声部的增益上，因为**浏览器导出不运行任何总线效果**：限制器在那里无效，但各声部电平和微调仍然生效。
+
+## 音量滑块不是分贝
+
+把 0..1 滑块映射到 `volume_db`，即使缩放到 -60..0，得到的控件在约 0.9 以下全部听不见。听觉大致是对数的，所以滑块承载**线性幅度**，由 `linear_to_db` 转换。零表示总线静音而非 -60 dB，因为滑到底应该是静音，而不是一个会被之后的 `+3 dB` 重新变成声音的数值。
+
+`GSAudioMixer` 是一个 `GSConfig`，因此 gs-ui 生成界面、gs-settings 持久化，这里的代码对两者一无所知。
+
+## 三种限制，对应三个不同问题
+
+| | |
+| --- | --- |
+| `max_concurrent` | 相差半毫秒的十二把相同步枪并不是十二声枪响，而是一声响十二倍并带梳状滤波。三个就像一群人了。 |
+| `cooldown_ms` | 由物理回调触发的脚步声一帧内会响两次，第二次听不见，却仍占一个声部。 |
+| `max_distance` | 是**剔除**而非曲线。400 米外衰减到听不见的声音，仍要花一次流加载、一个声部和每帧一次位置更新。 |
+
+池是固定的：接收端只创建一次播放器，从不释放。创建-播放-`queue_free` 没有上限，一场交火每秒创建销毁上百个节点，在网页上就是可见的卡顿。池满时抢占**优先级最低**的声部，若没有更低的，则拒绝新声音——枪声因脚步先开始而输给脚步，是任何无优先级固定池的故障模式。
+
+<Related>
+- [gs-fx](/learn/godot/addons/gs-fx) — 同样的结构，用于你看到的东西
+- [gs-settings](/learn/godot/addons/gs-settings) · [gs-ui](/learn/godot/addons/gs-ui)
+- [gs-core](/learn/godot/addons/gs-core#可复现的随机性) — 让声音可复现的带种子随机流
+</Related>

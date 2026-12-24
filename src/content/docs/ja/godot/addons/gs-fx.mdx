@@ -1,0 +1,82 @@
+---
+title: "gs-fx"
+description: "ドキュメントとしての視覚エフェクト。プール化、フレーム予算、品質段階、距離カリングに対応し、デカールのリングと、ゲームが適用する値として計算するカメラシェイクを備えます。エフェクトがシミュレーションを変えることはありません。"
+navTitle: "gs-fx"
+order: 460
+badge: new
+keywords:
+  - "fx"
+  - "effects"
+  - "particles"
+  - "decals"
+  - "camera shake"
+  - "flash"
+  - "photosensitivity"
+  - "quality"
+  - "budget"
+source:
+  - dev02:godot/gs-fx/README.md
+---
+
+`gs-fx` は、散在する `instantiate()` 呼び出しではなくドキュメントとしての視覚エフェクトです。プール化、予算管理、品質段階、距離カリングに対応し、捨てても安全です。
+
+`gs-core` が必要です。
+
+## 不変条件は 1 つ
+
+**エフェクトはシミュレーションを変えない。** すでに起きたことの絵であり、だからここでの拒否はすべて安全です。フレーム予算が 1 つ捨てても、品質段階が拒んでも、距離カリングが飛ばしても、コンテンツパックを読み込み中のクライアントに見えなくても、どの場合も 2 台のマシンが重要なことで食い違うことはありません。
+
+つまり [gs-combat](/learn/godot/addons/gs-combat) がダメージを、[gs-effects](/learn/godot/addons/gs-effects) が時間経過を、これが見た目を担当します。
+
+## 使い方
+
+```gdscript
+var fx := GSFxManager.new()
+fx.catalogue = my_catalogue
+fx.world_ref = GSNodeRef.of_path(world.get_path())
+add_child(fx)
+fx.setup()
+
+fx.viewer_position = camera.global_position     # once a frame; culling needs it
+fx.spawn(&"muzzle_flash", muzzle.global_transform)
+fx.spawn_decal(&"bullet_hole", hit)
+fx.shake_at(&"grenade", where)                  # scaled by distance
+fx.flash(&"hurt")                               # capped and rate limited
+fx.advance(delta)
+```
+
+`spawn_2d` は `spawn` のシグネチャを広げず、隣に置いています。`Vector2` を持つ呼び出し元は別の呼び出し元です。
+
+## ビーコンの ping をゲーム側で鳴らす
+
+自前のサウンドカタログで ping を鳴らすゲームは、`add_child` の前、または `build()` を続けて呼ぶ形で `marker.ping_enabled = false`（API レベル 3）を設定します。ボイスは作られず、`advance()` はパルスごとに true を返し続けるので、ゲームはそれを合図に自分の音を鳴らします。そうしないと ping が 2 回聞こえます。
+
+## 低い品質段階ではエフェクトが消える
+
+`min_quality` はエフェクトが**存在するか**を決め、細かさは決めません。フレームを壊しているエフェクトの粒子数を半分にしても救えませんが、出さなければ救えます。`frame_budget` はフレーム単位の同じ考え方で、群衆に落ちたグレネードが 1 フレーム分を超えてはいけません。予算を超える要求は、同じフレームで始まった `priority` の低いエフェクトを低い順に追い出します。十分な空きができる場合に限り、すでに画面に出たものは対象外です。拒否された要求は何も消しません。
+
+## カメラシェイクは値
+
+```gdscript
+fx.advance(delta)
+camera.position = base + fx.shake.offset()
+camera.rotation.z = base_roll + fx.shake.roll()
+```
+
+変位を計算するだけでカメラには触れないため、1 つの実装で 3D リグ、2D リグ、観戦カメラ、ヘッドレススイートを扱えます。不具合でなく揺れに見せる工夫は 2 つです。線形の減衰は急に止まるので**トラウマ値を二乗**し、動きはフレームごとの乱数ではなく**サンプリングしたノイズ**にします。乱数はフレームレートの震えになり、60 と 144 fps で見え方が変わります。
+
+<Callout type="warning" title="2 つのアクセシビリティ上限は呼び出し元ではなくここで強制する">
+`shake_scale` はゼロにできなければなりません。カメラシェイクは VR 酔いのよくある原因で、毎フレーム読むので、オフにすれば次のマップを待たず即座に効きます。
+
+`allow_flashes` はプレイヤー向けの停止スイッチで、`flashes_per_second` の既定値は公開されている光過敏の指針どおり**3** です。どちらもマネージャーが強制します。守らない呼び出し元は次に誰かが足す機能であり、被害を受ける人にはどのエフェクトが原因か分かりません。
+</Callout>
+
+## デカールはリング
+
+無制限のデカール一覧はプレイヤー数ではなく**ラウンド**とともに増えるので、テストでは見えず 40 分目に致命的になります。`max_decals` は最も古いものを再利用し、下げた値は次のデカールか次の `advance()` で適用されます。
+
+<Related>
+- [gs-audio](/learn/godot/addons/gs-audio) — 聞こえるもの向けの同じ構造
+- [gs-effects](/learn/godot/addons/gs-effects) — 時間とともに起きること
+- [gs-combat](/learn/godot/addons/gs-combat) — ダメージを持つ側
+</Related>

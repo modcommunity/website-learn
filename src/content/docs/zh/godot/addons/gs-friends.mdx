@@ -1,0 +1,100 @@
+---
+title: "gs-friends"
+description: "来自 TMC 网站的玩家好友列表与在线状态——谁在线、在哪个游戏、哪个服务器、哪个队伍——以及一个“加入好友”功能：把操作交给游戏的队伍代码或连接代码，而不指名其中任何一个。"
+navTitle: "gs-friends"
+order: 192
+badge: new
+keywords:
+  - "friends"
+  - "friends list"
+  - "friend request"
+  - "presence"
+  - "online status"
+  - "rich presence"
+  - "join friend"
+  - "join game"
+  - "heartbeat"
+source:
+  - dev02:godot/gs-friends/README.md
+  - dev02:godot/gs-friends/CLAUDE.md
+  - dev02:godot/gs-friends/docs/design.md
+  - dev02:godot/gs-friends/docs/backbone-contract.md
+  - ../website-city/docs/api/app-social.md
+---
+
+网站很早就有好友功能，但只能通过其会话 cookie 访问，而游戏客户端并没有它——而且网站**没有游戏所需意义上的在线状态**：某人在哪个服务器、能否加入。`gs-friends` 是这两者在游戏端的实现，基于网站的[应用路由](/learn/api/app/social)。
+
+需要 `gs-core`。gs-auth 的客户端、[gs-party](/learn/godot/addons/gs-party) 的客户端以及游戏的连接代码都通过鸭子类型访问，从不指名。
+
+```gdscript
+var friends := GSFriendsClient.new()
+var app := GSFriendsBackendApp.new()
+app.client = auth          # gs-auth's GSAuthClient: it holds the token and refreshes it
+friends.backend = app
+friends.join_party_fn = func(party_id: String, _friend: GSFriend) -> GSResult:
+    return await party.join(party_id)          # a GSPartyClient, if the game has parties
+friends.connect_fn = func(server_id: int, _friend: GSFriend) -> GSResult:
+    return await game.connect_to_server(server_id)
+add_child(friends)
+
+friends.friend_online.connect(func(f: GSFriend): hud.toast("%s is online" % f.display_name))
+party.joined_party.connect(func(p): friends.set_party(p.id))
+```
+
+## 列表归网站所有
+
+好友关系在网站上建立、回应和解除；游戏持有一份快照，新鲜度取决于上一次轮询（每 30 秒一次——网站不推送任何内容）。每项变更都向 `GSFriendsBackend` 请求：
+
+| | |
+| --- | --- |
+| `GSFriendsBackendApp` | 网站，以已登录玩家身份访问。 |
+| `GSFriendsBackendLocal` | 在 `GSFriendsLocalHub` 上进程内运行网站规则——用于局域网、离线构建和测试套件。 |
+
+hub 承载网站的规则，是从其路由读取而非猜测的：**向已经向你发过请求的人发请求即接受对方**；被拒绝后只有被拒的发送方需要等待七天；只有接收方可以回应，只有发送方可以撤回（撤回不产生冷却）。无论哪个后端，拒绝都在 `GSError.detail` 中携带网站的键——`friends.request.deny.pending`、`friends.request.deny.cooldown`、`presence.deny.detail`。
+
+`GSFriendsClient` 提供 `send_request`、`accept`、`decline`、`cancel_request`（按其 `outgoing` id 撤回已发出的请求）和 `remove_friend`，并发出 `friend_added`、`friend_removed`、`friend_online`、`friend_offline`、`friend_presence_changed`、`request_received`、`requests_changed`、`friends_changed`、`presence_posted` 和 `request_failed`。
+
+## 在线状态
+
+在线状态就是好友看到的内容：状态（`offline`、`online`、`in_game`、`away`）、哪个游戏、哪个服务器、哪个队伍、能否加入，以及游戏写入的一行文字（“第 3 回合，共 5 回合”）。游戏设置各部分——`set_status`、`set_server`、`set_party`、`set_joinable`、`set_detail`——由客户端发送：
+
+- **按心跳发送**，每 45 秒一次，而网站的有效期为 120 秒，因此丢失两次发送后玩家才会闪现离线。若网站返回更短的 `ttlSec`，心跳间隔缩短为其 40%。
+- **变更时立即发送，带防抖**，从一连串变更的第一个开始计时。加入服务器会依次设置服务器、队伍、“joinable”——这只算一次发送；结束时回到起点的一连串变更则不发送。
+- **`go_offline()`** 立即发送并停止心跳。退出时请调用它，否则好友在之后最多两分钟内仍看到该玩家在线，并尝试加入。它会等待已在途中的心跳发送，使离线发送不会被迟到的 “online” 超越。
+
+## 加入好友
+
+`join(friend_user_id)` 会先对该好友做一次新的 `GET presence`，因为列表可能已是半分钟前的，然后：
+
+1. 若其**队伍**可加入，通过 `join_party_fn` 加入，或
+2. 通过 `connect_fn` 连接其**服务器**——队伍拒绝时也如此，因为玩家要求的是和好友在一起（队伍的拒绝以 `partyRefused` 保留在结果中：成功时在 `value`，若服务器连接也失败则在 `error.context`），或
+3. 以 `friends.join.deny.notFriend`、`.offline`、`.notJoinable` 或 `.unsupported` 拒绝——最后一种表示游戏既无法到达其队伍也无法到达其服务器。
+
+`join_party_fn` 返回 `GSResult` 以外的任何值都视为错误，而非静默成功。应用路由返回的裸 404 表示该网站早于好友路由（或是另一个网站）；客户端通过错误上下文中的标志识别它，而不是靠提示文字。
+
+在线状态携带网站的服务器 **id**；将其转换为地址是 `connect_fn` 的工作，通常借助 [gs-browser](/learn/godot/addons/gs-browser)。
+
+<Callout type="warning" title="离线就是空白，无论原因">
+过期的状态、发送过的 `offline`、在网站上隐藏活动的玩家，读出来都一样：所有字段为 null、不可加入、没有时间戳。另一种做法——“离线，最后出现在服务器 12”——会把隐藏玩家的服务器展示给所有人。三种情况下 `GSPresence.has_destination()` 都为 false，下游无从追随。
+</Callout>
+
+<Callout type="warning" title="每次发送都替换整个状态">
+发送中省略的字段在网站上会被清空，而非保留。并且只有 **game** 令牌能定位其玩家：设备令牌的发送保留 `status` 和 `detail`，但丢弃服务器、队伍和 `joinable`。
+</Callout>
+
+<Callout type="info" title="首次轮询是安静的；请求除外">
+如果游戏在启动时为每个已在游戏中的好友弹出“上线了”，一打开就是满屏提示，因此首个列表只发出 `friends_changed`。待处理请求是收件箱而非状态，所以每个请求在首次看到时都会触发 `request_received`——包括启动时。
+</Callout>
+
+<Callout type="info" title="请求 id 是整数">
+`GSFriendRequest.id` 是 `int`，因为网站的好友关系 id 是整数，发回字符串会被拒绝。而队伍 id 是字符串。
+</Callout>
+
+这里不包含：屏蔽、好友搜索与推荐以及任何 UI——绘制由 [gs-ui](/learn/godot/addons/gs-ui) 负责，这里只发出信号。没有好友路由的网站只在 INFO 级别记录一次，不视为故障。
+
+<Related>
+- [App API：好友、在线状态与队伍](/learn/api/app/social)
+- [`gs-party`](/learn/godot/addons/gs-party)
+- [`gs-chat`](/learn/godot/addons/gs-chat)
+- [`gs-auth`](/learn/godot/addons/gs-auth)
+</Related>

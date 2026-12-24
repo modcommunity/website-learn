@@ -1,0 +1,103 @@
+---
+title: "Файлы"
+description: "Загрузка файлов через API: две формы запроса, ограничения размера и прикрепление к релизу прямо при загрузке."
+order: 40
+source:
+  - docs/api/public-content-api.md
+---
+
+```
+POST   /api/content/file        upload
+GET    /api/content/file/{id}   metadata + CDN URL
+PUT    /api/content/file/{id}   update title / description
+PATCH  /api/content/file/{id}   same as PUT
+DELETE /api/content/file/{id}   delete the object and its row
+```
+
+Файлы всегда принадлежат пользователю ключа и лежат в отдельном пространстве имён пользователя.
+
+| Ограничение | Обычный аккаунт | Supporter и выше |
+| --- | --- | --- |
+| На файл | 20 МБ | 1 ГБ |
+| Файлов на запрос | 20 | 20 |
+
+Это тот же лимит, что и у загрузчика в браузере. Отличается механизм: браузер заранее подписывает прямую загрузку в хранилище, а **API принимает байты сам**, поэтому учётные данные для загрузки никогда не выдаются.
+
+## multipart/form-data
+
+Обычный случай. Принимается любая файловая часть, как бы ни называлось поле:
+
+```bash
+curl -X POST https://api.moddingcommunity.com/api/content/file \
+  -H "Authorization: Bearer $TMC_TOKEN" \
+  -F "file=@dist/mod.zip" \
+  -F "file=@dist/readme.txt"
+```
+
+Multipart **всегда отвечает массивом**, даже для одного файла:
+
+```json
+{
+  "data": [
+    {
+      "id": "…",
+      "key": "uploads/public/…/mod.zip",
+      "type": "FILE_ZIP",
+      "size": 1024,
+      "title": "mod.zip",
+      "description": null
+    }
+  ]
+}
+```
+
+Если файловая часть ровно одна, можно также передать поля `title` и `description`. Если их несколько, каждый файл сохраняет своё имя в качестве заголовка (поля были бы неоднозначны), а задать их можно потом через `PUT /api/content/file/{id}`.
+
+## Сырые байты
+
+Тело запроса **и есть** файл. Самый дешёвый вызов из shell-скрипта:
+
+```bash
+curl -X POST "https://api.moddingcommunity.com/api/content/file?name=mod.zip" \
+  -H "Authorization: Bearer $TMC_TOKEN" \
+  -H "Content-Type: application/zip" \
+  --data-binary @dist/mod.zip
+```
+
+Имя берётся из заголовка `x-file-name` или `?name=`; `?title=` и `?description=` необязательны.
+
+Эта форма отвечает **одним объектом**, а не массивом. Это различие не несогласованность, которую надо обходить: по нему вызывающий узнаёт, какую форму использовал.
+
+## Прикрепление к релизу
+
+Передайте `releaseId` (параметром запроса в любой кодировке или полем формы в multipart), чтобы прикрепить загрузку к релизу при создании:
+
+```bash
+curl -X POST "https://api.moddingcommunity.com/api/content/file?releaseId=42" \
+  -H "Authorization: Bearer $TMC_TOKEN" -F "file=@dist/mod.zip"
+```
+
+<Callout type="warning" title="Прикрепление к релизу — это правка родительского материала">
+Релиз принадлежит материалу, поэтому нужен **доступ на запись к родительскому ассету, моду или серверу**, одного создания релиза недостаточно. Доступ проверяется *до* того, как что-либо попадёт в хранилище.
+</Callout>
+
+Альтернатива — сначала загрузить, а затем сослаться на id из связи релиза; это удобнее, когда вы заменяете весь набор файлов релиза:
+
+```bash
+curl -X PUT https://api.moddingcommunity.com/api/content/asset/10/releases \
+  -H "Authorization: Bearer $TMC_TOKEN" -H "Content-Type: application/json" \
+  -d '[{ "id": 5, "version": "1.0.1", "files": ["<file-id>"] }]'
+```
+
+## Чтение файла
+
+`GET /api/content/file/{id}` возвращает строку и `url`, построенный из CDN, или `null`, если CDN не настроен.
+
+## Хранилище недоступно
+
+`503` означает, что на этой установке не настроено объектное хранилище. Проблема не в вашем запросе.
+
+<Related>
+- [Релизы и файлы](/learn/content/relations/releases)
+- [Связи](/learn/api/content/relations)
+</Related>

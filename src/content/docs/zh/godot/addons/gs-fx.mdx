@@ -1,0 +1,82 @@
+---
+title: "gs-fx"
+description: "以文档形式定义的视觉特效：对象池、逐帧预算、画质分级和距离剔除，外加贴花环和作为数值计算、由游戏应用的镜头抖动。特效从不改变模拟。"
+navTitle: "gs-fx"
+order: 460
+badge: new
+keywords:
+  - "fx"
+  - "effects"
+  - "particles"
+  - "decals"
+  - "camera shake"
+  - "flash"
+  - "photosensitivity"
+  - "quality"
+  - "budget"
+source:
+  - dev02:godot/gs-fx/README.md
+---
+
+`gs-fx` 是以文档定义视觉特效，而不是散落各处的 `instantiate()` 调用：池化、有预算、分画质、按距离剔除，并且可以安全丢弃。
+
+需要 `gs-core`。
+
+## 一条不变式
+
+**特效从不改变模拟。** 它只是对已发生事件的画面呈现，因此这里的每一次拒绝都是安全的：帧预算可以丢弃，画质级别可以拒绝，距离剔除可以跳过，内容包仍在下载的客户端干脆看不到——无论哪种情况，两台机器都不会在任何要紧的事情上产生分歧。
+
+所以 [gs-combat](/learn/godot/addons/gs-combat) 管伤害，[gs-effects](/learn/godot/addons/gs-effects) 管随时间发生的事，本插件管它看起来是什么样。
+
+## 用法
+
+```gdscript
+var fx := GSFxManager.new()
+fx.catalogue = my_catalogue
+fx.world_ref = GSNodeRef.of_path(world.get_path())
+add_child(fx)
+fx.setup()
+
+fx.viewer_position = camera.global_position     # once a frame; culling needs it
+fx.spawn(&"muzzle_flash", muzzle.global_transform)
+fx.spawn_decal(&"bullet_hole", hit)
+fx.shake_at(&"grenade", where)                  # scaled by distance
+fx.flash(&"hurt")                               # capped and rate limited
+fx.advance(delta)
+```
+
+`spawn_2d` 与 `spawn` 并列，而不是扩展其签名：持有 `Vector2` 的调用方是另一类调用方。
+
+## 自行播放信标提示音的游戏
+
+通过自己的声音目录播放提示音的游戏，应在 `add_child` 之前（或之后调用 `build()`）设置 `marker.ping_enabled = false`（API 级别 3）。此时不会创建发声体，`advance()` 仍在每次脉冲时返回 true，游戏据此播放自己的声音。否则提示音会响两次。
+
+## 低画质级别就是缺少特效
+
+`min_quality` 决定特效**是否存在**，而不是细节多少。把拖垮这一帧的特效粒子数减半救不了这帧，不生成它才行。`frame_budget` 是同一思路的逐帧版本：落在人群里的手雷开销不能超过一帧所有。超预算的请求会挤掉同一帧中启动的更低 `priority` 特效，从最低的开始，且只有腾出足够空间才挤，绝不动已显示在屏幕上的；被预算拒绝的请求不会撤下任何东西。
+
+## 镜头抖动是一个数值
+
+```gdscript
+fx.advance(delta)
+camera.position = base + fx.shake.offset()
+camera.rotation.z = base_roll + fx.shake.roll()
+```
+
+它只计算位移，不碰任何相机，因此一套实现即可服务 3D 相机架、2D 相机架、观战相机和无头测试套件。两个细节让它像抖动而不像故障：**创伤值取平方**，因为线性衰减会戛然而止；运动是**采样噪声**而非每帧一个随机数，后者是随帧率的颤动，在 60 与 144 fps 下观感不同。
+
+<Callout type="warning" title="两项无障碍限制在此强制执行，而非交给调用方">
+`shake_scale` 必须能归零：镜头抖动是模拟器眩晕的常见原因，且每帧读取，关闭后立即生效，而不是等到下一张地图。
+
+`allow_flashes` 是给玩家的关闭开关，`flashes_per_second` 默认为 **3**，即公开的光敏指南值。两者都由管理器强制执行，因为不遵守它们的调用方就是某人下一个添加的功能，而受害者无从分辨是哪个特效造成的。
+</Callout>
+
+## 贴花是一个环
+
+无上限的贴花列表随**回合**而非玩家数增长，测试中看不出来，到第四十分钟就致命。`max_decals` 回收最旧的贴花，调低后在下一个贴花或下一次 `advance()` 时生效。
+
+<Related>
+- [gs-audio](/learn/godot/addons/gs-audio) — 同样的结构，用于你听到的内容
+- [gs-effects](/learn/godot/addons/gs-effects) — 随时间发生的事
+- [gs-combat](/learn/godot/addons/gs-combat) — 掌管伤害
+</Related>

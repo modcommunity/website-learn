@@ -1,0 +1,93 @@
+---
+title: "gs-lighting"
+description: "Die Beleuchtung einer Welt als Dokument statt als Szene — Sonne, Umgebungslicht, Nebel, ein prozeduraler Himmel und das dazugehörige Post-Processing, gelesen aus dem, was eine Map-Datei oder ein Content-Pack mitbringt, mit Qualitätsprofilen, damit eine Welt auf dem Desktop und im Browser gleich wirkt."
+navTitle: "gs-lighting"
+order: 465
+badge: new
+keywords:
+  - "lighting"
+  - "sun"
+  - "fog"
+  - "sky"
+  - "tone mapping"
+  - "glow"
+  - "bloom"
+  - "post-processing"
+  - "map conversion"
+source:
+  - dev02:godot/gs-lighting/README.md
+---
+
+Beleuchtung, die in einer `.tscn` lebt, kann nur mit dem Build ausgeliefert werden. Beleuchtung als Dictionary kann aus einer Map-Datei, einem zur Laufzeit heruntergeladenen Content-Pack, einer Serverkonfiguration oder einem Level-Editor kommen — und ein Spiel, das eines davon liest, liest alle vier.
+
+```gdscript
+var doc := GSLightDocument.from_dictionary(manifest.get("lighting", {}))
+GSLightRig.apply(world_root, doc, GSLightProfile.web())
+```
+
+Benötigt `gs-core`.
+
+<Callout type="info" title="Das ist absichtlich nicht gs-fx">
+[`gs-fx`](/learn/godot/addons/gs-fx) baut auf der Regel auf, dass man einen Effekt gefahrlos weglassen kann — er wird gepoolt, budgetiert und nach Entfernung aussortiert, und nichts geht kaputt, wenn einer nie abspielt. Beleuchtung ist beides nicht: Sie ist kein Ereignis, und eine Welt, die sie still weglässt, ist eine Welt, die niemand sehen kann.
+</Callout>
+
+## Warum ein Dokument
+
+Am wichtigsten ist das für **konvertierte Welten**. Eine in einer anderen Engine erstellte Map beschreibt ihre eigene Beleuchtung — wo die Sonne steht, welche Farbe sie hat, wie weit der Nebel reicht, welcher Himmel dahinter liegt — und ein Importer, der die Geometrie liest und das zurücklässt, erzeugt eine geometrisch perfekte Welt, die nach nichts Bestimmtem aussieht. Jede Map landet unter der einen Sonne, die das Spiel zufällig fest verdrahtet hat.
+
+## Fehlend ist nicht null
+
+Jedes Feld ist optional, und ein Dokument, das nichts über die Sonne sagt, unterscheidet sich von einem, das sagt, die Sonne sei schwarz. Ersteres behält den Standard, den der Verbraucher hat; Letzteres bedeutet schwarz. `has_sun` und `has_ambient` existieren, damit ein Renderer das unterscheiden kann, denn es sind verschiedene Anweisungen, und eine mit der falschen beleuchtete Welt wirkt auf eine Weise kaputt, die nichts meldet.
+
+## Ein Dokument ist die Welt; ein Profil ist die Maschine
+
+`GSLightDocument` sagt, was die Welt **ist**, und ist auf jeder Maschine, die sie lädt, gleich. `GSLightProfile` sagt, was **diese** Maschine davon zeichnet. Beides zusammenzuwerfen führt dazu, dass eine Welt anders aussieht, weil jemand seine Einstellungen heruntergedreht hat — was bei einer Welt, deren Oberflächen man für Tempo liest, kein kosmetischer Unterschied ist.
+
+| | `high()` | `web()` | `low()` |
+| --- | --- | --- | --- |
+| Tone Mapping | ja | ja | ja |
+| Glow | ja | ja | nein |
+| Nebel | ja | ja | ja |
+| Sonnenschatten | ja | **nein** | nein |
+
+Ein viertes Profil, `GSLightProfile.painted()`, startet im Browser von `web()` und sonst von `high()` und ergänzt einen weicheren Look für flächig gefärbte Welten: ein höheres Tone-Map-Weiß, etwas Kontrast und Sättigung, Ambient Occlusion, ein Fülllicht und unter dem Compatibility-Renderer eine schwächere Sonne und geringere Belichtung.
+
+**Der Browser lässt die teure Hälfte weg und nicht die billige.** Ein Schattenpass skaliert damit, wie viel Geometrie im Bild ist, was in einem großen Level alles ist; Glow sind Fixkosten in Bildschirmpixeln, die eine GPU der Telefonklasse schafft. Zuerst den Glow zu streichen ist der Fehler, den die Profile verhindern sollen.
+
+Ein Profil sagt auch, ob der Himmel **unterhalb des Horizonts** weitergeht. `sky_below_horizon` ist standardmäßig aus, weil ein geschlossenes Level unter seinem Horizont Geometrie hat und ein helles Band dort wie ein Loch wirkt; schalte es für eine Welt ein, die in ihrer Skybox schwebt — die Plattformen-im-Himmel-Form jeder Ride-the-Ramp- und Jump-the-Gap-Map —, sonst blickt jeder Blick nach unten zwischen zwei Plattformen auf einen dunklen Boden, den es nicht gibt.
+
+**Tone Mapping bleibt in jeder Stufe erhalten**, auch in der niedrigsten. Godots Standard ist `LINEAR`, was kein Tone Mapping ist — es clippt. Eine filmische Schulter ist der Grund, warum ein heller Himmel und eine dunkle Wand im selben Frame beide lesbar sein können, statt dass das eine weiß und das andere schwarz ist, und es ist eine Kurve auf einem Pixel, das ohnehin geschrieben worden wäre.
+
+## Was es ändern kann und was nicht
+
+Bei einer Welt, die aus einer **gebackenen Lightmap** gezeichnet wird, steckt die Beleuchtung in den Texturen: Ihre Materialien sind unshaded, und ein daneben hinzugefügtes Richtungslicht beleuchtet nichts, was ihnen gehört.
+
+Die Sonne hier beleuchtet also die **Charaktere**, die Props und alles andere mit einem gewöhnlichen Material. Was das Aussehen der gebackenen Welt selbst ändert, ist das Post-Processing — Tone Map, Nebel, Glow und die Farbe hinter allem. Das ist weniger eine Einschränkung als die Arbeitsteilung, die eine gebackene Welt ohnehin hat, und diese vier machen den größten Unterschied zwischen einer treuen Konvertierung und einer, die sich wie die Engine anfühlt, aus der sie kam.
+
+## Kontaktschatten, wo Boxen aufeinandertreffen: `GSContactShade`
+
+Der Compatibility-Renderer hat keine Ambient Occlusion, sodass in einer Welt aus flachen Boxen eine Kiste auf den Boden und eine Wand auf die Decke trifft, ohne Schatten in der Ecke, und nichts auf etwas zu stehen scheint. Gib `GSContactShade` die Boxen einmal beim Laden, `GSContactShade.box(transform, size, casts, shaded)` für jede, und `GSContactShade.node(boxes)` liefert eine `MeshInstance3D` aus dünnen Bändern, die beide Flächen jeder konkaven Kante abdunkeln. Es ist ein eigenes Mesh statt das des Spiels, ein unshaded Draw Call für die ganze Map, und nichts läuft pro Frame. `casts` ist false für Glas und Wasser; `shaded` ist false für ein Prop, dessen Bounding Box den Boden um es herum abdunkeln, aber selbst keine Bänder erhalten soll. `mesh()`, `material()` und `build()` gibt es für ein Spiel, das die Bänder selbst zeichnet.
+
+## Gebackenes Licht für eine im Code gebaute Welt: `GSLightBake`
+
+Eine zur Ladezeit aus einem Dokument erzeugte Map existiert im Editor nicht, also hat der Editor nichts zu backen. Das Spiel baut sie genau so, wie ein Client es täte, und kopiert die gezeichneten Meshes in eine Szene mit einem `LightmapGI` (`GSLightBake.prepare`), und der Editor backt diese Szene über den Runner hinter dem Flag `--gs-bake-lightmaps=`. `GSLightBake.store` speichert eine `LightmapGIData` pro Map. Zur Laufzeit baut der Client dieselben Meshes unter denselben Namen mit demselben zweiten UV-Set neu (`GSLightmapSheet`, ein deterministischer Packer für Meshes aus flachen Quads) und ruft `GSLightBake.attach(map_node, path, GSLightBake.fingerprint(parts))` auf, das ein `GSResult` liefert. Ein aus anderer Geometrie erstellter Bake wird abgelehnt und die Welt mit ihren Live-Lichtern gezeichnet; ein Headless-Prozess lehnt ab und rührt nichts an, und `can_draw()` sagt, ob dieser Prozess es kann. Das Backen braucht Vulkan.
+
+## Drei Dinge, die man leicht falsch macht
+
+- **Eine Helligkeit ist keine Energie.** Welten aus den älteren Formaten der BSP-Familie schreiben die kompilierte Intensität eines Lichts neben seine Farbe, und sie reicht über acht gewöhnliche Maps von 20 bis 600. Gibt man das an `Light3D.light_energy` weiter, ist die Sonne auf einer Map sechshundertfach und auf der nächsten zwanzigfach zu hell. Sie wird unkonvertiert im Dokument mitgeführt und vom Rig gegen eine Referenz kurviert, denn was man mit 600 macht, ist Entscheidung des Renderers.
+- **Ein Yaw in einer Händigkeit ist kein Yaw in der anderen.** Pitch und Yaw getrennt zwischen einer linkshändigen Z-up-Welt und Godots rechtshändiger Y-up-Welt umzurechnen, ergibt eine Sonne, die im Norden aufgeht, und nichts am Ergebnis wirkt falsch genug, um es zu hinterfragen. `GSLightRig.sun_rotation` baut die Richtung in der Quellkonvention und tauscht die Achsen einmal, am Vektor.
+- **Eine Sonne senkrecht darüber hat kein `looking_at`.** Sie ist parallel zum Standard-Up-Vektor, und aus zwei parallelen Vektoren lässt sich keine Basis bauen. Welten mit exakt senkrechter Sonne sind gewöhnlich, kein Sonderfall, und die Suite stellt sicher, dass das Ergebnis eine Zahl ist und kein `NaN`.
+
+<Callout type="info" title="Die Glow-Schwelle liegt absichtlich unter 1.0">
+Eine Welt mit gebackener 8-Bit-Lightmap hat nirgends etwas oberhalb von Weiß, sodass eine HDR-Glow-Schwelle auf keiner Map je etwas zum Bloomen findet. Sie zu senken lässt die hellsten Flächen — die Lichtleisten und Schilder, mit denen ein Level ausgeschildert ist — wie Licht statt wie Farbe wirken. Hebe sie für eine Welt, deren Materialien wirklich emittieren, über 1.0 an.
+</Callout>
+
+## Keine Autoloads
+
+Ein Beleuchtungs-Rig gehört zu einer Welt. Ein Prozess, der Server und Client betreibt oder zwei Welten hält, während eine über die andere lädt, braucht zwei davon — und ein Global würde das zur einzigen Anordnung machen, die diese Familie nicht haben kann.
+
+<Related>
+- [gs-map](/learn/godot/addons/gs-map) — woher eine konvertierte Welt und ihre Beleuchtung kommen
+- [gs-fx](/learn/godot/addons/gs-fx) — die Effekte, die man *wirklich* gefahrlos weglassen kann
+- [gs-settings](/learn/godot/addons/gs-settings) — wo ein Qualitätsprofil gewählt wird
+</Related>

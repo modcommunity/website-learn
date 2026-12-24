@@ -1,0 +1,89 @@
+---
+title: "Регистрация сервера"
+description: "Как игровой сервер при первом запуске получает собственные интеграционные учётные данные, доказав, что работает по адресу, указанному в его записи в списке."
+navTitle: "Регистрация"
+order: 62
+keywords:
+  - "enrolment"
+  - "enrollment"
+  - "server token"
+  - "tmc_enroll"
+  - "credential"
+source:
+  - dev02:godot/gs-server-deploy/docs/enrollment.md
+---
+
+Регистрация выдаёт серверу [интеграционный](/learn/api/integration) токен без
+ручного копирования. Сервер запрашивает, сайт выдаёт ему проверочное задание,
+сервер публикует его в своих правилах A2S, а сайт читает его обратно с
+адреса, который у него **уже есть** для этой записи.
+
+## Начало
+
+<Endpoint method="POST" path="/api/integration/v1/server/enroll" auth="None">
+`{host?, ports}`, от одного до четырёх портов. 10 в минуту на адрес.
+</Endpoint>
+
+Ответ — `{enrollment, challenge, rule, server_id, query_address,
+expires_at}`. `rule` равно `tmc_enroll`, и всё это истекает через десять минут.
+`enrollment` — это секрет; проверочное задание публично и без него бесполезно.
+
+| Статус | `code` |
+| --- | --- |
+| `400` | `bad_request`, `no_port` |
+| `403` | `foreign_listing` |
+| `404` | `unknown_server` |
+| `409` | `unclaimed`, `no_address` |
+| `413` | Тело больше 4096 байт |
+| `429` | `rate_limited` |
+
+## Завершение
+
+Опубликуйте `challenge` как правило A2S с именем из `rule`, затем:
+
+<Endpoint method="POST" path="/api/integration/v1/server/enroll/complete" auth="None">
+`{enrollment}` — 64 шестнадцатеричных символа, полученные в начале. 30 в минуту.
+</Endpoint>
+
+Успех — `{token, scopes, server_id}`. `202` с `{pending: true}` и
+`code` `in_progress`, `challenge_not_seen` или `no_answer` означает, что нужно повторить.
+Тело любой ошибки — `{error, code}`: `error` — фраза для человека, а
+`code` — значение для проверки. `404 unknown_enrollment`, `409 already_completed`, `unclaimed` или `no_address`,
+а также `410` (истекло) окончательны.
+
+<Callout type="warning" title="Повторная регистрация отзывает прошлый токен">
+Отзываются прежние учётные данные с именем «Enrolled by the server». Созданные
+вручную не затрагиваются, а токен, который вы записали в файл сервера,
+никогда не заменяется.
+</Callout>
+
+## Что может токен
+
+`SERVER_STATS`, `SERVER_USERS`, `USER_LOOKUP`, `AVATAR_READ`, `PARTY_READ`,
+`PARTY_STATE`, `PARTY_SESSION`, `PARTY_STATS`, `STATS_READ`, `STATS_WRITE`,
+`LEADERBOARD_WRITE`, `RATING_READ`, `RATING_WRITE`, `ACHIEVEMENTS_WRITE`,
+`PROFILE_READ`, `PROFILE_WRITE`, `SAVES_READ`, `SAVES_WRITE`, `STORE_READ`, `CHAT_READ`, `CHAT_WRITE`,
+`POINTS_WRITE`, `MODERATION_READ`, `MODERATION_WRITE` и `MAP_DATA_READ`.
+
+Каждый маршрут ограничивает токен собственным сервером и игрой этого сервера.
+`POINTS_WRITE` ничего не даёт, пока в игре не включены очки и не зарегистрирован
+ключ сервера (см. [Очки приложения](/learn/api/integration/points)). Scopes
+`ACHIEVEMENTS_READ`, `AVATAR_WRITE` и `LISTING_WRITE` не существуют. Для импорта определений
+достижений или таблиц лидеров игры нужны учётные данные игры, а не сервера.
+
+## С образом сервера Godot
+
+`gs-server-deploy` делает всё это при загрузке (`host/tmc_enroll.gd`). Требуется включённый
+A2S. Он ждёт до 30 секунд, затем продолжает работу и пробует дальше в
+фоне; опоздавший токен сразу используется для записи в списке и входа,
+а для чтения пати и аватаров — после следующего перезапуска или смены игры.
+Результат записывается в `listing.json`, доступный для чтения только пользователю сервера.
+
+Чтобы отключить, задайте `TMC_ENROLL=off`. Это выполняется только при настоящем запуске сервера, а не при
+самопроверке.
+
+<Related>
+- [Интеграционный API](/learn/api/integration)
+- [Хостинг сервера](/learn/godot/hosting)
+- [Отчёты с сервера](/learn/servers/reporting)
+</Related>

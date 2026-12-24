@@ -1,0 +1,122 @@
+---
+title: "Passar um cliente para o GSGameClient"
+description: "O GSGameClient é a camada de plataforma que um cliente de jogo adiciona como um nó filho — ecrã de carregamento, menu de definições e Escape, consola, tabela de pontuações, ponteiro e bloqueio de entrada — e é assim que se passa um cliente para ele, além do ajuste a ecrãs de telemóvel que está para chegar."
+navTitle: GSGameClient
+order: 35
+badge: new
+keywords:
+  - "GSGameClient"
+  - "client"
+  - "loading cover"
+  - "settings menu"
+  - "input block"
+  - "phone"
+  - "touch"
+  - "screen fit"
+  - "migration"
+source:
+  - dev02:godot/gs-game/docs/client-migration.md
+  - dev02:godot/gs-game/docs/design.md
+  - dev02:godot/gs-game/addons/gs_game/runtime/gs_game_screen_fit.gd
+---
+
+O [`gs-game`](/learn/godot/addons/gs-game) liga o *servidor* de uma só vez. O `GSGameClient` faz o mesmo para o *cliente*: o ecrã de carregamento, o menu de definições e Escape, a consola, o tema do HUD, a tabela de pontuações no Tab, a lista de mapas no M, o ponteiro, o bloqueio de entrada e a escrita do sistema de ficheiros do navegador. Cada jogo escrevia isto à mão, e os que ainda não tinham chegado a um ecrã de carregamento simplesmente passavam sem ele.
+
+**É um nó filho, não uma classe base**, por isso um cliente mantém a raiz que já tem. Um jogo adiciona-o, entrega-lhe as peças que são suas, chama `setup()` e apaga o código que agora a plataforma faz.
+
+<Callout type="info" title="Começar um jogo novo">
+Comece pelo repositório `game-template`, ligue os addons de que precisa com o script de resolução em `ci`, siga os passos abaixo e execute o `./game.sh test` do jogo. Passar um cliente existente são os mesmos passos.
+</Callout>
+
+## Os passos
+
+1. **Adicione-o em primeiro lugar em `_ready`**, antes de construir o mundo, o HUD ou a câmara, para que o ecrã de carregamento seja a primeira coisa desenhada.
+
+   ```gdscript
+   platform = GSGameClient.new()
+   platform.name = "Platform"
+   platform.spawned_fn = func() -> bool: return player != null
+   add_child(platform)
+   link = platform.link
+   offline = platform.offline
+   ```
+
+   `platform.link` e `platform.offline` substituem a procura própria do jogo pela ligação do cliente e o seu teste de modo offline. Qualquer espera extra (a transferência de um mapa, um percurso a ser construído) vai para `platform.gate`. Um jogo 2D desliga `require_camera` e `capture_pointer`.
+
+2. **Entregue-lhe as peças e depois chame `setup()`**, quando existirem o HUD, a caixa de chat e tudo aquilo a que as definições se ligam.
+
+   ```gdscript
+   platform.settings = MySettings.new()   # your GSMenuSettings subclass; unset is the stock one
+   platform.hud = hud_root
+   platform.chat = chat
+   platform.board_snapshot_fn = board_snapshot
+   GSLog.result(CHANNEL, "the platform", platform.setup())
+   platform.input_blocked_changed.connect(_suspend_input)
+   ```
+
+3. **Depois de `setup()`**, ligue as definições à câmara, ao áudio, aos efeitos e ao olhar como antes, e defina as colunas e a ordenação da tabela de pontuações.
+
+4. **Suspenda a entrada em `input_blocked_changed`.** Um único handler para cada amostrador que o cliente tem substitui os antigos handlers de estado do menu e de escrita no chat.
+
+5. **Volte a importar o projeto.** `GSGameClient` é um `class_name` novo, e cada projeto mantém a sua própria cache de classes.
+
+## O que um jogo apaga
+
+A construção da barreira de carregamento, a construção da consola e a sua chamada de acompanhamento do HUD, a flag de ocupado do menu, a alimentação da tabela de pontuações e o tratamento do Tab premido, a preparação da lista de mapas, cada sítio que define o modo do rato à mão e um hook de chat que só suspendia a entrada. O que fica é do próprio jogo: o HUD, as suas teclas além de Tab e M, as colunas da tabela de pontuações, os amostradores e a câmara.
+
+## Hooks para o que um jogo quer à sua maneira
+
+Cada um é aditivo. Se não lhe tocar, mantém o comportamento predefinido.
+
+<Params>
+  <Param name="set_hud / set_chat">
+    Um jogo que constrói o HUD ou o chat depois da plataforma entrega-os quando existirem, em vez de ligar ele próprio o menu.
+  </Param>
+  <Param name="cover_scene / cover">
+    Um ecrã de carregamento próprio, definido antes de o nó ser adicionado. Sem definição, mantém-se o de origem.
+  </Param>
+  <Param name="pointer_fn">
+    Consultado sempre que a plataforma for retomar o ponteiro. Devolva false para o deixar livre.
+  </Param>
+  <Param name="hold_pointer / release_pointer">
+    Para uma janela modal que o próprio jogo desenha. Por chave em vez de contagem, para que duas modais não causem um underflow.
+  </Param>
+  <Param name="menu / adopt_menu">
+    Um jogo que construiu o seu próprio menu continua a receber o bloqueio de entrada, o tema do HUD, Tab e M, sem entregar um nó de definições.
+  </Param>
+  <Param name="gate_only">
+    Liga apenas o teclado do chat e o bloqueio de entrada: sem definições, menu, consola, tabela nem captura do ponteiro.
+  </Param>
+  <Param name="escape_releases_pointer">
+    O primeiro Escape com o ponteiro capturado liberta-o; o seguinte abre o menu.
+  </Param>
+</Params>
+
+## Armadilhas
+
+- **O ecrã de carregamento bloqueia a entrada até sair.** Um teste que arranque um cliente tem de esperar que desapareça antes de conduzir ou mover o rato.
+- **`spawned_fn` só deve ser true quando o jogador puder ser mostrado.** Um jogo 3D inclui a sua câmara; a barreira também espera por uma câmara ativa, salvo se `require_camera` estiver desligado.
+- **Nunca procure a barreira pelo caminho.** Use `platform.gate`.
+- **`setup()` corre uma vez.** Uma segunda chamada devolve um erro de estado.
+- **Nunca indique as classes de menu ou consola no lugar das classes base.** Um jogo entregue a correr num shell de cliente mais antigo tem de continuar a ser analisável.
+
+## Ajuste a ecrãs de telemóvel (em breve)
+
+<Callout type="warning" title="Ainda não publicado">
+Vive num ramo do `gs-game` que ainda não foi integrado. Os nomes abaixo ainda podem mudar antes de sair.
+</Callout>
+
+Num ecrã tátil, o esticamento de janela de origem coloca barras no jogo e deixa os botões no ecrã no tamanho em que foram concebidos, o que num telemóvel pode ser menor do que a ponta de um dedo. O `GSGameScreenFit` corrige ambos:
+
+- Muda a janela para **aspect expand**, pelo que não há barras laterais.
+- Dimensiona o canvas para que o **lado curto seja a altura do design do HUD**, ou seja, as peças do HUD cabem sem escala num telemóvel na horizontal.
+- Dimensiona os **botões táteis em milímetros** a partir do DPI real do ecrã, com um mínimo em píxeis reais. Na web e em execuções headless o DPI é uma estimativa, pelo que só o mínimo em píxeis é garantido.
+- `fit_touch_buttons` pede-lhe que mantenha um bloco de botões dentro da **área segura** do ecrã, longe de entalhes e cantos arredondados, e que reajuste quando mudar o fator de escala ou o DPI.
+
+O `GSGameClient` anexa um à janela raiz quando `use_screen_fit` está ligado e a plataforma indica um ecrã tátil. Um jogo afina-o atribuindo `screen_fit` antes de o cliente ser adicionado, ou abdica com `use_screen_fit = false`. Quando a janela é reposta (o cliente sai), volta o esticamento original.
+
+<Related>
+- [`gs-game`](/learn/godot/addons/gs-game): o lado do servidor da mesma extração
+- [`gs-menu`](/learn/godot/addons/gs-menu) e [`gs-console`](/learn/godot/addons/gs-console)
+- [Criar um jogo](/learn/godot/build-a-game)
+</Related>

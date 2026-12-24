@@ -1,0 +1,116 @@
+---
+title: "错误"
+description: "响应封装格式、各个状态码及其含义，以及为什么某些失败刻意含糊。"
+order: 20
+keywords:
+  - "400"
+  - "401"
+  - "403"
+  - "404"
+  - "409"
+  - "429"
+  - "500"
+  - "status code"
+  - "error code"
+  - "envelope"
+source:
+  - docs/api/public-content-api.md
+  - docs/api/integration-api.md
+---
+
+## 响应结构
+
+成功时，数据包在 `data` 中：
+
+```json
+{ "data": { "id": 42, "name": "My Asset" } }
+```
+
+列表接口会额外返回 `pagination`：
+
+```json
+{
+  "data": [ ],
+  "pagination": { "page": 1, "limit": 25, "total": 130, "totalPages": 6 }
+}
+```
+
+错误会返回一条消息；校验失败时还有 `issues`，批量请求中某个元素出错时还有 `index`：
+
+```json
+{
+  "error": "Validation failed.",
+  "index": 1,
+  "issues": { "fieldErrors": { "name": ["Required"] } }
+}
+```
+
+[应用 API](/learn/api/app) 使用另一种封装（`{ ok, data }` 和 `{ ok: false, code, message }`），因为已安装的客户端根据稳定的 `code` 分支处理，而不是解析文字。
+
+## 状态码
+
+| 状态 | 含义 |
+| --- | --- |
+| `200` | 成功 |
+| `201` | 已创建 |
+| `202` | 等待人工操作（仅应用的设备轮询） |
+| `400` | JSON 错误、校验失败、id 无法解析，或时间戳超出窗口 |
+| `401` | 凭据缺失、未知、已吊销或已过期 |
+| `403` | 凭据缺少权限或 scope，或者你无权操作该条目 |
+| `404` | 类型或关联未知，或者该条目对你不可见 |
+| `405` | 不允许的方法 |
+| `409` | 冲突（对队伍而言是“它已经结束了”） |
+| `413` | 上传超过大小限制 |
+| `429` | 触发速率限制。参见 `retry-after` |
+| `500` | 是我们的问题。绝不包含内部细节 |
+| `503` | 无法上传（未配置对象存储） |
+
+## 匿名读取的错误代码
+
+未经身份验证的内容接口在给人看的句子之外，还附带机器可读的 `code`，以及在哪里生成密钥的提示：
+
+```json
+{
+  "error": "Rate limit exceeded for unauthenticated requests. Try again in 42s, or use an API key for a much larger quota.",
+  "code": "rate_limited",
+  "apiKeys": "/dashboard/api-keys"
+}
+```
+
+| `code` | 状态 | 含义 |
+| --- | :-: | --- |
+| `auth_required` | 401 | 该类型或整个接口需要密钥 |
+| `unknown_type` | 404 | 没有这种内容类型 |
+| `not_found` | 404 | 没有该条目，**或者**它不可公开读取 |
+| `api_disabled` | 403 | 条目存在且在网站上公开，但其团队关闭了无密钥 API 访问 |
+| `rate_limited` | 429 | 配额用尽。参见 `retry-after` |
+| `invalid_app` | 400 | 仅服务器列表：`appId` 不是正整数，或 `app` 不是应用的 URL slug |
+| `unknown_app` | 404 | 仅服务器列表：没有该游戏，或它已隐藏 |
+| `internal` | 500 | 是我们的问题。不含任何细节 |
+
+<Callout type="info" title="其中两个是刻意这样设计的">
+`not_found` 同时涵盖“没有该条目”和“你无权读取”，两者**刻意无法区分**，否则该接口就能用来枚举未发布的作品。
+
+`api_disabled` 直接明说而不返回 404，因为确认一个任何人都能打开的页面不会泄露任何信息，而 404 会让你去自己的代码里找 bug。
+</Callout>
+
+## 隐藏条目的表现就像不存在一样
+
+隐藏条目是草稿或被版务扣留的内容。除非它属于你或你是工作人员，否则按 id 读取会返回 `404`，**而不是** `403`（后者仍会确认该 id 真实存在）。它的关联也一样。
+
+## 集成接口的失败信息刻意含糊
+
+集成 API 上的身份验证和授权失败一律返回同样的 `Unauthorized.`，无论令牌是未知、已吊销、超出 scope，还是被 IP 允许列表拦截。区分它们会让拿到被盗凭据的人摸清它能做什么。
+
+具体原因**会**记录在凭据所有者自己的请求日志中，位置是 **Dashboard → Integrations → request log**。如果你的插件被拒绝而你不知道原因，答案就在那个日志里。
+
+校验错误是例外，会完整返回，因为它们对你有帮助且不泄露任何信息。
+
+## 所有权永远不会取自请求体
+
+所有者字段由凭据对应的用户注入。schema 是**严格**的，因此发送 `ownerId`（或拼错任何字段名）会得到 `400`，而不是悄悄地什么都不做。
+
+<Related>
+- [身份验证](/learn/api/authentication)
+- [速率限制](/learn/api/rate-limits)
+</Related>

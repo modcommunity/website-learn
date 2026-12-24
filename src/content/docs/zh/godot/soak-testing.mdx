@@ -1,0 +1,74 @@
+---
+title: "机器人长时间稳定性测试"
+description: "让游戏的机器人在无头模式下运行 N 个模拟分钟，并用 ./game.sh soak 和 gs-bot 的 GSBotSoak 评判这次运行（卡住、掉出世界和无法到达的移动体、击杀、tick 开销和内存增长）。"
+navTitle: "机器人长时间稳定性测试"
+order: 55
+badge: new
+keywords:
+  - "soak"
+  - "bot soak"
+  - "GSBotSoak"
+  - "GSBotSoakConfig"
+  - "game.sh soak"
+  - "stuck"
+  - "memory leak"
+  - "tick cost"
+  - "SOAK"
+source:
+  - dev02:godot/gs-bot/docs/soak.md
+  - dev02:godot/game-fatal-contact/game.sh
+---
+
+短测试能证明游戏可以启动、回合可以结束，却发现不了四分钟后把自己卡在墙角的机器人、掉出世界的移动体，或每回合都在上涨的对象数量。**soak** 让游戏的机器人在无头模式下运行若干模拟分钟，回答一个问题：是否出现了短测试看不出来的问题。
+
+## 运行一次
+
+在参考游戏中：
+
+```bash
+./game.sh soak                  # the default map, the default length
+./game.sh soak some_map 10      # a map and a number of minutes
+```
+
+它运行游戏的 `tools/soak.tscn`，打印 `SOAK` 行和所有错误，把报告写入 `.godot/test-logs/soak-<map>.json`，运行失败时以非零码退出。没有 `tools/soak.tscn` 的游戏会说明这一点。与任何无头运行一样，它受 `--timeout` 限制。
+
+## 采样内容和判定失败的条件
+
+`GSBotSoak` 每隔 `sample_sec` 采样一次，结束时按阈值评判，返回包含 `ok` 和 `reasons` 列表的报告。
+
+| 检查项 | 原因前缀 | 默认值 |
+| --- | --- | --- |
+| 有目标却没有前进的移动体 | `stuck:` | 10 s（`max_stuck_sec`） |
+| 掉出世界的移动体 | `fell_out:` | 一个都不允许 |
+| 偏离导航网格或无法到达玩家的移动体 | `off_nav:`、`unreachable:` | 设置上限前关闭 |
+| 预热后对象数量和静态内存的增长 | `leak:` | 25 % 和 50 % |
+| 过慢的 tick | `tick cost:` | p95 超过 16 ms |
+| 长时间运行却没有任何击杀 | `combat:` | 120 s 之后 |
+
+阈值是一个 `GSBotSoakConfig`，它是 [`GSConfig`](/learn/godot/addons/gs-core)：默认值、JSON 文件、`GS_SOAK_*` 环境变量，然后是命令行的 `--soak-*`。增长从预热后的第一次采样起计算，因此加载地图不算泄漏。
+
+## 接入游戏
+
+游戏自带 `tools/soak.tscn`，它构建带机器人的常规无头世界并运行测试框架。`gs-bot` 只需要 `gs-core`；卡住、掉出和无法到达的检测来自 `gs-spawn` 的 `GSSpawnWatch`，通过鸭子类型传入，没有它时跳过（报告会写 `"watch": false`）。
+
+```gdscript
+var soak := GSBotSoak.new(cfg)   # cfg = GSBotSoakConfig.new(), cfg.apply_cli()
+soak.movers_fn = func() -> Array: return world.bots_as_movers()   # {id, position, kind, has_goal}
+soak.stats_fn = world.combat_totals                               # {kills, deaths, damage}
+var report := await soak.run(get_tree())
+print(GSBotSoak.summary(report))
+print(GSBotSoak.report_line(report))                             # one SOAK {...} line for CI to grep
+get_tree().quit(0 if report["ok"] else 1)
+```
+
+自行推进世界的主机设置 `step_fn` 并在循环中调用 `advance(tick)`。可选钩子有 `players_fn`、`object_count_fn`、`tick_cost_fn` 和 `describers`，后者 `describe_lines()` 的输出会复制进报告。
+
+<Callout type="info" title="相信通过结果之前先验证检测器">
+gs-bot 中的 `examples/soak_selftest.tscn` 在一个由假移动体组成的简单竞技场上检验每个检测器和报告结构。因检测器被关闭而通过的 soak，看上去和好的一模一样。
+</Callout>
+
+<Related>
+- [gs-bot](/learn/godot/addons/gs-bot)
+- [构建你的第一个游戏](/learn/godot/build-a-game)
+- [gs-core](/learn/godot/addons/gs-core)
+</Related>

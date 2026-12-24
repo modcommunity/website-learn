@@ -1,0 +1,157 @@
+---
+title: "Jogar e avatares"
+description: "O catálogo da aplicação, a resolução de um arranque, a chave de jogador delimitada que um jogo entrega ao seu servidor e o avatar do próprio jogador."
+navTitle: "Jogar e avatares"
+order: 40
+keywords:
+  - "launch"
+  - "web player"
+  - "loader"
+  - "scope key"
+  - "catalogue"
+  - "games list"
+  - "tmc://"
+  - "join link"
+  - "server lookup"
+  - "installable"
+source:
+  - src/app/api/app/v1/apps
+  - src/app/api/app/v1/play
+  - src/app/api/app/v1/avatar
+  - src/app/api/app/v1/servers/lookup
+---
+
+## O catálogo da aplicação
+
+<Endpoint method="GET" path="/api/app/v1/apps">
+Todos os jogos, motores e plataformas VoIP que o site acompanha. A autenticação é **opcional**.
+</Endpoint>
+
+A porta de entrada da aplicação. O site não tem nada equivalente, porque a sua estrutura é construída em torno de um jogo escolhido; a aplicação abre numa lista plana de todos eles, por isso precisa da própria lista.
+
+Nada aqui está ligado à conta — é o mesmo catálogo público que um visitante anónimo lê página a página no site. Um token bearer é *aceite* para que o limite de pedidos seja cobrado por conta e não por endereço, o que importa numa casa atrás de um só endereço.
+
+Aceita `search` (até 120 caracteres), `ids` e `slugs` (até 100 cada), `type` (`GAME`, `GAME_SINGLEPLAYER`, `GAME_ENGINE`, `VOIP` ou `OTHER`), `playable`, `managed`, `installable`, `sort` (`players` por predefinição, ou `servers`, `content`, `name`), `cursor` e `limit` (1 a 100, predefinição 50). A resposta é `{ apps, nextCursor, total, playEnabled }`. Limitado a 120 por minuto.
+
+`installable=true` restringe a lista aos jogos que esta aplicação poderia de facto colocar em disco, para que um lançador não desenhe um botão de instalar que depois teria de retirar. Onde *está* esse build vem de um segundo pedido — consulte [`/apps/:id/build`](/learn/api/app/releases#onde-está-a-build-deste-jogo).
+
+<Callout type="info" title="`playEnabled` é respondido mesmo quando é false">
+O centro de jogo é uma definição que um operador pode desligar. Uma aplicação que não distinguisse "desligado" de "nenhum jogo aqui é jogável" desenharia um catálogo que perderia silenciosamente todos os botões Play, sem dar ao utilizador nada para ler sobre isso.
+</Callout>
+
+## Resolver um arranque
+
+<Endpoint method="POST" path="/api/app/v1/play/launch">
+Um arranque, resolvido. A autenticação é **opcional** — nada aqui revela algo que um visitante sem sessão não pudesse já ler.
+</Endpoint>
+
+A mesma passagem que o próprio leitor do site executa, no transporte da aplicação. Todas as decisões são tomadas no servidor e o cliente recebe a resposta. O corpo é `appId`, `mode` (`web` ou `app`) e, opcionalmente, `serverId`, `locale` (predefinição `en`), `options` e `build` (um nome de build, letras, dígitos e `._-`). A resposta é `data: null` quando não está disponível a partir daqui; caso contrário, para `web` é `{ mode, loaderUrl, boot }`, em que `boot` é o descritor que o carregador do jogo lê (incluindo um código de passagem de utilização única quando o membro tem sessão iniciada), e para `app` é `{ mode, uri, solo }`, a ligação `tmc://` a entregar à aplicação instalada. Um `build` que o jogo não oferece é recusado, ao contrário de tudo o resto aqui, com `400 build_unsupported` ou outro código `400 build_…` que indica o motivo, porque um substituto silencioso seria um build diferente daquele de que trata um relatório de erro. Limitado a 120 por 5 minutos.
+
+<Params>
+  <Param name="null significa &quot;daqui não&quot;">
+    A aplicação está oculta, a funcionalidade está desligada, o modo não está disponível, o servidor indicado pertence a outro jogo, ou o jogo direto está desligado e nenhum servidor foi escolhido. **Um só vocabulário para todos** — dizer qual deles diria a quem chama que coluna sondar, e nenhum muda o que a aplicação faz com a resposta.
+  </Param>
+  <Param name="Os valores das opções são convertidos segundo a declaração da própria app">
+    Chegam de um dispositivo, por isso uma chave desconhecida é descartada, um tipo errado recorre à predefinição da aplicação e um inteiro é ajustado à faixa declarada. Sem isso, uma opção é uma cadeia não validada interpolada num URI entregue a um cliente nativo.
+  </Param>
+  <Param name="O jogo direto é imposto, não apenas ocultado">
+    A aplicação não desenha o botão Play sem ela — mas uma ligação profunda e um servidor que não corresponde chegam ambos a este código sem passar por um, e o segundo degradar-se-ia em silêncio precisamente no arranque sem servidor que a opção proíbe.
+  </Param>
+</Params>
+
+O endereço de um servidor é controlado pelo seu próprio `showNetInfo`, através do mesmo auxiliar que a página do servidor usa.
+
+## As listas do centro de jogo
+
+<Endpoint method="GET" path="/api/app/v1/play/page">
+A página do centro de jogo: jogos, servidores, lobbies ou convites. A autenticação é **opcional**; um token acrescenta a party do visitante. Limitado a 240 por 5 minutos.
+</Endpoint>
+
+Consulta: `tab` (`games`, `servers`, `lobbies` ou `invites`), `q` (até 120 caracteres), `appId`, `mode`, `sort` (`players`, `recent`, `name`, `servers`, `popular`, `trending` ou `newest`), `populated`, `joinable` e `cursor` (um deslocamento, não uma cadeia opaca). A resposta é `{ tab, apps, servers, lobbies, nextCursor, anyPlayable, party, totals }` e é `null` quando o centro de jogo está desligado. As linhas trazem apenas o que um cartão desenha; uma linha de servidor tem `curUsers`, `maxUsers`, `map` e, quando o proprietário o mostra, `host` e `port`.
+
+<Endpoint method="GET" path="/api/app/v1/play/playable">
+Que jogos podem ser jogados, para que um botão só seja desenhado onde funcione. A autenticação é **opcional**. Limitado a 240 por 5 minutos.
+</Endpoint>
+
+A resposta é `{ enabled, appIds, directIds, soloIds }`: os jogos jogáveis de todo, aqueles a que se pode aderir sem escolher servidor e os que correm a solo.
+
+<Endpoint method="POST" path="/api/app/v1/play/quick-match">
+Ordenar os servidores de um jogo e escolher um. A autenticação é **opcional**, porque nada na ordenação é relativo ao visitante. Limitado a 60 por 5 minutos.
+</Endpoint>
+
+O corpo é `{ "appId": 12, "rotation": false }`. A resposta é `null` quando jogar está desligado, ou `{ appName, country, rotation, scanned, full, stale, rotationHits, top, best, tookMs }`, em que `best` é uma linha de servidor e `top` os candidatos ordenados com um `score` e os motivos (`why`) para ele.
+
+## Encontrar um servidor a partir de uma ligação
+
+<Endpoint method="GET" path="/api/app/v1/servers/lookup?host=&port=">
+Que servidor listado está nesse endereço. A autenticação é **opcional**. A resposta é `{ servers }`, no máximo 10 linhas do navegador.
+</Endpoint>
+
+O que a aplicação chama quando recebe uma ligação `tmc://play/<host>:<port>`. As linhas devolvidas são o catálogo público — as mesmas que o navegador já publica — por isso responder não revela nada de novo, e um **servidor retirado da lista continua a ser encontrado**, porque a um jogador que segue uma ligação para um deve ser dito o que é em vez de não lhe mostrar nada.
+
+<Params>
+  <Param name="host" type="string" required>
+    Nome de anfitrião ou literal IP, sem parênteses retos, até 255 caracteres. A aplicação retira os parênteses de um endereço IPv6 antes de perguntar.
+  </Param>
+  <Param name="port" type="number">
+    Opcional (1 a 65535), porque `tmc://play/example.com` é uma ligação legítima. Ausente, corresponde a qualquer porta nesse anfitrião, e um anfitrião com dois servidores responde com ambos — o que a aplicação apresenta como escolha em vez de adivinhar.
+  </Param>
+</Params>
+
+<Callout type="info" title="O limite de pedidos aqui é muito mais apertado do que em `/browse`">
+Trinta por minuto. Uma pessoa segue uma ligação de cada vez, por isso um teto tão baixo só afeta um cliente com uma repetição avariada — e é também o que impede percorrer o endpoint como um oráculo de endereços.
+</Callout>
+
+## A chave de jogador delimitada
+
+<Endpoint method="POST" path="/api/app/v1/play/scope-key" auth="Token">
+O identificador de quem chama num servidor.
+</Endpoint>
+
+```json
+{ "scope": "server:412" }
+```
+
+A resposta é `{ "scope": "server:412", "key": "…" }`. Uma sessão de jogo pode chamar este, e está limitado a 30 por minuto porque cada chave escreve uma linha. O cliente de um jogador pede-a a caminho de um jogo e entrega a resposta ao servidor, que passa então a poder ler e escrever o avatar desse jogador — e registar as suas estatísticas — **sem nunca ficar a saber o id da conta**. Consulte [a derivação](/learn/api/integration/avatars#a-chave-do-jogador).
+
+<Callout type="warning" title="Uma chave é um identificador, não uma prova">
+Quem tiver uma pode indicá-la, e um cliente poderia entregar a um servidor uma chave que outro jogador lhe deu. O que isso permite é **usar o visual de outra pessoa**, porque os endpoints por trás dela estão limitados à credencial do próprio servidor — uma chave roubada lê um avatar que o ladrão poderia ver ficando ao lado do dono.
+
+Quando um servidor precisa que o jogador tenha *provado* quem é, é para isso que servem os tickets de ligação de `gs-auth`, e a chave segue dentro do ticket em vez de ser pedida aqui.
+</Callout>
+
+**O âmbito é o que quem chama disser**, e tem de ser: o cliente junta-se a um servidor cujo nome só ele conhece, e a garantia da derivação é que âmbitos *diferentes* não podem ser correlacionados — não que algum âmbito em particular esteja vedado. Um jogador que pede `global` está a optar por ser reconhecido em todo o lado, e essa escolha é sua.
+
+Um âmbito é composto por letras, dígitos e `_ . : -`, até 64 caracteres; qualquer outra coisa é `400 bad_request`.
+
+## O avatar do próprio jogador
+
+<Endpoint method="GET" path="/api/app/v1/avatar" auth="Token">
+O documento de avatar de quem chama. Uma sessão de jogo pode lê-lo (60 por minuto).
+</Endpoint>
+
+<Endpoint method="PUT" path="/api/app/v1/avatar" auth="Token">
+Guardá-lo. Uma sessão de jogo é recusada: um avatar é criado no site, e um carregador que pudesse publicar um poderia substituir discretamente a aparência de um membro em todos os locais onde é mostrada. Limitado a 20 por minuto.
+</Endpoint>
+
+Ambos respondem `404 not_found` quando os avatares estão desligados no site. Um documento que o código dos avatares recusa é um `409` cujo `code` é o motivo.
+
+Os mesmos documentos que [os endpoints de integração](/learn/api/integration/avatars) movem, endereçados como "me" e autenticados pelo token do próprio jogador em vez de por uma credencial de servidor. É o que chama um jogo com o seu próprio editor de avatares dentro do jogo, e o que a aplicação de secretária chama para desenhar a figura no seu ecrã de perfil.
+
+**Não há deliberadamente nenhuma chave delimitada neste endereço.** A delimitação existe para que um *servidor* não possa correlacionar um jogador em toda a plataforma; um jogador que pergunta por si próprio não tem nada de que ser protegido, e exigir que derivasse primeiro a sua própria chave seria uma cerimónia sem qualquer propriedade por trás.
+
+Uma publicação aqui tem exatamente a mesma autoridade que uma a partir do próprio editor do site — é o membro a agir por si — por isso passa pelo mesmo código, e um documento que indique outro esquema é recusado pelo mesmo motivo.
+
+## A metade entre origens
+
+Um jogo que corre **no navegador** é código de terceiros na sua própria origem — essa fronteira de iframe é o objetivo, não um acaso do alojamento — por isso o punhado de rotas de que precisa respondem a um preflight e podem ser chamadas a partir dele: `auth/handoff`, `auth/refresh`, `auth/revoke`, `me`, `play/scope-key`, `avatar`, as quatro rotas de [estatísticas](/learn/api/integration/stats#valores-autodeclarados) e as duas rotas do workshop. Todas aceitam uma sessão de jogo, com dois limites: `me` e `avatar` apenas para leitura, e as rotas de token apenas para a própria sessão. Qualquer outra rota recusa-a com `403 wrong_credential`.
+
+Mais nada na API da aplicação o faz. O resto é um cliente instalado a falar connosco, e não há razão para ser acessível a partir de uma página web.
+
+A credencial de um jogador web também **não é um token de dispositivo** — consulte [o fluxo de passagem](/learn/api/app/auth#a-passagem-para-o-player-web).
+
+<Related>
+- [Avatares](/learn/api/integration/avatars) — a metade do servidor
+- [Estatísticas](/learn/api/integration/stats#valores-autodeclarados)
+- [API da aplicação](/learn/api/app)
+</Related>

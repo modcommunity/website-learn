@@ -1,0 +1,106 @@
+---
+title: "アプリポイント"
+description: "ゲーム独自の通貨。専用サーバーが報告する署名付きイベントで獲得し、そのゲームのストアでのみ使えます。"
+navTitle: "アプリポイント"
+order: 61
+keywords:
+  - "app points"
+  - "points"
+  - "currency"
+  - "POINTS_WRITE"
+  - "signed events"
+source:
+  - docs/app-points.md
+---
+
+`APP_POINTS` は 1 つのアプリに属する通貨です。プレイヤーはアプリの専用サーバーが報告するイベントで獲得し、そのアプリの[ストア](/learn/api/integration/store)でのみ使います。他のものに交換されることはありません。サーバー独自のストアはこれを請求できません。
+
+サーバーは**何が起きたか**を伝え、その価値はサイトが決めます。金額のフィールドはありません。
+
+## セットアップ
+
+1. サイト管理者がポイントを有効にし、アプリの獲得ルールに各イベントキーと金額を登録します。登録されていないキーでは何も獲得できません。
+2. 各サーバーは `POINTS_WRITE` を持つ認証情報を取得します。登録（enrolment）済みのサーバーは持っています。
+3. 各サーバーはバッチを検証できるように公開鍵を登録します。アプリの所有者は **Dashboard → Apps → Points** または `/api/app/v1/apps/<id>/points/keys` で鍵を管理します。新しい鍵は、そのサーバーの以前の鍵を失効させます。
+
+<Callout type="warning" title="サーバー登録では鍵は登録されません">
+[サーバー登録](/learn/api/integration/enrolment)で得る認証情報には `POINTS_WRITE` がありますが、公開鍵はありません。鍵は手動で登録してください。既定では、サーバーがそのゲームに承認されている必要もあります。
+</Callout>
+
+## イベントを報告する
+
+<Endpoint method="POST" path="/api/integration/v1/points/events" auth="Integration" scope="POINTS_WRITE">
+専用サーバーからの署名付きバッチ。
+</Endpoint>
+
+本文は `{batch, sig, ts?, nonce?}` です。`batch` はこの JSON を保持する**文字列**で、`sig` はそのバイト列そのものに対する base64 署名（Ed25519、または 2048 ビット以上の RSA-SHA256）です:
+
+```json
+{
+  "v": 1,
+  "app": 3,
+  "server": 4821,
+  "events": [
+    {
+      "eventId": "r42-kill-7",
+      "eventKey": "kill",
+      "player": "<scoped key>",
+      "at": 1766400000,
+      "count": 1,
+      "meta": { "humans": 6, "vsBot": false }
+    }
+  ]
+}
+```
+
+`eventKey` は `a-z0-9._:-` の 1〜64 文字です。`count` の既定は 1 です。送信する文字列に署名してください。再シリアライズするとバイト列が変わります。
+
+応答は `{ok: true, accepted, duplicate, refused, results}` で、イベントごとに 1 件の結果があります:
+
+```json
+{ "eventId": "r42-kill-7", "status": "accepted", "amount": 10, "ledgerId": "…" }
+```
+
+拒否されたイベントには `status: "refused"`、`code`、`detail` があります。コードには `unknown_event`、`rule_disabled`、`too_old`、`in_future`、`bot_match`、`player_unknown`、`player_excluded`、`overflow`、`cap_*` 系があります。
+
+<Callout type="info" title="バッチを 2 回送っても安全です">
+イベントはアプリ、サーバー、`eventId` で一意です。再送は `duplicate` となり、何も支払われません。
+</Callout>
+
+### 拒否されたバッチ
+
+リクエスト全体が `{ok: false, error, detail}` で失敗します:
+
+| ステータス | `error` |
+| --- | --- |
+| `400` | `bad_batch` |
+| `401` | `bad_signature` |
+| `403` | `server_only`, `points_disabled`, `wrong_target`, `no_key`, `not_dedicated`, `excluded`, `pending`, `not_approved` |
+| `404` | `not_found` |
+| `413` | `batch_too_large` |
+| `429` | `rate_limited` |
+
+再試行はネットワーク障害、`5xx`、`429` の場合のみ、同じバイト列で行います。
+
+## 上限
+
+既定では、1 日を過ぎたイベントは拒否されます。イベントごと、プレイヤーの 1 日ごと、プレイヤーの累計、サーバーの 1 時間ごとの上限はサイト設定で、`0` は無制限です。既定では、`meta.vsBot` が設定されたイベントや、人間が 1 人以下のイベントは何も獲得できません。
+
+## Godot から
+
+`gs-achievements` の `GSPointsReporter` が、バッチ化、署名、再試行を代行します。署名には [`gs-cloud`](/learn/godot/addons/gs-cloud) が必要です。
+
+```gdscript
+var reporter := GSPointsReporter.new()
+add_child(reporter)
+# set `reporter.client` to your GSBackboneClient, then:
+reporter.configure(config)        # GSPointsReporterConfig; test-signs at boot
+reporter.report(player_key, "kill", 1, {"humans": 6, "vsBot": false})
+```
+
+`app_id`、`server_id`、`private_key_path` か `private_key_pem` のいずれか（PEM は環境変数やコマンドラインからは拒否されます）を、JSON ファイル、`GS_POINTS_*`、`--points-<key>=` から読み取ります。未送信のイベントはサーバープロセスごとに 1 つのキューとしてディスクに記録されます。その他の `4xx` で拒否されたバッチは破棄され、エラーとして記録され、`batch_dropped` で通知されます。
+
+<Related>
+- [ストア API](/learn/api/integration/store)
+- [サーバー登録](/learn/api/integration/enrolment)
+</Related>

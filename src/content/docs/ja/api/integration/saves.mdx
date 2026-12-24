@@ -1,0 +1,100 @@
+---
+title: "クラウドセーブ"
+description: "サインインしたプレイヤーの、あなたのアプリ用セーブデータ。サイトに保存され、ゲームサーバーが書き込みます。"
+navTitle: "クラウドセーブ"
+order: 56
+keywords:
+  - "cloud save"
+  - "save data"
+  - "progress"
+  - "SAVES_READ"
+  - "SAVES_WRITE"
+  - "if_sha256"
+source:
+  - docs/api/cloud-saves.md
+---
+
+クラウドセーブは、1 つのアプリで 1 人のプレイヤーについて保持する小さなテキストドキュメントです。ゲームサーバーはプレイヤーの参加時に読み取り、プレイ中に書き込みます。そのため進行状況は次の訪問にも、あなたの別のサーバーにも引き継がれます。
+
+何を保存するかはサーバーが決めます。プレイヤー自身のトークンではこれらのセーブを読むことも変更することもできないため、読み戻した内容を信頼できます。
+
+## Godot から
+
+[`gs-game`](/learn/godot/addons/gs-game) で作られたゲームでは、サーバーモジュールでスロット名を指定します:
+
+```gdscript
+func _cloud_save_slot() -> String:
+    return "main"
+
+func _cloud_save_loaded(session: GSClientSession, payload: Dictionary) -> void:
+    _gold[session.userid] = int(payload.get("gold", 0))    # {} on a first visit
+
+func _gold_changed(session: GSClientSession) -> void:
+    save_to_cloud(session, {"gold": _gold[session.userid]})
+```
+
+何も保存されなかった場合、`save_to_cloud` は `false` を返します。プレイヤーがゲストか、セーブがまだ読み込まれていません。`_cloud_save_loaded` が実行されるまでは、プレイヤーの進行状況をゼロではなく不明として扱ってください。
+
+`gs-game` を使わない場合は、`gs-save` アドオンの `GSSaveCloud` を使います:
+
+```gdscript
+var opened := await cloud.open(scoped_key)    # the key the site gave you for the player
+if opened.ok:
+    var slots: GSSaveSlots = opened.value
+    slots.save("main", {"gold": 120})
+await cloud.close(scoped_key)                 # they left
+```
+
+書き込みはまとめられ、数秒ごと、プレイヤーの退出時、サーバーの終了時に送信されます。強制終了されたサーバーは直近数秒分を失うことがあります。
+
+## HTTP で
+
+`SAVES_READ` と `SAVES_WRITE` を持つ連携用認証情報を使います。[登録](/learn/api/integration/enrolment)したサーバーは両方を取得します。`player` は、プレイヤー参加時にサイトがこの認証情報へ渡したスコープ付きキーで、[プロフィール](/learn/api/integration/profiles)と同じです。
+
+<Endpoint method="GET" path="/api/integration/v1/saves" auth="Integration" scope="SAVES_READ">
+`?player=` はプレイヤーのセーブを一覧します。1 件を読むには `&key=` を追加します。存在しなければ `save` は `null` です。
+</Endpoint>
+
+<Endpoint method="POST" path="/api/integration/v1/saves" auth="Integration" scope="SAVES_WRITE">
+`{player, key, text, if_sha256?}` を保存します。
+</Endpoint>
+
+<Endpoint method="POST" path="/api/integration/v1/saves/delete" auth="Integration" scope="SAVES_WRITE">
+`{player, key}` を削除します。
+</Endpoint>
+
+```json
+{ "player": "<scoped key>", "key": "main", "text": "{\"gold\":120}", "if_sha256": "" }
+```
+
+`key` は `A-Za-z0-9._/-` の 1〜128 文字です。`text` は任意のテキストで、バイナリデータは base64 でエンコードします。
+
+<Callout type="info" title="2 台のサーバーが互いに上書きしないよう if_sha256 を送る">
+最後に読んだ `sha256` を渡します。その後セーブが変更されていた場合は `409` `conflict` が返り、何も書き込まれません。空文字列は「まだセーブがない場合のみ」を意味します。
+</Callout>
+
+## セーブにアクセスできるのは誰か
+
+- アプリはリクエストではなく認証情報で決まるため、別のアプリのセーブを指定することは誰にもできません。
+- アプリの認証情報はアプリのセーブを使います。
+- サーバーの認証情報は、そのサーバー自身のセーブを使います。アプリのセーブを共有するのは、アプリの所有者が共有プロフィールを許可し、サーバーが参加している場合だけです。
+- 不明なプレイヤーは `404` `unknown_player` です。ゲストにはスコープ付きキーがないため、セーブもありません。
+
+## 上限
+
+各上限はサイト管理者が設定し、`0` は無制限を意味します: 1 件のセーブのサイズ、セーブの数、プレイヤーごとの合計サイズ、プレイヤーごとの 1 分あたりの読み書き回数。
+
+| ステータス | `code` |
+| --- | --- |
+| `403` | `server_not_allowed` |
+| `404` | `unknown_player` |
+| `409` | `conflict`, `too_many_saves` |
+| `413` | `payload_too_large`, `quota_exceeded` |
+| `429` | `rate_limited`。`Retry-After` だけ待ちます |
+
+ネットワーク障害、`5xx`、`429` の場合は再試行してください。それ以外の拒否は、もう一度送っても同じ応答になります。
+
+<Related>
+- [プレイヤープロフィール](/learn/api/integration/profiles)
+- [アプリポイント](/learn/api/integration/points)
+</Related>

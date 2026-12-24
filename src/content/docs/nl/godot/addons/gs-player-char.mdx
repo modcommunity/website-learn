@@ -1,0 +1,184 @@
+---
+title: gs-player-char
+description: "Hoe een speler eruitziet en hoe hij animeert: lichaamsmaten die vijf systemen delen, een aanpasdocument dat alleen uit ids wordt gevalideerd, een 3D-rig met benoemde bevestigingspunten, een 2D-sheet, een voortbewegings-toestandsmachine, geanimeerde mensen gebouwd uit een look en ragdolls voor de doden."
+navTitle: gs-player-char
+order: 40
+badge: new
+keywords:
+  - "character"
+  - "model"
+  - "sprite"
+  - "animation"
+  - "customisation"
+  - "cosmetics"
+  - "rig"
+  - "mounts"
+  - "eye height"
+  - "locomotion"
+source:
+  - dev02:godot/gs-player-char/README.md
+---
+
+`gs-player-char` dekt de personagedefinitie (lichaamsmaten en het
+aanpasdocument), een 3D-rig met benoemde bevestigingspunten, een 2D-spritesheet met
+gelaagde overlays, een voortbewegings-toestandsmachine die beide aandrijft, en twee dingen
+die daarbovenop gebouwd zijn: kant-en-klare geanimeerde mensen en ragdolls voor als ze sterven.
+
+Vereist `gs-core` en `gs-player`. Beide tekenhelften zitten in één addon en
+geen van beide laadt iets tot een catalogus hem naar content wijst, dus een 3D-game betaalt
+voor de 2D-helft een handvol ongebruikte scripts en geen assets.
+
+## Gebruik
+
+Eén definitie draagt elke lichaamsmaat, en de node past hem toe:
+
+```gdscript
+var ch := GSPlayerChar.new()
+ch.catalogue = GSPlayerCharCatalogue.three_builds()
+player.add_child(ch)
+
+ch.set_char(&"heavy")     # the capsule resizes with the model
+ch.set_crouched(true)     # so does the crouched one
+ch.eye_height()           # asked by the camera, the muzzle and the trace
+```
+
+Hoogte bepaalt de botsingscapsule, ooghoogte waar camera en
+loop zitten, hurkhoogte waar je onder past, straal waar je door
+past, en hitboxschaal hoe moeilijk je te raken bent. In de meeste projecten zijn dat vijf
+getallen in vijf bestanden, hier één `GSPlayerCharDef`.
+
+<Callout type="warning" title="`validate()` weigert drie configuraties zonder duidelijk symptoom">
+Gehurkt hoger dan staand (de speler blijft steken bij het uitkomen van elke opening waar hij gehurkt in ging), ogen boven het hoofd (hij ziet over muren waar hij achter staat) en het gehurkte paar daarvan.
+</Callout>
+
+## Wat erin zit
+
+| | |
+| --- | --- |
+| `GSPlayerCharDef` / `GSPlayerCharCatalogue` | Lichaamsmaten, slots en opties. Drie vooraf ingestelde bouwen worden meegeleverd. |
+| `GSPlayerCharLook` | Het aanpasdocument: slotkeuzes en tintkleuren. |
+| `GSPlayerChar` | De node. Past een definitie toe op het lichaam en houdt de look vast. |
+| `GSPlayerModelBuilder` / `GSPlayerModelVisual` / `GSPlayerModelCatalogue` | De 3D-helft: een plan uit ids, toegepast op een rig. |
+| `GSPlayerSpriteVisual` / `GSPlayerSpriteFacing` | De 2D-helft: gelaagde overlays op één raster, en het opzoeken van de kijkrichting. |
+| `GSPlayerAnimDriver` / `GSPlayerAnimState` / `GSPlayerAnimSet` | Voortbeweging, en de cliptabel die beide helften delen. |
+| `GSPlayerAnimPlayerSink` / `GSPlayerAnimSpriteSink` | Waar de animatiebeslissing wordt toegepast: een `AnimationPlayer` of een sheet. |
+| `GSHumanoidLook` / `GSHumanoidFigure` / `GSHumanoidClips` | Geanimeerde mensen: vier geskinde personages op één rig, gekleurd door een look. |
+| `GSPlayerRagdolls` / `GSPlayerDeath` | Ragdolls, en de doodsreactie die de server kiest. |
+
+## Een look valideren
+
+```gdscript
+var res := look.validate(def)   # does the slot exist, is the option real,
+                                # are there no more colours than channels
+```
+
+Bij het valideren van een look wordt geen art geladen, dus een server kan er een controleren zonder
+de cosmetica te hebben: dezelfde regel als bij
+[gs-user-avatar](/learn/godot/addons/gs-user-avatar).
+
+`conform()` is de andere helft, en de splitsing is bewust:
+
+- **`validate` is voor de vertrouwensgrens.** Een slecht document wordt geweigerd.
+- **`conform` is voor het laden van een opgeslagen personage** nadat een optie is geschrapt.
+  Daar weigeren zou een speler uit zijn eigen personage buitensluiten, dus het laat vallen
+  wat niet mag en behoudt de rest.
+
+`fill_defaults()` vult een gedeeltelijke look aan, zodat een speler die het aanpasscherm
+nooit opende toch een geldige heeft.
+
+## Tekenen in 3D
+
+```gdscript
+var plan := GSPlayerModelBuilder.plan(model_def, look)
+GSPlayerModelBuilder.apply(plan, rig, placeholder)
+```
+
+Plannen raakt nooit het bestandssysteem. `missing` betekent *de definitie noemt geen
+pad voor dit onderdeel*, niet *het bestand ontbreekt*: een dedicated server plant uit
+ids en heeft geen van de content, dus een plan dat `ResourceLoader.exists`
+raadpleegde zou op elke machine anders antwoorden.
+
+`GSPlayerModelVisual` houdt een signatuur van slot→scène bij, zodat een kleur- of houdingswissel
+naar de al bestaande instanties schrijft in plaats van het figuur opnieuw te bouwen.
+Tinten zijn shaderparameters per instantie, nooit een materiaalwissel: twee
+spelers met hetzelfde onderdeel mogen elkaar niet herkleuren.
+
+`GSPlayerModelCatalogue.humanoid()` levert negen bevestigingsnamen (`head`, `face`,
+`chest`, `back`, `waist`, `left_hand`, `right_hand`, `left_foot`, `right_foot`) en
+geen scènepaden. Het eens zijn over de spelling maakt dat een wapen geschreven voor
+de ene game in een andere vastklikt.
+
+## Tekenen in 2D
+
+Een sheet is een raster: een rij is een toestand, een richting verschuift die rij en een kolom
+is een frame. `def.frame_index(row, direction, frame)` lost er een op, en overlays
+worden op het raster van de basis gesneden, zodat één index elke laag dient.
+
+`GSPlayerSpriteFacing.resolve(angle, count, mirror)` geeft de rijverschuiving
+**en de spiegeling** terug, omdat een gespiegelde achtrichtingensheet vijf getekende en
+drie afgeleide rijen heeft.
+
+## Animeren
+
+```gdscript
+GSPlayerAnimDriver           anim_set = GSPlayerAnimSet.locomotion()
+  GSPlayerAnimPlayerSink     3D: drives an AnimationPlayer
+  GSPlayerAnimSpriteSink     2D: calls set_row / set_frame
+```
+
+`GSPlayerAnimState.advance(motion, delta)` is puur (geen node, geen klok, geen
+invoerapparaat), zodat een server dezelfde toestandsmachine als een client kan draaien en
+kan controleren wat de client beweert te doen.
+
+<Callout type="warning" title="Overgangen hebben hysterese nodig, geen kleinere epsilon">
+`speed > run_speed ? "run" : "walk"` flikkert bij een speler die de stick op
+de drempel houdt. Elke overgang neemt **twee** drempels. `air_grace` is hetzelfde
+idee in de tijd: een traptrede verlaat de vloer een tick lang, en een personage dat
+elke keer een spronganimatie startte, schokt zich de trap op.
+</Callout>
+
+Animatiegebeurtenissen komen uit de eigen tijdlijn van de clip in plaats van een `Timer`, als
+breuken, zodat `0.25` in de clip van een rig en die van een sheet dezelfde plek is.
+
+## Mensen
+
+```gdscript
+var look := GSHumanoidLook.from_site(site_avatar)   # or GSHumanoidLook.stock(hash(player_id))
+var person := GSHumanoidFigure.new()
+world.add_child(person)
+person.build(look.with_side(team_colour, 0.6), 1.8)
+
+# every frame:
+person.set_motion({"on_floor": on_floor, "vertical": velocity.y, "crouched": crouched})
+person.set_hold(GSHumanoidFigure.Hold.GUN)
+person.pose(drawn_position, yaw, ground_speed)
+```
+
+Spelers, bots en NPC's kunnen vier geanimeerde mensen op één rig zijn, gekleurd door een look: een lichaam met huid, haar, bovenstuk en onderstuk. De site-avatar van een lid wordt een look, een teamkleur gaat op het bovenstuk, en iedereen die hetzelfde gekleed is deelt één materiaal. Het figuur kiest de clip uit hoe de speler beweegt (rust, lopen, rennen, hurken, springen, vallen, landen, kruipen als hij neer is, zwemmen, klimmen, zitten, rijden, dood), houdt een wapen vast met de wapenclips, buigt het bovenlichaam om omhoog en omlaag te richten (`aim`) en speelt zwaaien, schrikreacties en gebaren boven de benen. De bewegingssleutels `sit` en `driving` zetten het neer, waarbij `driving` terugvalt op de zitclip als de rijclip ontbreekt, en een hoed, kam of iets dergelijks hecht aan het bevestigingspunt `head_top`.
+
+Twee instellingen doen ertoe voor een lichaam dat in stappen beweegt, zoals een dat op physics-ticks of netwerksnapshots wordt gedragen. De snelheid per frame wisselt tussen nul en het dubbele en de clip springt tussen rust, lopen en rennen, dus stel `auto_smooth_time` in om de gemeten snelheid over een korte tijd te middelen. Een game waarvan het looptempo dicht bij de standaard ligt, verhoogt `set_run_speeds(run_speed, run_exit_speed)` zodat lopen niet de gebogen renclip afspeelt.
+
+## Als iemand sterft
+
+```gdscript
+var yard := GSPlayerRagdolls.new()     # one per world, on a client
+yard.rules.follow_cvars(link)           # sv_ragdoll and friends
+world.add_child(yard)
+
+# the server, on a kill:
+var death := GSPlayerDeath.decide(reactions, headshot, damage, direction, seed, weapon_def)
+
+# every client, on that message:
+yard.spawn(victim_figure, GSPlayerDeath.from_dict(kill_message), victim_velocity)
+```
+
+Het dode figuur wordt een ragdoll: de delen op starre lichamen verbonden bij heupen, schouders en nek, geduwd in de richting van het schot, dan tot rust komend, bevriezend en vervagend, waarbij de oudste plaatsmaakt als er te veel zijn. Een geskind figuur valt op zijn botten. Doodsreacties zijn data (een gewone val, een headshot die het lichaam wegwerpt, een krachtig wapen dat het langs het schot meevoert, plat op het gezicht, in elkaar zakken), en **de server kiest** en stuurt de keuze mee met de kill, zodat elk scherm dezelfde val toont. Een server kan ragdolls ook één stijf stuk maken, een gescripte val zonder fysica, of ze uitschakelen.
+
+Een pack dat een ragdoll of een mens tekent, heeft een shell nodig met het addon-API-niveau dat die heeft (niveau 2 voor ragdolls, 3 voor mensen, 4 voor rijden), en zegt dat in zijn `requires.json`.
+
+<Related>
+- [gs-player](/learn/godot/addons/gs-player) — de rij waaraan dit bindt
+- [gs-player-class](/learn/godot/addons/gs-player-class) — wat een speler is
+- [gs-user-avatar](/learn/godot/addons/gs-user-avatar) — de platformbrede avatar
+- [gs-cloud](/learn/godot/addons/gs-cloud) — waar de content die een id noemt vandaan komt
+</Related>

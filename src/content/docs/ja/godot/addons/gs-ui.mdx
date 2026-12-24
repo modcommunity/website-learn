@@ -1,0 +1,160 @@
+---
+title: gs-ui
+description: "アートアセットなしの画面、HUD、メニュー。Z オーダー、入力ブロック、マウスモードを一か所で導き出す画面スタック、任意の GSConfig から生成される設定パネル、競合検出付きのキー割り当て。"
+navTitle: gs-ui
+order: 420
+keywords:
+  - "UI"
+  - "HUD"
+  - "menu"
+  - "screen"
+  - "pause"
+  - "settings"
+  - "keybinds"
+  - "rebind"
+  - "crosshair"
+  - "scoreboard"
+  - "theme"
+source:
+  - dev02:godot/gs-ui/README.md
+  - dev02:godot/gs-ui/CLAUDE.md
+  - dev02:godot/gs-ui/docs/hud.md
+  - dev02:godot/gs-ui/docs/screens.md
+---
+
+`gs-core` が必要です。
+
+```gdscript
+var stack := GSScreenStack.new()
+add_child(stack)
+stack.register(pause_menu)
+stack.register(settings_screen)
+
+hud.bind_stack(stack)
+settings_panel.bind(server_config)
+health_bar.bind(func(): return health.health)
+```
+
+## 二つの考え方
+
+**四つのものが一致していなければならないのに、たいてい四か所に書かれています。**
+Z オーダー、入力ブロック、マウスキャプチャ、戻るキーは、単独ではどれも簡単です。
+バグになるのは、表示されているのにフォーカスのないポーズメニュー、マウスを
+奪うスコアボード、二つの画面を同時に閉じる Escape キーです。
+`GSScreenStack` は、変化のたびに四つすべてを一つのスタックから導き出します。
+
+**アートは同梱せず、何もインポートしません。** テクスチャもフォントもナインパッチもなく、
+`gs-match` や `gs-combat` の知識もありません。テーマは
+`StyleBoxFlat` から生成され、キルフィードは色付きの文字列の断片を受け取り、スコアボードは
+辞書の行を受け取ります。
+
+## 中身
+
+| | |
+| --- | --- |
+| `GSScreenStack` / `GSScreen` | 何が、どの順で開いていて、誰が入力を受けるか。 |
+| `GSUiTheme` | パレットと倍率から作る完全な `Theme`。アセットなし。 |
+| `GSHud` / `GSHudWidget` | 常時表示のレイヤーと、押し込まれるのではなく*引き出す*ウィジェット。 |
+| `GSStatBar` | 体力、アーマー、弾薬。バーはイージングし、数字はしません。 |
+| `GSCrosshair` | 実際の拡散角を実際のカメラ投影に通して開きます。 |
+| `GSStarfield` | 任意の `CanvasItem` に描く視差付きの星空。ハッシュで計算するので何も保存しません。 |
+| `GSFeedView` | 上限があり自然に期限切れになる色付き断片のリスト。キルフィードとチャット。 |
+| `GSChatWindow` | チャット欄。薄れていくログ、入力行、開くためのキー。`!sm` と `/sm` は自分で実行し (チャットとして送ることはありません)、プレイヤーが自分用にミュートした発言者を落とします。`self_mute_enabled` で無効にできます。 |
+| `GSTableView` | 行と列。スコアボード、サーバーブラウザ、BAN リスト。 |
+| `GSSettingsPanel` | `GSConfig` から自分自身を組み立てます。秘密は決して表示しません。 |
+| `GSBindingsPanel` | キー再割り当て、競合検出、再起動後も残るファイル。 |
+| `GSHudPiece` と一目で読むパーツ | `GSVitals`、`GSAmmoCounter`、`GSScoreStrip`、`GSHitMarker`、`GSDamageNumbers`、`GSKeyPrompt`、`GSKeyHints`。プレイヤーが一目で読む HUD です。値を渡し、テーマの色を使い、明るいマップ上でも読める縁取りの太字で描きます。 |
+| `GSInputBinding` | 一つの割り当てを短い文字列 (`"Y"`、`"Shift+A"`、`"Mouse 1"`) にし、元に戻します。ホイールとサイドボタンにも名前があり ("Wheel up"、"Mouse back")、古い保存値の "Mouse 4" も読めます。 |
+| `GSBallotPanel` | HUD 上の投票。番号付きの選択肢を数字キーかクリックで選び、カウントダウンがあり、各投票者のアバターが選んだ行へ滑ります。[`gs-vote`](/learn/godot/addons/gs-vote) の `GSVoteBallotView` が作る辞書を受け取り `chosen` を発行します。gs-vote のクラス名は一つも参照しません。 |
+
+## 一目で読むパーツと暗い HUD
+
+パーツは渡されたもの (`show_vitals`、`show_ammo`、`show_clock`、`flash`、`add`) から描き、ゲームオブジェクトからは描かないので、テストは一つだけを単独で動かせます。色は `GSHudPiece` 型のテーマカラー (`COLOUR_KEYS`) で、ないものは `GSHudPiece.DEFAULTS` にフォールバックするため、テーマは不要です。**デフォルトは暗い HUD です**。深い色のプレート、黒く縁取った白い文字、暗いキーキャップ。明るい見た目はプレイヤーが選ぶテーマであって、デフォルトではありません。
+
+`GSHudPiece.theme_from(colours, constants)` は、ゲームがパーツの上のノードに設定する `Theme` を作ります。どのパーツも描画時に色を読むので、新しいものを設定すれば何も作り直さずにレイヤー全体の見た目がその場で変わります。そのノード配下の素の `Label` にも、テーマの文字色がインク色の縁取り付きで適用されます。`GSHud.user_scale` は HUD の画面への合わせ込みに掛かり (プレイヤーのサイズ設定)、`GSHud.fit_control` は素の `Control` ルートに同じことをします。
+
+`gs_hud_cover` グループの表示中のメンバー (`GSBallotPanel` はこれに参加します) に出会ったパーツは、`cover_mode` に応じて暗くなるか、隠れるか、何もしないので、投票が弾薬表示の上に乗ることはありません。
+
+`GSCrosshair` はプレイヤーが照準を覗いている間はフェードアウトします。`aim_source` を渡すか `set_aim()` を呼び、`aim_fade_sec` と `aim_opacity` を調整してください。
+
+## `GSSettingsPanel` は書き済みの設定を読む
+
+どのアドオンも、すでに設定 (キー、型、範囲、enum の選択肢、
+グループ、どれが秘密か) を `@export` アノテーションで記述しています。手作りの設定画面は
+それをすべて書き直し、そのあと一項目ずつずれていき、
+どの画面からも届かない設定が生まれます。
+
+そのため、これは設定を読んでコントロールを組み立てます。`sensitive_keys()` を
+尊重します。理由は `GSConfig` が環境変数や argv からの秘密を拒否するのと同じで、
+秘密はスクリーンショットや貼り付けたバグ報告に残ってしまうからです。
+
+変更は `apply()` まで保留され、**無効な組み合わせは全体がロールバックされます**。
+半分だけ適用すると、誰も選んでいない状態が設定に残り、プレイヤーには
+どちらの半分が残ったのか分かりません。
+
+## ウィジェットは引き出す
+
+`health_changed` シグナルに繋いだ体力バーは、自分が作られる前の変化を見逃し、
+一つのティックで四つ変われば四回発火します。
+`GSHudWidget` は値を読む `Callable` を持ち、間引いて呼びます。デフォルトは毎秒
+10 回で、人が読める速さより速く、遅れが嘘になるものには
+即時の経路があります。
+
+## クロスヘアは投影を計算する
+
+`gap_pixels()` は `half_viewport_height / tan(fov/2)` (ピクセル単位の
+焦点距離) に `tan(spread)` を掛けた値です。適当な量で開くクロスヘアは
+固定のものより悪質です。弾がどこへ飛ぶかについて、自信たっぷりに間違ったことを
+プレイヤーに伝えるからです。
+
+## ゲームとの接続点
+
+<Params>
+  <Param name="GSScreen のサブクラス">
+    `_screen_id`、`_on_push`、`_on_pop`、`_on_cover`、`_on_reveal`、`_can_pop`。
+    `_can_pop` は控えめに使ってください。閉じるのを拒む画面はプレイヤーが
+    閉じ込められうる画面で、Escape キーが効かないのはバグと
+    区別できません。
+  </Param>
+  <Param name="GSHudWidget のサブクラス + ソース" type="Callable">
+    `_on_value(current)` と、それを読む `Callable`。
+    `GSStatBar.max_source` は二つ目のものです。
+  </Param>
+  <Param name="GSUiTheme、または独自の Theme">
+    パレットと倍率を指定するか、丸ごと差し替えます。`gs-ui` は意図的に
+    アートを同梱していません。
+  </Param>
+  <Param name="設定画面なら何も不要">
+    `GSSettingsPanel.bind(config)`。これで組み込みはすべてです。
+  </Param>
+  <Param name="シグナル">
+    `screen_pushed`、`screen_popped`、`top_changed`、`menu_state_changed`、
+    `pushed`、`popped`、`covered`、`revealed`、`close_requested`、`refreshed`、
+    `line_added`、`line_expired`、`row_activated`、`setting_changed`、
+    `applied`、`apply_failed`、`capture_started`、`capture_ended`、
+    `binding_changed`、`binding_refused`。
+  </Param>
+</Params>
+
+<Callout type="warning" title="`set_anchors_preset` はオフセットを設定しない">
+コードで作った `Control` は生成時のサイズ 0 のままなので、インターフェース全体が
+何もない中にレイアウトされ、**あらゆるプロパティ上は正しく設定されているのに
+見えません**。このアドオンはそういうものを同時に五つ出荷しました。それまで
+載せた画面はすべて、ホストがたまたまサイズを与えない限り 0 × 0 で、
+テストスイートはサイズを一つも測っていませんでした。
+
+一般的な教訓は、このコレクションでアサーションにバグが見えないのは
+インターフェースだけだということです。1 フレーム描画して目で見てください。
+</Callout>
+
+<Callout type="info" title="開いた画面は閉じた画面より後に並べる">
+スタックは 0 から番号を振るため、兄弟順では*閉じた*画面が開いた画面の
+後ろに残ります。閉じた画面が隠れている間は見えませんが、ホストが別の子を
+追加した瞬間におかしくなります。
+</Callout>
+
+<Related>
+- [`gs-core`](/learn/godot/addons/gs-core): パネルが読む `GSConfig`
+- [`gs-match`](/learn/godot/addons/gs-match): スコアボードに渡すもの
+- [`gs-timer`](/learn/godot/addons/gs-timer): 独自の HUD を同梱
+</Related>

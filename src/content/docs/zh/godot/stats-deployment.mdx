@@ -1,0 +1,90 @@
+---
+title: "仓库中的统计定义，导入到站点"
+description: "游戏把已发布的统计定义作为 JSON 文件保存在自己的仓库里，由游戏实际构建的架构生成，站点所有者在控制台或部署脚本中导入它。先导出再导入结果不变。"
+navTitle: "统计目录 JSON"
+order: 36
+badge: new
+keywords:
+  - "stat-defs.json"
+  - "import"
+  - "export"
+  - "deployment"
+  - "stat catalog"
+  - "gs-stat-defs"
+  - "defs-import"
+source:
+  - dev02:godot/gs-stats/README.md
+  - dev02:godot/gs-stats/tools/export_site_defs.gd
+  - dev02:godot/gs-server-deploy/deploy/import-stat-defs.sh
+  - website-city/docs/dotstats-defs-json.md
+  - website-city/src/lib/dotstats/site/defs_io.ts
+---
+
+游戏在 `GSStatsSchema` 中声明一次它要统计的内容。站点在收到任何数字之前就需要同一份列表，包括显示名称、单位以及统计项显示在哪一列。在控制台里重新录入正是两者走样的原因，所以列表以文件形式传递。
+
+## 文件
+
+游戏仓库中的 `deployment/stat-defs.json`：
+
+```json
+{
+  "format": "gs-stat-defs",
+  "version": 1,
+  "stats": [
+    { "key": "kills", "name": "Kills", "kind": "COUNTER", "column": "HIDDEN" }
+  ]
+}
+```
+
+每个条目包含键、名称、描述、类型（`COUNTER`、`GAUGE`、`BEST` 或 `LOWEST`）、单位、格式、小数位、类别、列，以及适用时的 `better`。派生统计项（基于两个已存储统计项的比值、差、和或每分钟值）会增加运算、分子、分母和缩放系数，其本身从不存储。只有游戏标记为 `publish` 的统计项会写出，顺序与架构中的声明顺序一致。
+
+指明站点应用 id 的 `game` 字段是**可选的**。应用 id 在不同环境中不同，而文件存放在仓库里，省略它就能把同一个文件导入任意应用。如果提供了，就必须与接收它的应用一致。
+
+## 从真实架构生成
+
+手写的 JSON 会和代码脱节，所以 gs-stats 提供一个所有游戏共用的导出器，而不是每个游戏一份副本。在游戏项目中用返回游戏架构的脚本和方法运行它：
+
+```bash
+godot --headless --path . --script <gs-stats>/tools/export_site_defs.gd -- \
+    --source res://game/my_progress.gd --method schema --out deployment/stat-defs.json
+```
+
+`--check` 不写入任何内容，当磁盘上的文件过期时以非零状态退出，因此测试可以让代码和文件保持一致。需要时可用 `--game <id>` 固定应用 id。同样的转换在代码中是 `GSStatsSchema.to_site_defs()`。
+
+## 导入
+
+<Params>
+  <Param name="仪表板">
+    统计中心提供“导出 JSON”和“导入 JSON”按钮。导入会先预览，在你确认之前不写入任何内容。
+  </Param>
+  <Param name="集成 API">
+    使用限定到应用、带统计写入权限范围的令牌调用 `POST /api/integration/v1/stats/defs-import`。请求体为 `{ doc, overwrite, apply }`，`apply` 默认为 true。参见[统计集成 API](/learn/api/integration/stats)。
+  </Param>
+  <Param name="server-deploy">
+    `deploy/import-stat-defs.sh` 把仓库中的文件发送到该端点，默认使用 `deployment/stat-defs.json`。
+  </Param>
+</Params>
+
+## 合并规则
+
+- **幂等。** 同一文件导入两次不会有任何变化；第二次预览会把所有统计项列为未变化。
+- 文件中存在的游戏字段会被更新，省略的字段保持原样。数组顺序就是排序顺序。
+- **站点所有者的手工修改会保留。** 在控制台做的修改（名称、描述、可见性、列）与游戏的字段分开存储，导入永远不会替换已设置的值。`overwrite: true` 是明确允许替换的开关，`null` 表示清除。
+- **键永远不会删除。** 文件未提及的统计项会保留；新键会添加。
+- 直接拒绝：其他格式版本、提供了但不是目标应用的 `game`、重复或格式错误的键，以及超过站点上限的统计项数量。
+- 应用过程是一个事务，并写入一条审计记录。
+
+<Callout type="info" title="先导出再导入结果不变">
+导出端返回同样结构的文档，所有者的手工修改放在单独的 `custom` 对象中。导出一个应用再导回，不会有任何变化。
+</Callout>
+
+<Callout type="warning" title="目前只有统计定义支持这种往返">
+成就、排行榜、地图和资源包元数据、创意工坊元数据以及游戏列表目前在代码或控制台中定义。它们的定义调用是幂等的，但为每一类提供带预览和导出的文件格式仍待实现。
+</Callout>
+
+<Related>
+- [`gs-stats`](/learn/godot/addons/gs-stats) — 声明和上报统计
+- [`gs-leaderboard`](/learn/godot/addons/gs-leaderboard) 和 [`gs-achievements`](/learn/godot/addons/gs-achievements)
+- [工具](/learn/godot/tooling) — TMC 的服务器工具
+- [统计集成 API](/learn/api/integration/stats)
+</Related>

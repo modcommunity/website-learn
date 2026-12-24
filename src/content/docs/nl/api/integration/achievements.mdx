@@ -1,0 +1,104 @@
+---
+title: "Prestaties"
+description: "De eigen prestatiecatalogus van een game declareren, de ontgrendelingen van spelers indienen en die van één speler teruglezen, en waarom dit nooit een siteaccount of sitepunten raakt."
+order: 47
+keywords:
+  - "unlock"
+  - "trophy"
+  - "badge"
+  - "catalogue"
+  - "rules"
+  - "gs-achievements"
+source:
+  - src/app/api/integration/v1/achievements
+  - src/types/integration/achievements.ts
+  - src/lib/integration/achievements.ts
+---
+
+De **eigen** prestaties van een game: de prestaties die de servers declareren en melden. Het zijn niet de lidprestaties van de site (de treden die je verdient door de site te gebruiken), en niets hier kent sitepunten toe. Een speler is de eigen pseudonieme sleutel van de inloggegevens (dezelfde [spelersleutel met scope](/learn/api/integration/avatars) als overal elders in deze API) en wordt **nooit naar een siteaccount herleid**.
+
+De client is de reporter van de addon [gs-achievements](/learn/godot/addons/gs-achievements), en deze vormen zijn het wire-formaat. Net als bij de andere integratieroutes noemt geen enkele body een app of server: de inloggegevens bepalen wiens prestaties dit zijn.
+
+## De catalogus declareren
+
+<Endpoint method="POST" path="/api/integration/v1/achievements/define" auth="Integration" scope="ACHIEVEMENTS_WRITE">
+Stuur de hele catalogus één keer per start. Idempotent: een ongewijzigde catalogus schrijft niets. `PUT` wordt ook geaccepteerd. De inloggegevens moeten beperkt zijn tot een app of een van zijn servers.
+</Endpoint>
+
+```json
+{
+  "achievements": [
+    {
+      "id": "first_blood",
+      "name": "First blood",
+      "description": "Get a kill.",
+      "points": 10,
+      "require_all": true,
+      "rules": [{ "stat": "kills", "op": "at_least", "value": 1, "merge": "sum" }],
+      "category": "combat",
+      "hidden": false,
+      "secret": false,
+      "series": "",
+      "tier": 0
+    }
+  ]
+}
+```
+
+```json
+{ "ok": true, "created": 1, "updated": 0, "unchanged": 0 }
+```
+
+- De id is `id` (of `key`, de naam in de statistiekroutes; als beide worden verzonden, moeten ze overeenkomen). Het zijn letters, cijfers, `.`, `_`, `:` of `-`, tot 64 tekens.
+- `rules` neemt 1 tot 16 voorwaarden op [statistieken](/learn/api/integration/stats): `op` is `at_least`, `at_most`, `equals` of `not_equals`; `merge` is `sum`, `latest`, `highest` of `lowest`, de statistieksoorten `COUNTER`, `GAUGE`, `BEST` en `LOWEST`.
+- `points` is 0 tot 100000 en standaard 10; `name` valt terug op de id.
+- Plafonds: **500 prestaties per verzoek en per eigenaar.** Twee keer dezelfde id in één verzoek is een `400`. Prestaties die de site bij naam weigert komen terug in `refused`, en de rest wordt toch toegepast.
+- Een `app` op topniveau dat de reporter meestuurt, wordt genegeerd.
+- `category` en `series` zijn hoogstens 64 tekens, `icon` hoogstens 128, `description` hoogstens 500 en `name` hoogstens 120. `tier` is 0 tot 1000, en `hidden`, `secret` en `require_all` zijn booleans (`require_all` is standaard `true`). De `value` van een regel ligt binnen ±1e12, `op` is standaard `at_least` en `merge` `sum`.
+- Inloggegevens die niet aan een app of een van zijn servers zijn gebonden, geven een `400`; `define` en `unlock` accepteren `POST` en `PUT`, terwijl lezen alleen `GET` is.
+
+## Ontgrendelingen indienen
+
+<Endpoint method="POST" path="/api/integration/v1/achievements/unlock" auth="Integration" scope="ACHIEVEMENTS_WRITE">
+Tot **vijftig** rijen `{ player, key, unlockedAt }` per verzoek, `unlockedAt` in **Unix-seconden**.
+</Endpoint>
+
+```json
+{ "unlocks": [{ "player": "…", "key": "first_blood", "unlockedAt": 1735689600 }] }
+```
+
+```json
+{ "ok": true, "unlocked": 1, "already": 0 }
+```
+
+- **Idempotent per speler en sleutel.** Een opnieuw verzonden batch verandert niets, en een tweede melding van een ontgrendeling verschuift de tijd alleen naar eerder.
+- De prestatie moet al gedeclareerd zijn. Een onbekende sleutel wordt in `refused` genoemd en de rest van de batch wordt toegepast.
+- `unlockedAt` wordt geaccepteerd tussen de jaren 2000 en 2100, waardoor milliseconden luid worden geweigerd. Een tijd in de toekomst wordt tot nu afgekapt in plaats van geweigerd.
+- Een `player` in de vorm van een account-id (`backbone:…`) wordt geweigerd met `400`, om dezelfde reden als bij beoordelingen.
+- Een misvormde batch is een `400`. De reporter gooit hem weg in plaats van eindeloos opnieuw te proberen.
+
+## De ontgrendelingen van een speler lezen
+
+<Endpoint method="GET" path="/api/integration/v1/achievements/player" auth="Integration" scope="ACHIEVEMENTS_READ">
+Elke prestatie die één speler heeft onder de eigenaar van deze inloggegevens, de oudste eerst. Neemt `player` in de query string.
+</Endpoint>
+
+```json
+{
+  "ok": true,
+  "player": "…",
+  "points": 10,
+  "unlocks": [
+    { "key": "first_blood", "name": "First blood", "description": "Get a kill.",
+      "points": 10, "category": "combat", "icon": "", "unlockedAt": 1735689600 }
+  ]
+}
+```
+
+`points` is de som van die ontgrendelingen, in de eigen punten van de game. De scopes zijn gesplitst om dezelfde reden als bij elk paar: een HUD die alleen leest, mag nooit kunnen indienen.
+
+<Related>
+- [Statistieken](/learn/api/integration/stats): wat een regel leest
+- [gs-achievements](/learn/godot/addons/gs-achievements)
+- [Integratie-API](/learn/api/integration)
+</Related>

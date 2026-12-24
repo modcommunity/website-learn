@@ -1,0 +1,112 @@
+---
+title: "Relations"
+description: "Gérer les tags, médias, versions, liens, sources et éléments de collection comme sous-ressources, et ce que le serveur vérifie exactement avant d'en écrire un."
+order: 30
+source:
+  - docs/api/public-content-api.md
+---
+
+Les relations peuvent être définies en ligne dans le corps de l'élément **ou** gérées sur leur propre sous-ressource. La sous-ressource est généralement ce qu'il vous faut, car un tableau en ligne représente toujours l'ensemble *complet* : en ligne, il n'y a aucun moyen de dire « ajoutez-en un ».
+
+## Points de terminaison
+
+```
+GET    /api/content/{type}/{id}/{relation}    read the current set
+PUT    /api/content/{type}/{id}/{relation}    replace the set with the body
+POST   /api/content/{type}/{id}/{relation}    add or merge a batch, keep the rest
+DELETE /api/content/{type}/{id}/{relation}    remove listed members (or all)
+```
+
+Les corps sont un tableau JSON ou `{ "data": [ … ] }`. Jusqu'à **200 membres** par requête. La réponse est toujours le nouvel état de la relation, vous n'avez donc jamais à la relire.
+
+## Disponibilité
+
+| Relation | asset | mod | server | community | article | collection | group |
+| --- | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
+| `tags` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `media` | ✓ | ✓ | ✓ | ✓ | ✓ | | |
+| `releases` | ✓ | ✓ | ✓ | | | | |
+| `links` | | ✓ | ✓ | ✓ | | | |
+| `sources` | ✓ | ✓ | | | | | |
+| `items` | | | | | | ✓ | |
+
+Demander une relation qu'un type n'a pas renvoie `404` **et liste celles qu'il a**.
+
+## Formes des membres
+
+| Relation | Membre |
+| --- | --- |
+| `tags` | Une simple chaîne. Les noms sont uniques sans tenir compte de la casse et normalisés ; les noms invalides sont abandonnés |
+| `media` | `{ id?, type?: "IMAGE" \| "VIDEO", fileId?, externalUrl?, title?, description? }` |
+| `releases` | `{ id?, version, title?, description?, content?, hidden?, files?: string[] }` ; `files` sont des ids de fichiers (jusqu'à 200) |
+| `links` | `{ id?, type?, url }` |
+| `sources` | `{ id?, sourceId, path, externalId?, externalFileId?, externalAdditional? }` |
+| `items` | `{ id?, title?, description?, externalUrl?, bannerId?, assetId?, articleId?, modId?, serverId? }` |
+
+Pour `sources`, `path` est le chemin de l'élément sur le site de cette source ; une URL absolue est réduite à son chemin côté serveur. Les valeurs externes remplissent le modèle d'installation de la source (`[id]`, `[file_id]`, `[additional]`) et ne comptent que si la source en définit un.
+
+## `id` distingue une mise à jour d'une création
+
+Un membre **avec** un `id` met à jour cette ligne existante ; un membre **sans** crée une nouvelle ligne.
+
+| Verbe | Comportement |
+| --- | --- |
+| `PUT` | Toute ligne existante que vous ne listez pas est **supprimée** |
+| `POST` | Les membres sont fusionnés par identité (`id`, ou `sourceId` pour les sources, ou le nom replié pour les tags) et tout le reste est laissé tel quel |
+| `DELETE` | Le corps désigne les membres à retirer. **Sans corps, la relation est vidée** |
+
+```
+DELETE /api/content/asset/10/media    { "ids": [11, 12] }
+DELETE /api/content/asset/10/tags     ["tooling"]
+DELETE /api/content/asset/10/tags     (no body → clears the relation)
+```
+
+## Exemples
+
+```bash
+# Add two screenshots without disturbing the existing gallery.
+curl -X POST https://api.moddingcommunity.com/api/content/mod/5/media \
+  -H "Authorization: Bearer $TMC_TOKEN" -H "Content-Type: application/json" \
+  -d '[{ "externalUrl": "https://example.com/a.png", "title": "A" },
+       { "externalUrl": "https://example.com/b.png", "title": "B" }]'
+
+# Declare the gallery to be exactly these two, deleting anything else.
+curl -X PUT https://api.moddingcommunity.com/api/content/mod/5/media \
+  -H "Authorization: Bearer $TMC_TOKEN" -H "Content-Type: application/json" \
+  -d '[{ "id": 8, "title": "Renamed" }, { "externalUrl": "https://example.com/c.png" }]'
+
+# Cut a release with two uploaded files attached.
+curl -X PUT https://api.moddingcommunity.com/api/content/mod/5/releases \
+  -H "Authorization: Bearer $TMC_TOKEN" -H "Content-Type: application/json" \
+  -d '[{ "version": "1.2.0", "title": "Bug fixes", "files": ["<file-id>", "<file-id>"] }]'
+```
+
+## Ce que le serveur vérifie
+
+Les données de relation sont contrôlées avant toute écriture :
+
+<Params>
+  <Param name="L'id d'un membre doit déjà appartenir à CET élément">
+    Vous ne pouvez pas vous approprier (ni supprimer discrètement via la passe de remplacement) les lignes d'un autre élément en devinant un entier.
+  </Param>
+  <Param name="Un id lors d'une création est refusé d'emblée">
+    Il n'y a pas encore de parent, elle ne pourrait donc désigner que la ligne de quelqu'un d'autre.
+  </Param>
+  <Param name="Chaque id de fichier doit être celui d'un fichier à vous">
+    S'applique à `fileId`, `files[]` et à tous les ids d'image.
+  </Param>
+  <Param name="Les éléments d'une collection doivent exister et vous être visibles">
+    Vous ne pouvez pas composer une collection à partir des brouillons d'autrui pour découvrir ce qu'ils contiennent.
+  </Param>
+  <Param name="Une source doit proposer le type de cet élément">
+    `sources[].sourceId` doit être une source visible qui déclare porter des mods (ou des assets, respectivement). Un site réservé aux mods refuse un asset.
+  </Param>
+</Params>
+
+Les points de terminaison autonomes `/api/content/media` et `/api/content/release` appliquent la même règle dans l'autre sens : posséder la ligne ne suffit pas, vous devez aussi avoir un accès en écriture à l'élément de contenu qu'elle désigne.
+
+<Related>
+- [Éléments](/learn/api/content/items)
+- [Fichiers](/learn/api/content/files)
+- [Les relations, en théorie](/learn/content/relations)
+</Related>

@@ -1,0 +1,100 @@
+---
+title: "gs-match"
+description: "マッチのループ。ウォームアップ、カウントダウン、ラウンド、得点、チーム、自動バランス、スポーン選択とリスポーンを、ティックで数え 1 つの呼び出しで進めます。"
+navTitle: "gs-match"
+order: 290
+keywords:
+  - "match"
+  - "rounds"
+  - "game mode"
+  - "scoreboard"
+  - "teams"
+  - "autobalance"
+  - "respawn"
+  - "spawn point"
+  - "kill feed"
+  - "warmup"
+source:
+  - dev02:godot/gs-match/README.md
+  - dev02:godot/gs-match/CLAUDE.md
+  - dev02:godot/gs-match/docs/design.md
+---
+
+マッチはステートマシン（`WARMUP → COUNTDOWN → LIVE → INTERMISSION → MATCH_END`）で、**1 つの呼び出しが進めます**。`Timer` も `_process` も実時計も使いません。
+
+`gs-core` が必要です。
+
+```gdscript
+var match_node := GSMatch.new()
+match_node.rules = GSMatchRules.deathmatch(30)
+match_node.position_fn = func(key): return player_position(key)
+add_child(match_node)
+
+match_node.respawn_due.connect(func(key, spawn, tick):
+    spawn_player(key, spawn.spawn_transform()))
+
+match_node.tick(tick)                       # once per simulated tick
+match_node.report_kill(killer, victim, &"rifle", tick, headshot)
+```
+
+自分でティックするマッチはエンジンの都合で進み、シミュレーションの周期とは違います。ラウンドタイマーとネットコードが時刻で食い違うサーバーは、クライアントごとに別のティックで終わるラウンドを生みます。
+
+*勝利*の意味は `GSMatchRules` リソースにあります。`GSMatch` は自分がどのモードかを問いません。
+
+## ゲームが差し込む場所
+
+<Params>
+  <Param name="GSMatchRules のサブクラス">
+    `_points_for_kill`、`_round_outcome`、`_round_winner`、`_respawn_delay`。`GSRulesElimination` は実例で、残りチーム **0** を「続行」ではなくラウンド終了とします。両陣営の最後の 1 人を倒すグレネードは十分起こり、もう存在しない陣営を待つサーバーは再起動が必要になるからです。
+  </Param>
+  <Param name="GSSpawnPoint / GSSpawnSelector">
+    `danger_fn` と `filter_fn` が 2 つのフックです。既定の規則は、使える地点のうち最寄りの脅威から最も遠いもので、脅威は**敵のみ**です。味方から離して出現させると分隊が地図に散ります。地点にはクールダウンがあり、2 人が重なって出現するのを防ぎます。
+  </Param>
+  <Param name="GSMatch.position_fn" type="Callable">
+    プレイヤーの位置。`gs-match` はあなたのシーンを知りません。
+  </Param>
+  <Param name="GSTeam / GSTeamManager">
+    陣営、割り当て、決定的な自動バランス、各チームが自陣に出現するための `spawn_tag`。
+  </Param>
+  <Param name="GSScoreboard / GSPlayerScore / GSKillFeed">
+    誰が遊び、成績はどうか。キルフィードは**整形済み文字列ではなくデータ**です。
+  </Param>
+  <Param name="GSMatchNetSync">
+    `gs-net` の型を名指しせず、何を複製するか。
+  </Param>
+  <Param name="シグナル">
+    `state_changed`, `round_started`, `round_ended`, `match_ended`, `round_preparing`, `players_released`, `freeze_changed`, `player_added`, `player_left`, `player_idle`, `score_changed`, `team_changed`, `balanced`, `kill_recorded`, `respawn_due`.
+  </Param>
+</Params>
+
+## カウントダウンは全員を配置してから解放する
+
+各ラウンドはカウントダウンから始まり、ウォームアップと、プレイヤーがいる中間・試合終了から入ります。カウントダウン*開始時*にラウンドをリセットして全員を配置し、LIVE の `round_started` は誰も配置しません。ゲームは `round_preparing(round_number)` で地図やレイアウトを作ります。これはラウンド番号を増やし配置の直前に発火します。`is_frozen()` が真の間は体を静止させます（ルールの `freeze_during_countdown`、変化は `freeze_changed(frozen)`、途中で出現したプレイヤーも凍結）。`GSMatchNetSync` は `net_frozen` として複製するので、クライアントはサーバーに尋ねず自分を止められます。`countdown_sec` が 0 なら、`round_started` でラウンドを作るゲーム向けに、従来の「開始後に配置」順になります。
+
+カウントダウン中に配置した場合、`players_released(tick)` が `round_started` の直前に発火します。配置時のスポーン保護は凍結中に切れ得るので、ゲームはここでこのティックから再装填します。
+
+`begin_round_now()` は待機以外のどの状態からもこのティックで新しいラウンドを始め、地図変更に必要です。置き換えたラウンドの `round_ended` は出しません。勝ったのではなく中止されたためで、終了ラウンドは進行、実績、「X の勝ち」表示に届くからです。カウントダウン中なら再リセットも再配置もせず準備済みのラウンドを開始します。カウントダウン中の `stop()` はラウンド番号を戻し配置キューを空にします。
+
+マッチ中に解放されたスポーン地点はリセットせず忘れます。`spawns_ref` がないと現在のシーン配下の全 `GSSpawnPoint` を集め、2 ゲームを持つプロセスでは相手の分も含まれます。解放済み地点のリセットはエンジンを落としました。
+
+## 想定している 3 つの失敗
+
+**怒って抜けるほど得をするスコアボード。** 記録は切断後も残り、再接続すればキルが戻ります。キーは安定したプレイヤーキーで、**ピア id は使いません**。ピア id は再接続のたびに再割り当てされ、それをキーにすると次の参加者に前の人のキルが渡ります。
+
+**食い違う 2 台。** 順序の判断はすべて明示的な決着規則を持ちます。順位はプレイヤーキー、スポーン選択はノード名、チーム割り当ては小さいチーム id、リスポーンのまとまりはソート順です。辞書の反復順に任せるとサーバーとクライアントが違う答えを出し、チームなら味方射撃の認識がずれます。
+
+**終わらないラウンド。** 上の `GSRulesElimination` を参照。
+
+<Callout type="info" title="出現しないより下手でも出現させる">
+全地点がクールダウン中か占有中でも、選択は代替に回り誰かを出現させます。さもないと地点が空くまで死んだままで、混んだ地図の短いラウンドでは試合の残り全部になります。
+</Callout>
+
+<Callout type="warning" title="`respawn_due` は権威側でだけ発火する">
+サーバーで動くリスポーンキューから出るもので、そこからゲームが出す `player_spawned` も同じです。自分のプレイヤーを見つけるのにそれを待つミラークライアントは永遠に待ちます。症状は紛らわしく、HUD は id で結び付き動き、スコアボードも接続も生きているのに、カメラも世界もありません。クライアントではゲーム自身の `player_added` を使います。
+</Callout>
+
+<Related>
+- [`gs-combat`](/learn/godot/addons/gs-combat)
+- [`gs-ui`](/learn/godot/addons/gs-ui)：スコアボードとフィードの描画
+- [game-fatal-contact](/learn/godot/games#game-fatal-contact)
+</Related>

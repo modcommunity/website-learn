@@ -1,0 +1,87 @@
+---
+title: "gs-spawn"
+description: "任何东西在哪里进入世界，以及为什么是那里：2D 和 3D 的出生点与区域、队伍和职业过滤、可以否决的条件、六种选择模式、按请求的随机性、复活波次和出生保护。"
+navTitle: "gs-spawn"
+order: 70
+badge: new
+keywords:
+  - "spawn"
+  - "respawn"
+  - "spawn points"
+  - "spawn protection"
+  - "waves"
+  - "selection"
+  - "deathmatch"
+source:
+  - dev02:godot/gs-spawn/README.md
+---
+
+`gs-spawn` 决定玩家、NPC 或道具在哪里进入世界。它回答一个问题并发出信号；实际生成由游戏完成。
+
+需要 `gs-core`。它不做射线检测（`can_see_fn` 由外部提供），因为本插件对哪些碰撞层算数没有看法，而 [gs-physics](/learn/godot/addons/gs-physics) 已经有了。
+
+## 用法
+
+```gdscript
+var spawns := GSSpawnDirector.new()
+spawns.rules = GSSpawnRules.team_deathmatch()
+spawns.tick_rate = 64
+spawns.enemies_fn = func(team): return positions_of_enemies_of(team)
+spawns.can_see_fn = func(a, b): return physics.query().line_of_sight_3d(world, a, b)
+add_child(spawns)
+spawns.refresh()                       # collect the markers in the level
+
+var res := spawns.choose(GSSpawnRequest.make("ada", &"blue", &"rifleman", tick))
+if res.ok:
+    player.global_transform = (res.value as GSSpawnChoice).transform
+
+# Once a tick: expires protection and drains respawn timers.
+for key in spawns.advance(tick):
+    respawn(key)
+```
+
+同时支持 2D 和 3D 的点**和**区域——单点出生恰恰在回合开始时失败：十六个胶囊体叠在同一个坐标上。
+
+## 选择模式
+
+| | |
+| --- | --- |
+| `random` | 均匀随机。死斗模式需要的正是它：混战中使用“最安全优先”会确定性地把所有人送到同一个安静角落，而且大家都会记住。 |
+| `safest` | 得分最高：远离敌人、不在视野内、近期未使用、未被占用。 |
+| `furthest` | 离最近敌人最远，仅此而已。 |
+| `round_robin` | 依次轮换。刻意可预测，用于教程或测试。 |
+| `nearest_friend` | 在存活队友旁边。 |
+| `first` | 第一个通过的。用于只有一个起点的赛道。 |
+
+## 条件行使否决，权重参与讨论
+
+`GSSpawnCondition.allows()` 是否决权，`bonus()` 只是意见。用大额惩罚来表达否决的条件，在只剩下被禁位置时仍会选中它——游戏就是这样在关键的那一回合把进攻方生成在防守方基地里的。
+
+内置四个（`MinimumEnemyDistance`、`OutOfSight`、`NotOccupied`、`MetaEquals`），要写第五个就继承 `GSSpawnCondition`。
+
+<Callout type="warning" title="当全部失败时，仍会生成——并且大声说出来">
+`fall_back_when_nothing_passes` 默认开启。所有位置都不满足条件的回合就是没人出生的回合，盯着黑屏的玩家分不清这是不是崩溃。
+
+返回的选择会设置 `fell_back`、附上原因、记录警告并发出信号，因为条件永远无法满足的地图是内容缺陷，否则根本看不出来。
+</Callout>
+
+## 随机性按请求计算，而不是按导演
+
+每次调用用 `(seed, tick, key)` 为生成器播种，绝不用共享成员。单一随机流会让某次出生取决于之前发生过多少*其他*出生，于是本帧处理了两次死亡的服务器和只看到一次的客户端会选出不同的点，玩家会在两个地方现身。
+
+## 复活计时与波次
+
+`queue_respawn`、`take_due`、`advance`。同一个人排队两次会保留较早的时间——被重复记录的击杀不应把复活推后——到期的键会**排序后**返回，因为字典的键顺序并无保证，两台机器在这一点上不一致就是找不到原因的失步。
+
+`wave_respawn` 让所有人等到下一个时间点，这是回合制模式对玩家一个个投入必败战斗的应对办法。
+
+<Callout type="info" title="gs-match 保留自己的出生点，这没问题">
+那是比赛视角：每个玩家一个点，按危险程度挑选，对死斗足够且没有依赖。gs-spawn 是更大的那个——区域、条件、波次、保护、2D。两者都用时，就要决定比赛询问哪一个。
+</Callout>
+
+<Related>
+- [gs-match](/learn/godot/addons/gs-match) — 较小的出生点选择器
+- [gs-team](/learn/godot/addons/gs-team) · [gs-player-class](/learn/godot/addons/gs-player-class) — 过滤器所过滤的对象
+- [gs-physics](/learn/godot/addons/gs-physics) — 交给它的视线检测
+- [gs-core](/learn/godot/addons/gs-core#可复现的随机性) — 同一条按请求的规则的一般形式
+</Related>

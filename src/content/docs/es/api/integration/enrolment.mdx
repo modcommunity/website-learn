@@ -1,0 +1,89 @@
+---
+title: Inscripción de servidores
+description: Cómo un servidor de juego obtiene su propia credencial de integración en el primer arranque, demostrando que se ejecuta en la dirección que indica su ficha.
+navTitle: Inscripción
+order: 62
+keywords:
+  - "enrolment"
+  - "enrollment"
+  - "server token"
+  - "tmc_enroll"
+  - "credential"
+source:
+  - dev02:godot/gs-server-deploy/docs/enrollment.md
+---
+
+La inscripción le da a un servidor su token de [integración](/learn/api/integration) sin
+que nadie lo copie a mano. El servidor lo pide, el sitio le entrega un desafío, el
+servidor publica el desafío en sus reglas A2S y el sitio lo lee desde
+la dirección que **ya tiene** para la ficha.
+
+## Inicio
+
+<Endpoint method="POST" path="/api/integration/v1/server/enroll" auth="None">
+`{host?, ports}`, con entre uno y cuatro puertos. 10 por minuto y dirección.
+</Endpoint>
+
+La respuesta es `{enrollment, challenge, rule, server_id, query_address,
+expires_at}`. `rule` es `tmc_enroll`, y todo caduca a los diez minutos.
+`enrollment` es el secreto; el desafío es público e inútil sin él.
+
+| Estado | `code` |
+| --- | --- |
+| `400` | `bad_request`, `no_port` |
+| `403` | `foreign_listing` |
+| `404` | `unknown_server` |
+| `409` | `unclaimed`, `no_address` |
+| `413` | Cuerpo de más de 4096 bytes |
+| `429` | `rate_limited` |
+
+## Completar
+
+Publica `challenge` como la regla A2S que nombra `rule`, y después:
+
+<Endpoint method="POST" path="/api/integration/v1/server/enroll/complete" auth="None">
+`{enrollment}`, los 64 caracteres hexadecimales del inicio. 30 por minuto.
+</Endpoint>
+
+El éxito es `{token, scopes, server_id}`. `202` con `{pending: true}` y un
+`code` `in_progress`, `challenge_not_seen` o `no_answer` significa que lo intentes de nuevo.
+Todo cuerpo de error es `{error, code}`: `error` es una frase para una persona y
+`code` es el valor que hay que comprobar. `404 unknown_enrollment`, `409 already_completed`, `unclaimed` o `no_address`,
+y `410` (caducado) son definitivos.
+
+<Callout type="warning" title="Volver a inscribirse revoca el último token">
+Revoca la credencial anterior llamada «Enrolled by the server». Las credenciales
+que creaste a mano no se tocan, y un token que hayas puesto en el archivo del servidor
+nunca se sustituye.
+</Callout>
+
+## Qué puede hacer el token
+
+`SERVER_STATS`, `SERVER_USERS`, `USER_LOOKUP`, `AVATAR_READ`, `PARTY_READ`,
+`PARTY_STATE`, `PARTY_SESSION`, `PARTY_STATS`, `STATS_READ`, `STATS_WRITE`,
+`LEADERBOARD_WRITE`, `RATING_READ`, `RATING_WRITE`, `ACHIEVEMENTS_WRITE`,
+`PROFILE_READ`, `PROFILE_WRITE`, `SAVES_READ`, `SAVES_WRITE`, `STORE_READ`, `CHAT_READ`, `CHAT_WRITE`,
+`POINTS_WRITE`, `MODERATION_READ`, `MODERATION_WRITE` y `MAP_DATA_READ`.
+
+Cada ruta limita el token a su propio servidor y al juego de ese servidor.
+`POINTS_WRITE` no otorga nada hasta que los puntos estén activados para el juego y la
+clave del servidor esté registrada (consulta [Puntos de la app](/learn/api/integration/points)). No existen
+`ACHIEVEMENTS_READ`, `AVATAR_WRITE` ni `LISTING_WRITE`. Importar las definiciones de
+logros o clasificaciones de un juego requiere una credencial del juego, no del servidor.
+
+## Con la imagen de servidor de Godot
+
+`gs-server-deploy` hace todo esto al arrancar (`host/tmc_enroll.gd`). Necesita A2S
+activado. Espera hasta 30 segundos, luego continúa y sigue intentándolo en
+segundo plano; un token que llega tarde se usa enseguida para la ficha y el inicio de sesión,
+y para las lecturas de parties y avatares tras el siguiente reinicio o cambio de juego. El
+resultado se escribe en `listing.json`, legible solo por el usuario del servidor.
+
+Define `TMC_ENROLL=off` para desactivarlo. Solo se ejecuta en un arranque real del servidor, no en
+una autocomprobación.
+
+<Related>
+- [API de integración](/learn/api/integration)
+- [Alojar un servidor](/learn/godot/hosting)
+- [Informar desde un servidor](/learn/servers/reporting)
+</Related>

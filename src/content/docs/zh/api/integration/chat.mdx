@@ -1,0 +1,132 @@
+---
+title: "聊天中继"
+description: "将游戏内聊天转发到网站，把网站聊天注入回游戏，并告诉网站你的服务器接受哪些控制台命令。"
+order: 20
+badge: updated
+keywords:
+  - "relay"
+  - "chat"
+  - "commands"
+  - "slash commands"
+  - "composer"
+source:
+  - docs/api/integration-api.md
+  - src/app/api/integration/v1/chat/commands
+  - src/types/integration/ingest.ts
+---
+
+没有中继，队伍的对话就停留在比赛中任何玩家都看不到的房间里。这两个接口闭合了这一环。
+
+## 游戏内聊天 → 网站
+
+<Endpoint method="POST" path="/api/integration/v1/chat" auth="Integration" scope="CHAT_WRITE">
+转发一行游戏内聊天。
+</Endpoint>
+
+```json
+{
+  "partyId": "4471",
+  "player": { "name": "Ashley", "steamId": "76561198000000000" },
+  "body": "nice shot",
+  "ts": 1753822850
+}
+```
+
+`player.name` 为必填（1 到 128 个字符），`steamId` 和 `gameId` 可选，`body` 至少一个字符，最多为网站聊天消息上限（默认 4,000）。响应为 `{ "ok": true, "id": "8815" }`，即所发布行的 id。
+
+省略 `partyId` 则改为发布到**服务器自己的**游戏内中继房间。这种形式需要服务器作用域的凭据；其他类型一律以 `403` 拒绝。无需提供 `serverId`，若提供，必须是凭据自身的服务器。带 `partyId` 时适用常规的队伍检查（超出你的服务器或应用返回 `403`，另有 `404`，队伍结束后返回 `409`）。
+
+<Callout type="warning" title="正文为纯文本，并在进入时转义">
+它经由与网站其他部分相同的 Markdown 管线渲染，而你服务器上的任何人都能在聊天框中输入——因此玩家不应能通过在游戏中输入而在此发布图片、嵌入内容或标题。
+</Callout>
+
+无法匹配到的作者保留其游戏内名称，且不链接到任何地方。**除非我们确实解析到某位网站成员，否则消息绝不会显示成该成员说的。**
+
+## 网站 → 游戏内
+
+<Endpoint method="GET" path="/api/integration/v1/chat/outbound" auth="Integration" scope="CHAT_READ">
+在网站上输入、应注入到游戏中的行。
+</Endpoint>
+
+```
+GET /api/integration/v1/chat/outbound?since=8813&limit=50
+```
+
+`since` 是消息 id，`limit` 为 1 到 100（默认 50）。消息按从旧到新返回，`newest` 是下次应作为 `since` 发送的 id；没有消息时为 `null`（服务器尚无中继房间时亦然）。
+
+```json
+{
+  "ok": true,
+  "messages": [
+    {
+      "id": "8814",
+      "at": "2026-07-29T20:41:02.000Z",
+      "author": "Ashley",
+      "authorId": "clx…",
+      "body": "rotating to B",
+      "muted": false
+    }
+  ],
+  "newest": "8814"
+}
+```
+
+**仅限服务器作用域的凭据**；其他类型返回 `403`。提供服务器自己的中继房间，**以及**该服务器上任何进行中队伍的房间。
+
+### 游标是 id，不是时间戳
+
+用你已注入的最大 `id` 进行轮询。两条消息可能落在同一毫秒，时间戳游标会漏掉或重复投递某一行。
+
+一页是 `since` 之后**最新的** `limit` 行，而不是最旧的。如果自上次轮询以来到达的行数超过 `limit`，较旧的会被跳过，因此请足够频繁地轮询，使一页能覆盖缺口，或将 `limit` 提高到 100。
+
+**不带** `since` 调用会返回最近一页，因此刚重启的 mod 不会把全部历史回放到游戏中。
+
+### 返回内容
+
+仅限在网站上撰写的消息。来自游戏*内部*的行会被排除——回传会形成循环——系统行同样排除，它们是我们自己的记录，在游戏中毫无意义。已删除和隐藏的消息也会排除。
+
+`author` 是撰写者的**网站**名称，因此你可以在游戏中标明该行来自网站，而不是身边的玩家。
+
+`muted: true` 表示作者撰写时不在队伍中。网站会将其调暗显示，你或许也想跳过或弱化它们。
+
+## 告诉网站你接受哪些命令
+
+<Endpoint method="POST" path="/api/integration/v1/chat/commands" auth="Integration" scope="CHAT_WRITE">
+本服务器接受的控制台命令，以便成员输入 `/` 时网站的聊天输入框能给出提示。**仅限服务器作用域的凭据。**
+</Endpoint>
+
+列表来自服务器，因为只有服务器拥有它。在中继的游戏聊天中输入 `/` 的成员，是在向一台我们不控制的机器输入，其命令表取决于加载了哪个游戏以及管理者安装了哪些模块——在此写死的列表一旦任一方变化就过时了。
+
+<Params>
+  <Param name="commands" type="array" required>
+    最多 256 条，且该字段必须存在。每条有一个 `name`（由字母、数字和 `_ . + -` 组成的单词，最多 64 个字符，不带前缀），以及可选的 `usage`（`<map_id>`、`[reason]`，最多 128）、单行 `description`（最多 256）、`chatAllowed`（布尔值，省略时为 `false`）和 `permission`（最多 64）。
+  </Param>
+  <Param name="prefix" type="string">
+    成员在命令前输入的前缀，最多 4 个字符——**仅用于菜单标签**。网站自身的触发符是 `/`，无论这里写什么都保持 `/`：这是成员键盘的行为，而不是服务器的解析方式。前缀为 `!` 的服务器在这里仍会得到 `/` 菜单，并收到它期望的行，因为中继会在进入时写上前缀。
+  </Param>
+</Params>
+
+<Callout type="warning" title="你在此发送的任何内容都不是权限">
+某位成员可以运行什么，每次都由你的服务器依据自身的管理员文件决定。`permission` 和 `chatAllowed` 只是**菜单文本**。因此声称某命令无需任何权限的上报并不授予任何权限——正是这一特性使接受外部程序提供的列表是安全的。
+</Callout>
+
+载荷是**完整的，而非增量的**：它会替换我们保存的内容。管理者移除的命令必须从菜单中消失，而合并无法表达这一点。服务器通过发送空列表关闭菜单。
+
+我们这边有两件事值得了解。写入前名称按不区分大小写去重，因此同时包含 `map` 和 `Map` 的载荷不会让整批失败——否则管理者会理解为“网站拒绝了我的命令列表”，而不是“你重复列了一个”。替换是一个事务，因此在成员打开菜单时服务器上报，绝不会让其先看到空列表再看到完整列表。
+
+应用作用域的凭据会以 `403` 拒绝：它覆盖应用的所有服务器，以它发布的命令列表无法归属于任何服务器。响应为 `{ "ok": true, "count": 12 }`，即去重后保留的命令数。
+
+## 保留期
+
+中继聊天**没有单次上报上限**，这并非疏漏：中继正是该接口的*用途*，因此唯一合理的限制是你的请求速率。
+
+限制放在另一端——清理任务按保留时间窗口裁剪中继的行，默认 30 天。
+
+<Callout type="warning" title="不要把聊天中继当作持久存储">
+如果某行内容的意义超出其所在房间，请保留你自己的副本。
+</Callout>
+
+<Related>
+- [队伍](/learn/api/integration/parties)
+- [接入游戏](/learn/parties/integration)
+</Related>

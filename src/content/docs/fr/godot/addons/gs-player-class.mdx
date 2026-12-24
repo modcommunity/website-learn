@@ -1,0 +1,99 @@
+---
+title: "gs-player-class"
+description: "Les classes comme un document borné qu'un serveur peut vérifier sans charger de contenu : points de vie, armure, multiplicateurs de déplacement, limites par équipe et droits d'accès, avec des refus qui disent pourquoi. Un changement de classe prend effet à la prochaine réapparition."
+navTitle: "gs-player-class"
+order: 50
+badge: new
+keywords:
+  - "class"
+  - "classes"
+  - "loadout"
+  - "armour"
+  - "armor"
+  - "limits"
+  - "entitlement"
+  - "team shooter"
+  - "respawn"
+source:
+  - dev02:godot/gs-player-class/README.md
+---
+
+`gs-player-class` décrit ce qu'un joueur *est* (points de vie, armure, multiplicateurs de déplacement, identifiants de capacités et d'équipement, restrictions d'équipe et limites), sous la forme d'un document qu'un serveur dédié peut valider sans charger de maillage, de jeu d'animations ni d'arme.
+
+Nécessite `gs-core` et `gs-player`.
+
+## Utilisation
+
+```gdscript
+var classes := GSPlayerClassManager.new()
+classes.catalogue = GSPlayerClassCatalogue.team_shooter()
+classes.rules     = GSPlayerClassRules.standard()
+classes.team_fn   = func(key): return teams.team_of(key)
+classes.alive_fn  = func(key): return roster.get_record(key).alive
+add_child(classes)
+classes.setup()
+
+var res := classes.request("ada", &"sniper")
+if not res.ok:
+    hud.say(res.error.message)   # "Your side already has 2 Sniper."
+```
+
+## Un changement prend effet à la prochaine réapparition
+
+Changer de classe pendant qu'on vous tire dessus modifie votre vie, votre vitesse et vos armes en plein combat. Une demande est plutôt enregistrée, et la prochaine réapparition la respecte :
+
+```gdscript
+classes.request("ada", &"medic")     # accepted, but not yet
+classes.pending_of("ada")            # &"medic"
+classes.class_of("ada")              # still &"assault"
+
+var spawning_as := classes.apply_pending("ada")   # on spawn: &"medic"
+```
+
+Un joueur déjà mort reçoit le changement immédiatement : il n'y a rien à exploiter, et le faire attendre une seconde mort est déroutant.
+
+## Ce qu'il contient
+
+| | |
+| --- | --- |
+| `GSPlayerClassDef` | Une classe : points de vie, armure et son absorption, multiplicateurs de déplacement, masse, identifiants de contenu, capacités, restrictions d'équipe, limites, droit d'accès. |
+| `GSPlayerClassCatalogue` | L'ensemble. Trois préréglages : `single`, `team_shooter` (six classes réglées les unes par rapport aux autres) et `asymmetric`. |
+| `GSPlayerClassRules` | Quand un choix peut être fait et quand il prend effet. Quatre préréglages et une `GSConfig`. |
+| `GSPlayerClassManager` | Classe actuelle, classe en attente, limites, droits d'accès et un miroir pour les clients. |
+| `GSPlayerClassApply` | Écrit les nombres d'une classe sur ce qui les utilise (`to_health(def, health)`, `to_movement(def, tunables)`, `knockback_scale(def)`), par duck typing, sans nommer ni gs-combat ni gs-player-controller. Avant lui, le gestionnaire décidait qui était quoi et les nombres du document n'atteignaient rien. |
+
+`single()` existe pour qu'un jeu sans classes en ait tout de même une : le modéliser comme *aucun catalogue* oblige chaque consommateur à distinguer selon que des classes existent ou non.
+
+## Tout est un nombre ou un identifiant
+
+Une classe **nomme** son équipement, son modèle, son jeu d'animations et ses capacités ; elle ne les contient pas. La résolution se fait sur un client, via un catalogue, via [gs-cloud](/learn/godot/addons/gs-cloud). L'autotest du module ne charge aucun contenu, ce qui vérifie cette promesse.
+
+## Les refus disent pourquoi
+
+Chaque point d'entrée renvoie un `GSResult`, car chaque refus a une phrase que le joueur doit lire.
+
+| | |
+| --- | --- |
+| `limit_per_team` | « Votre camp a déjà 2 Sniper. » |
+| `teams` | « Breacher n'est pas disponible pour votre camp. » |
+| `requires_entitlement` | « Vous n'avez pas Heavy. » La vérification elle-même appartient au jeu : un module qui déciderait des droits d'accès serait un module qu'un client pourrait modifier. |
+| `allow_midround_change` | « Les classes sont verrouillées une fois la manche commencée. » |
+
+`options_for(key)` renvoie chaque classe avec `available`, `why`, `taken` et `limit` : la différence entre un bouton grisé et un bouton grisé avec une infobulle.
+
+## Le calcul de l'armure
+
+```gdscript
+var hit := def.absorb(50.0, current_armour)
+health -= hit["health_damage"]
+armour  = hit["armour_left"]
+```
+
+Il se trouve ici plutôt que dans [gs-combat](/learn/godot/addons/gs-combat) parce que les nombres qui le déterminent sont ici, et un jeu qui fait ce calcul lui-même est un jeu où l'écran de classes et le modèle de dégâts ne sont pas d'accord sur ce que signifient 150 d'armure.
+
+<Related>
+- [gs-player](/learn/godot/addons/gs-player) · [gs-player-char](/learn/godot/addons/gs-player-char)
+- [gs-loadout](/learn/godot/addons/gs-loadout) : ce que vous emportez
+- [gs-team](/learn/godot/addons/gs-team) : les camps contre lesquels compte une limite
+- [gs-combat](/learn/godot/addons/gs-combat) : ce à quoi l'armure est dépensée
+</Related>

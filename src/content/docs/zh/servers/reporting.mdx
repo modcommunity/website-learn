@@ -1,0 +1,170 @@
+---
+title: 上报你自己的统计数据
+description: 为什么你不能自己填写玩家数、两种获得信任的方式，以及服务器插件使用的端点。
+navTitle: 上报统计数据
+order: 30
+source:
+  - prisma/models/spy-info-override.prisma
+  - docs/api/integration-api.md
+---
+
+玩家数、在线标志、当前地图、游戏模式、版本和平台标志都是我们**测量**的内容，而不是所有者可以声称的内容。
+
+公开内容 API 对**所有人**拒绝写入这些字段，包括所有者和工作人员。能自行填写 `curUsers` 的服务器，会毫无理由地排在每个“最受欢迎”列表的最前面。
+
+## 获得字段信任的两种方式
+
+### 1. 查询覆盖
+
+服务器编辑表单中有 **Query overrides** 部分。开启一项会同时做两件事，因为这是一个决定：
+
+1. 扫描器**停止写入**该字段；
+2. 内容 API **开始接受**它。
+
+该值由你负责。如果扫描器和 API 对某一列归谁有分歧，字段就会在每次扫描时在两个来源之间闪烁，因此它是一个开关。
+
+| 覆盖项 | 范围 |
+| --- | --- |
+| `LIVE_STATS` | `online`、`curUsers`、`maxUsers`、`bots` |
+| `MAP` | 当前地图 |
+| `GAME_MODE` | 上报的游戏模式 |
+| `VERSION` | 上报的版本 |
+| `PLATFORM` | `password`、`secure`、`os`、`dedicated` |
+| `PLAYERS` | 游戏内玩家列表 |
+| `NAME`、`APP`、`QUERY_PORT`、`CATEGORY`、`TAGS`、`LOCATION` | 扫描器也会填写的编辑字段 |
+
+### 2. 集成
+
+运行在**服务器机器上**、第一手上报的插件，可撤销，并有审计记录。在 **控制台 → 集成** 下创建，范围限定到该服务器，持有 `SERVER_STATS` 和/或 `SERVER_USERS`。
+
+如果你有插件，这是更好的选择，因为它会持续而如实地上报，而不是让你对一个之后必须手动保持最新的字段负责。
+
+#### 无需粘贴即可获取凭据（注册）
+
+本站已收录且已被人[认领](/learn/servers/listing)的服务器，可以自行获取集成凭据，无需任何人把令牌复制到机器上：
+
+1. 调用 `POST /api/integration/v1/server/enroll`（无需凭据，任何人都可发起），请求体为 `{ "host", "ports": [1 to 4 ports] }`；`host` 可选，最长 253 个字符。响应包含公开的 `challenge`、秘密的 `enrollment`、`rule`（`tmc_enroll`）、`server_id`、`query_address` 和 `expires_at`（十分钟内有效）。
+2. 服务器以 A2S 规则 `tmc_enroll` 发布该质询。
+3. 调用 `POST /api/integration/v1/server/enroll/complete`，携带 `{ "enrollment" }`。本站查询**已为该服务器保存的**地址，绝不使用请求中指定的地址；只有质询出现在那里时，才返回 `token`、`scopes` 和 `server_id`。`202` 表示尚未看到该规则，请稍后再试。
+
+在已保存地址上应答证明你控制着该服务器，持有秘密证明你就是发起请求的进程；单靠任一项都无法完成。无人认领的服务器不能注册。该凭据只持有 GameSpice 游戏服务器会调用的权限范围：`SERVER_STATS`、`SERVER_USERS`、`USER_LOOKUP`、`AVATAR_READ`、`PARTY_READ`、`PARTY_STATE`、`PARTY_SESSION`、`PARTY_STATS`、`STATS_READ`、`STATS_WRITE`、`LEADERBOARD_WRITE`、`RATING_READ`、`RATING_WRITE`、`ACHIEVEMENTS_WRITE`、`PROFILE_READ`、`PROFILE_WRITE`、`SAVES_READ`、`SAVES_WRITE`、`STORE_READ`、`CHAT_READ`、`CHAT_WRITE`、`POINTS_WRITE`、`MODERATION_READ`、`MODERATION_WRITE` 和 `MAP_DATA_READ`。再次完成注册会**轮换**：此服务器上一次注册生成的凭据会被撤销，你手动创建的则保持不变。
+
+两条路由都不接受凭据，因此各自按来源地址限流，且计数持久保存：`enroll` 每分钟 10 次，`enroll/complete` 30 次。超过则返回 `429`，带 `code: "rate_limited"` 和 `Retry-After` 响应头。超过 4 KB 的请求体返回 `413`，非 JSON 或不符合结构的返回 `400`。每个失败都带有机器可读的 `code`：
+
+| 状态码 | `code` | 含义 |
+| --- | --- | --- |
+| `400` | `no_port` | 请求未给出端口 |
+| `403` | `foreign_listing` | 请求并非来自条目所查询的地址 |
+| `404` | `unknown_server` | 本站没有该地址的服务器；请先添加并等待扫描 |
+| `409` | `unclaimed` | 服务器无人认领（如果期间认领被撤销，`complete` 也会返回此值） |
+| `409` | `no_address` | 本站没有可查询此服务器的地址 |
+| `404` | `unknown_enrollment` | 传给 `complete` 的 `enrollment` 不存在 |
+| `409` | `already_completed` | 该注册已经生成过凭据；请重新开始 |
+| `410` | `expired` | 十分钟已过 |
+| `202` | `challenge_not_seen` 或 `no_answer` | 并非错误：本站尚未看到该规则，`pending` 为 `true`；请稍后再试 |
+
+两条路由都是**记录在该服务器名下的明确操作**，因此“这台服务器是否一直在上报虚假数字”是可以回答的问题。
+
+## 两个端点
+
+它们位于 `/api/integration/v1` **之外**（在 `/api/content/server/integration/*`），因为服务器用它们上报**自身**情况，而不是其上运行的组队。认证、权限范围、重放保护和限流与[集成 API](/learn/api/integration) 的其余部分相同。
+
+两者都接受 `POST` 和 `PUT`，含义一致：该操作是幂等的，游戏服务器的 HTTP 客户端恰好支持哪种动词，不应决定它能否上报。
+
+凭据绑定到**一台**服务器，因此**任何请求体都不指定服务器**。泄露的令牌无法指向他人的条目。绑定到其他对象的凭据返回 `400`，其服务器已被删除的返回 `404`。其他任何方法返回 `405`，带 `Allow: POST, PUT` 响应头。认证失败返回集成 API 惯常的含糊的 `401` 和 `403`；请求体最大 512 KB，未知字段会被忽略而非拒绝。
+
+### 统计数据
+
+<Endpoint method="POST" path="/api/content/server/integration/stats" auth="Integration" scope="SERVER_STATS">
+这是一个**补丁（patch）**：缺失的字段保持不变，因此插件可以只发送每个 tick 都变化的两个数字，而无需重发不变的内容。
+</Endpoint>
+
+```json
+{
+  "online": true,
+  "curUsers": 18,
+  "maxUsers": 32,
+  "bots": 2,
+  "map": "de_dust2",
+  "gameMode": "competitive",
+  "version": "1.39.5.4",
+  "password": false,
+  "secure": true,
+  "dedicated": true,
+  "os": "LINUX",
+  "vars": { "sv_gravity": "800" },
+  "ts": 1767225600,
+  "nonce": "b6f1c2"
+}
+```
+
+- `map` 会解析为（或创建为）此服务器应用的一条地图记录，与扫描的处理方式相同，因此自行上报的地图会像其他地图一样出现在地图浏览器中。
+- `vars` 会替换整套规则。`{}` 清空规则；省略则保持不变。
+- `online: true` 同时刷新 `lastOnline`，因此唯一数据来源是自身插件的服务器不会被“最近在线”筛选当作已下线。
+- `lastScanned` 有意**不**改动。它是扫描队列的游标：从这里写入会推迟下一次扫描，上报方之后一旦沉默，就会留下一台无人检查的服务器。
+
+不设置任何可上报字段的请求体返回 `400`，而不是静默忽略。
+
+限制：`curUsers`、`maxUsers` 和 `bots` 是 0 到 10,000 的整数（超过此值显然是虚假的，会以 `400` 拒绝而非截断）；`map` 为 1 到 128 个字符；`gameMode` 和 `version` 最多 64；`os` 为 `WINDOWS`、`LINUX` 或 `MAC`；`vars` 最多 1,000 条规则，每个键最多 128 个字符，每个值最多 1,024 个。
+
+```json
+{ "ok": true, "applied": ["curUsers", "maxUsers"] }
+```
+
+### 玩家名单
+
+<Endpoint method="POST" path="/api/content/server/integration/users" auth="Integration" scope="SERVER_USERS">
+**当前完整名单**，是全量而非增量。
+</Endpoint>
+
+```json
+{
+  "users": [
+    { "name": "Player One", "steamId": "76561198000000000", "score": 24, "seconds": 930 },
+    { "name": "Player Two", "score": 11, "seconds": 300 }
+  ],
+  "setCount": true,
+  "ts": 1767225600,
+  "nonce": "9ad3e1"
+}
+```
+
+<Callout type="warning" title="空列表表示服务器没有人">
+不在列表中的人视为已断开。如果你当前不知道名单，**请不要调用此端点**：“不知道”和“这里没人”是不同的回答，混淆两者会让整台服务器的玩家下线又上线。
+</Callout>
+
+与扫描路径不同，这里**没有宽限窗口**。扫描会容忍缺少一名玩家，因为查询协议在繁忙服务器上会漏掉他们；枚举真实玩家列表的插件不存在这种故障模式。
+
+每次上报的名单最多 **512** 名玩家。每人需要 `name`（1 到 128 个字符），可带 `steamId`（最多 32）、`score`（正负一百万以内）和 `seconds`（整数秒，最长一年）。响应为 `{ "ok": true, "users": 2, "applied": true }`，其中 `users` 是已记录的玩家数，被节流或截断的上报会按下表改变它。
+
+`setCount` 还会根据列表长度设置 `curUsers`。它**默认关闭**，因为会截断玩家列表的协议否则会在每个 tick 都少计人数。
+
+`SERVER_USERS` 有意与 `SERVER_STATS` 分开：玩家名单是第三方的个人数据，只上报玩家*数量*的插件不应顺带能够指名道姓。
+
+## 行数预算
+
+这些限制了每次上报留下多少数据，并且**每一项都是降级而非拒绝**：真实、长期运行的服务器终究会超过其中某些，把它变成错误会在无人察看的时刻弄坏一个正常运行的部署。
+
+| 限制 | 默认值 | 达到上限时 |
+| --- | --- | --- |
+| 每台服务器跟踪的玩家 | 已认领服务器 100,000（按所有者角色设置），未认领 50,000 | 已记录的玩家继续更新；**新**名字不再记录。响应带有 `dropped` |
+| 每个游戏的地图数 | 2,000 | 上报未知地图时，服务器保持原地图，**不会**被清空。响应带有 `mapSkipped: true` |
+| 名单上报的间隔 | 5s | 接受（`200`）但不应用：`applied: false`、`throttled: true`、`retryAfter`、`users: 0` |
+
+<Callout type="info" title="名单间隔并非速率限制">
+每次名单上报都会开启和关闭会话行，因此每 100 ms 轮换一次玩家列表的上报方，只用一小部分请求额度就能每分钟写入数万行。请求额度统计的是请求次数；这里限制的是单次请求的代价。
+
+**请每隔几秒发送一次名单，而不是每个 tick 都发。**
+</Callout>
+
+服务器 **vars** 无需上限：每次写入都会与上报的集合对齐，因此数量受请求体上限约束，不会增长。
+
+<Callout type="danger" title="如实上报">
+这些数字用于公开排名。如果我们认定某个集成上报了虚假或虚高的统计数据，我们会撤销凭据并处罚该条目：游戏服务器会被标记、从服务器列表移除，并在我们设定的期限内（直至永久）排除在统计之外。见服务条款。
+</Callout>
+
+<Related>
+- [集成 API](/learn/api/integration)
+- [扫描如何运作](/learn/servers/scanning)
+- [处罚](/learn/community/penalties)
+</Related>

@@ -1,0 +1,198 @@
+---
+title: Rate limits
+description: De budgetten per oppervlak, de headers die ze melden en wat er gebeurt als de teller zelf niet beschikbaar is.
+order: 30
+keywords:
+  - "throttle"
+  - "throttling"
+  - "429"
+  - "quota"
+  - "too many requests"
+  - "backoff"
+  - "retry-after"
+source:
+  - docs/api/public-content-api.md
+  - docs/api/integration-api.md
+---
+
+Elk oppervlak wordt gemeten, en elk verzoek — ook de geweigerde — wordt
+gelogd.
+
+## Geauthenticeerde contentsleutels
+
+Twee **schuivende vensters**, en beide moeten budget hebben, anders wordt het verzoek geweigerd:
+
+| Venster | Instelling | Standaard |
+| --- | --- | --- |
+| 5 uur | `api.rate.5h` | 300 verzoeken |
+| 7 dagen | `api.rate.week` | 2000 verzoeken |
+
+Beide gelden **per rol**: een beheerder stelt één basiswaarde in voor iedereen en
+overschrijft die voor rollen die meer krijgen. Dat verving per venster een paar
+omgevingsvariabelen — één voor leden en één voor supporters — dat de niveaus vastzette op
+"supporter of niet" en een moderator geen eigen getal kon geven.
+
+Het quotum wordt op de **gebruiker** geteld, niet op de afzonderlijke sleutel, dus een tweede
+sleutel levert geen tweede budget op.
+
+Het actuele gebruik van beide vensters staat onder **Dashboard → API keys**, naast een
+auditlog met methode, pad, status en adres van elk verzoek en het item dat
+werd aangeraakt.
+
+### Lijstcache en grenzen
+
+| Instelling | Standaard | |
+| --- | --- | --- |
+| `api.list.limitDefault` | 500 | De paginagrootte als je er geen vraagt |
+| `api.list.limitMax` | 1000 | Het plafond. Per rol |
+| `api.list.cacheSec` | 30s | Hoe lang een identiek lijstantwoord uit de cache komt |
+
+Een `limit` boven het plafond wordt **teruggeschroefd in plaats van geweigerd**, dus wie om
+duizend vraagt, krijgt een pagina en een `pagination`-blok dat zegt wat hij
+werkelijk kreeg.
+
+## Anonieme leesverzoeken
+
+Per **bronadres**, in twee vensters die beide budget moeten hebben:
+
+| Instelling | Standaard | Venster |
+| --- | --- | --- |
+| `api.anon.rateMin` | 30 | per minuut |
+| `api.anon.rateDay` | 2000 | per dag |
+
+De getallen zijn bewust klein. Eén adres is een huishouden, een kantoor of een
+carrier-NAT, dus een ruim budget per IP is een ruim budget voor een botnet met
+één node achter elk adres.
+
+**Het antwoord op meer willen is een sleutel** — die is gratis, herleidbaar en
+intrekbaar, wat een adres niet is.
+
+### Headers
+
+Elk antwoord op een anoniem verzoek heeft `x-ratelimit-limit`, `x-ratelimit-remaining` en
+`x-ratelimit-reset` (plus `-day`-varianten) en `x-ratelimit-backend`. Een `429`
+heeft `retry-after`. Antwoorden worden standaard 60 seconden gecachet en hebben
+`x-cache: HIT|MISS`.
+
+### Het degradeert in plaats van te weigeren
+
+De regel is dat een anoniem verzoek dat niet geteld kan worden een onbegrensd
+openbaar endpoint is. Maar "kan niet in de cache worden geteld" is niet "kan niet worden
+geteld":
+
+<Params>
+  <Param name="Geen cache beschikbaar">
+    Het quotum wordt geteld in het eigen geheugen van elk appproces
+    (`x-ratelimit-backend: memory`). De grens blijft, de exactheid niet
+    — een deployment met *N* processen staat dan tot *N* keer het budget toe,
+    en het dagvenster wordt bij een deploy gereset. Verzoeken daarboven kosten nog steeds geen
+    databasequery.
+  </Param>
+  <Param name="Geen leesbaar bronadres">
+    Al zulke verzoeken tellen tegen één gedeelde emmer, en de `429` zegt dat.
+    Dit is een verkeerde proxyconfiguratie, en die wordt eens per minuut gelogd in plaats van per
+    verzoek.
+  </Param>
+</Params>
+
+<Callout type="info" title="Een correctie, als je op het oude gedrag hebt geïntegreerd">
+Beide gevallen hierboven werden vroeger beantwoord met `429 rate_limited` en *"Unauthenticated
+requests are temporarily unavailable"*. Omdat de cache optioneel is en elke
+andere gebruiker een ontbrekende cache als een cachemiss behandelt, zag een deployment die er nooit een
+had ingesteld er volkomen gezond uit terwijl hij blijvend 100% van het anonieme verkeer
+weigerde — onder een statuscode die integrators naar hun eigen aanroepfrequentie
+deed kijken.
+
+**Een `429` betekent nu alleen nog een `429`.**
+</Callout>
+
+## Integraties
+
+Twee budgetten, beide afgedwongen en beide door de beheerder instelbaar:
+
+| Budget | Bereik | Instelling |
+| --- | --- | --- |
+| Per inloggegeven | Deze integratie | `integration.rate.max` |
+| Per bronadres | Elke integratie die vanaf één host rapporteert | `integration.rate.perIp` |
+
+De waarde per inloggegeven kies je zelf bij het aanmaken (standaard 600 per minuut, 6.000 bij het standaardplafond van de site en nooit boven 60.000), en die wordt **op het moment van het verzoek begrensd tot het huidige plafond van de beheerder** — het
+plafond verlagen houdt dus ook inloggegevens in toom die onder een hoger plafond zijn gemaakt, in plaats van
+ze oude rechten te geven.
+
+Het budget per adres (standaard 12.000 per minuut, geteld over alle integraties van één host) begrenst een farm van gelekte tokens: wie
+vijftig inloggegevens bezit, krijgt nog steeds maar het budget van één adres.
+
+Boven een van beide limieten volgt een `429` voor de rest van de minuut. Neem gas terug; probeer het niet
+meteen opnieuw.
+
+Er is ook een maximum aan integraties dat tegelijk voor één contentitem mag bestaan
+(standaard 10). Ingetrokken integraties tellen niet mee.
+
+De `429` die een integratie krijgt, heeft dezelfde body `Unauthorized.` als elke andere weigering en geen hint om opnieuw te proberen, dus wacht de minuut uit. De enige `429` met een `retryAfter` is het dagbudget voor het aanmaken van parties, en de enrollment-routes beantwoorden die van hen met een `Retry-After`-header.
+
+### Rijbudgetten staan apart
+
+De limieten hierboven begrenzen hoe **vaak** je mag rapporteren. Ze zeggen niets over hoeveel
+elk rapport achterlaat, en bij endpoints die toevoegen in plaats van
+overschrijven is dat wat telt — een rapporteur binnen zijn verzoekbudget
+kan nog steeds miljoenen rijen per dag schrijven.
+
+Die plafonds, en het feit dat elk ervan **degradeert in plaats van
+te weigeren**, staan beschreven bij [Serverstatistieken
+rapporteren](/learn/servers/reporting#rijbudgetten) en [Integratie-API —
+parties](/learn/api/integration/parties#rijbudgetten).
+
+## De App API
+
+Rate limits gelden per endpoint. De twee in de apparaatlogin-flow zijn **duurzaam** —
+in de database geteld en niet alleen in de cache — omdat dat de
+voordeur is, en een cachestoring daar geen ongemeten rijenfabriek van mag maken.
+
+| Endpoint | Limiet |
+| --- | --- |
+| `POST /auth/device` | 10 per minuut |
+| `POST /auth/token` | 60 per minuut — een nette client pollt ongeveer 12 keer per minuut |
+| `POST /auth/handoff` | 20 per minuut, ook duurzaam — het maakt inloggegevens aan |
+| `POST /auth/refresh` | 30 per minuut, duurzaam |
+| `POST /auth/revoke` | 20 per minuut |
+| `GET /version` | 60 per minuut |
+| `POST /report` | 10 per uur, duurzaam |
+| `POST /reviews/write` | 10 per minuut, duurzaam; `DELETE` 20 per 5 minuten; `PUT` 60 per minuut |
+| `GET /me` | 120 per minuut |
+| `PATCH /me` | 30 per minuut, duurzaam |
+| `GET /apps`, `GET /apps/{id}/build`, `GET /facets` | 120 per minuut |
+| `GET /browse` | 300 per minuut |
+| `GET /content/{kind}/{id}` | 300 per minuut |
+| `GET /servers/lookup` | 30 per minuut |
+| `GET /subscriptions`, `GET /installs` | 120 per minuut |
+| `POST /subscriptions`, `POST /subscriptions/prefs` | 60 per minuut, duurzaam |
+| `POST /installs` | 20 per 5 minuten, duurzaam; `PATCH` 60 per minuut; `DELETE` 30 per 5 minuten |
+| `POST /installs/items` | 120 per minuut, duurzaam; `PATCH` 240 per minuut; `DELETE` 120 per minuut |
+| `GET /downloads` | 120 per minuut |
+| `POST /downloads` | 600 per 5 minuten; `DELETE` 60 per 5 minuten |
+| `GET /reviews` | 120 per minuut |
+| `POST /play/launch` | 120 per 5 minuten |
+| `GET /play/page`, `GET /play/playable` | 240 per 5 minuten |
+| `POST /play/quick-match` | 60 per 5 minuten |
+| `POST /play/scope-key` | 30 per minuut |
+| `GET /avatar` | 60 per minuut; `PUT` 20 per minuut |
+| `POST /packs` | 60 per minuut; `claim` daarnaast 10 per minuut, duurzaam |
+| `POST /stats/submit` | 30 per minuut |
+| `GET /stats/me`, `GET /stats/top`, `GET /stats/defs` | 60 per minuut |
+| `GET /workshop`, `POST /workshop/scope` | 60 per minuut (de scope-route duurzaam) |
+| `POST /presence` | 60 per minuut; `GET` 120 per minuut |
+| Vrienden: `GET /friends`, `GET /friends/requests` | 120 per minuut |
+| Vrienden: verzoek, antwoorden, annuleren, verwijderen | 20, 60, 20 en 30 per 5 minuten, duurzaam |
+| Parties | Per route, per 5 minuten, vermeld op [de pagina over parties](/learn/api/app/social#parties); `GET /party/mine` is 600 en `GET /party/invites` 240 |
+| `POST /releases`, `GET /update/…` | Geen |
+
+Boven een limiet volgt een `429` met `rate_limited`, een `retryAfter` en een `Retry-After`-header. Een verzoek waarvan het bronadres niet kan worden bepaald, wordt geweigerd met `429 unidentified`.
+
+Waar een token is, wordt de limiet op het token geteld — daarom
+accepteert `/apps` een bearer terwijl het er geen nodig heeft: het alternatief is een
+heel huishouden achter één adres belasten alsof het één aanroeper is.
+
+<Related>
+- [Fouten](/learn/api/errors)
+- [Authenticatie](/learn/api/authentication)
+</Related>

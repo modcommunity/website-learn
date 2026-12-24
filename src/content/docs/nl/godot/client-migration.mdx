@@ -1,0 +1,122 @@
+---
+title: "Een client overzetten op GSGameClient"
+description: "GSGameClient is de platformlaag die een spelclient als één kindnode toevoegt — laadscherm, instellingen- en Escape-menu, console, scorebord, muisaanwijzer en invoerblokkade — en zo zet je een client erop over, plus de schermpassing voor telefoons die eraan komt."
+navTitle: GSGameClient
+order: 35
+badge: new
+keywords:
+  - "GSGameClient"
+  - "client"
+  - "loading cover"
+  - "settings menu"
+  - "input block"
+  - "phone"
+  - "touch"
+  - "screen fit"
+  - "migration"
+source:
+  - dev02:godot/gs-game/docs/client-migration.md
+  - dev02:godot/gs-game/docs/design.md
+  - dev02:godot/gs-game/addons/gs_game/runtime/gs_game_screen_fit.gd
+---
+
+[`gs-game`](/learn/godot/addons/gs-game) bedraadt de *server* één keer. `GSGameClient` doet hetzelfde voor de *client*: het laadscherm, het instellingen- en Escape-menu, de console, het thema van de HUD, het scorebord op Tab, de kaartenlijst op M, de muisaanwijzer, de invoerblokkade en het wegschrijven van het browserbestandssysteem. Elk spel schreef dit met de hand, en de spellen die nog niet aan een laadscherm toe waren gekomen, deden het gewoon zonder.
+
+**Het is een kindnode, geen basisklasse**, dus een client houdt de root die hij al heeft. Een spel voegt hem toe, geeft hem de onderdelen die van het spel zijn, roept `setup()` aan en verwijdert de code die het platform nu doet.
+
+<Callout type="info" title="Een nieuw spel beginnen">
+Begin met de repository `game-template`, koppel de benodigde addons met het resolverscript in `ci`, volg de stappen hieronder en draai de `./game.sh test` van het spel. Een bestaande client overzetten zijn dezelfde stappen.
+</Callout>
+
+## De stappen
+
+1. **Voeg hem als eerste toe in `_ready`**, vóór de wereld, de HUD of de camera worden gebouwd, zodat het laadscherm het eerste is dat getekend wordt.
+
+   ```gdscript
+   platform = GSGameClient.new()
+   platform.name = "Platform"
+   platform.spawned_fn = func() -> bool: return player != null
+   add_child(platform)
+   link = platform.link
+   offline = platform.offline
+   ```
+
+   `platform.link` en `platform.offline` vervangen de eigen opzoeking van de clientlink en de offlinetest van het spel. Elke extra wachtvoorwaarde (een kaartdownload, een parcours dat wordt gebouwd) komt op `platform.gate`. Een 2D-spel zet `require_camera` en `capture_pointer` uit.
+
+2. **Geef hem de onderdelen en roep dan `setup()` aan**, zodra de HUD, het chatvak en alles waaraan de instellingen koppelen bestaan.
+
+   ```gdscript
+   platform.settings = MySettings.new()   # your GSMenuSettings subclass; unset is the stock one
+   platform.hud = hud_root
+   platform.chat = chat
+   platform.board_snapshot_fn = board_snapshot
+   GSLog.result(CHANNEL, "the platform", platform.setup())
+   platform.input_blocked_changed.connect(_suspend_input)
+   ```
+
+3. **Na `setup()`** koppel je de instellingen aan camera, audio, effecten en rondkijken zoals voorheen, en stel je de kolommen en sortering van het scorebord in.
+
+4. **Schort de invoer op bij `input_blocked_changed`.** Eén handler voor elke sampler van de client vervangt de oude handlers voor de menustatus en het typen in de chat.
+
+5. **Importeer het project opnieuw.** `GSGameClient` is een nieuwe `class_name`, en elk project houdt zijn eigen klassencache bij.
+
+## Wat een spel verwijdert
+
+De opbouw van de laadpoort, de opbouw van de console en de aanroep die de HUD volgt, de busy-vlag van het menu, het vullen van het scorebord en de afhandeling van ingedrukte Tab, het opzetten van de kaartenlijst, elke plek die de muismodus met de hand zet, en een chathook die alleen de invoer opschortte. Wat blijft, is van het spel zelf: de HUD, de toetsen anders dan Tab en M, de kolommen van het scorebord, de samplers en de camera.
+
+## Hooks voor wat een spel op zijn eigen manier wil
+
+Elk is additief. Laat je het met rust, dan blijft het standaardgedrag.
+
+<Params>
+  <Param name="set_hud / set_chat">
+    Een spel dat zijn HUD of chat na het platform bouwt, geeft ze over zodra ze bestaan, in plaats van het menu zelf te bedraden.
+  </Param>
+  <Param name="cover_scene / cover">
+    Een eigen laadscherm, ingesteld voordat de node wordt toegevoegd. Niet ingesteld blijft het standaardscherm.
+  </Param>
+  <Param name="pointer_fn">
+    Wordt geraadpleegd overal waar het platform de muisaanwijzer zou terugnemen. Geef false terug om hem vrij te laten.
+  </Param>
+  <Param name="hold_pointer / release_pointer">
+    Voor een modaal venster dat het spel zelf tekent. Op sleutel in plaats van geteld, zodat twee modals geen onderloop kunnen veroorzaken.
+  </Param>
+  <Param name="menu / adopt_menu">
+    Een spel dat zijn eigen menu bouwde, krijgt toch de invoerblokkade, het HUD-thema, Tab en M, zonder een instellingennode over te dragen.
+  </Param>
+  <Param name="gate_only">
+    Bedraadt alleen het chattoetsenbord en de invoerblokkade: geen instellingen, menu, console, bord of muisvangst.
+  </Param>
+  <Param name="escape_releases_pointer">
+    De eerste Escape op een gevangen aanwijzer maakt hem vrij; de volgende opent het menu.
+  </Param>
+</Params>
+
+## Valkuilen
+
+- **Het laadscherm blokkeert de invoer tot het verdwijnt.** Een test die een client opstart, moet wachten tot het weg is voordat hij stuurt of de muis beweegt.
+- **`spawned_fn` mag alleen true zijn als de speler getoond kan worden.** Een 3D-spel neemt zijn camera mee; de poort wacht ook op een actieve camera tenzij `require_camera` uit staat.
+- **Zoek de poort nooit via het pad op.** Gebruik `platform.gate`.
+- **`setup()` draait één keer.** Een tweede aanroep geeft een toestandsfout terug.
+- **Noem de menu- of consoleklassen nooit in plaats van de basisklassen.** Een geleverd spel dat in een oudere clientshell draait, moet nog steeds geparsed kunnen worden.
+
+## Schermpassing voor telefoons (op komst)
+
+<Callout type="warning" title="Nog niet uitgebracht">
+Dit staat op een branch van `gs-game` die nog niet is samengevoegd. De namen hieronder kunnen vóór de uitgave nog veranderen.
+</Callout>
+
+Op een aanraakscherm zet de standaard vensterschaling het spel tussen balken en laat de knoppen op het scherm op de grootte waarop ze zijn ontworpen, wat op een telefoon kleiner kan zijn dan een vingertop. `GSGameScreenFit` lost beide op:
+
+- Het zet het venster op **aspect expand**, dus er zijn geen zijbalken.
+- Het schaalt het canvas zo dat de **korte zijde de hoogte van het HUD-ontwerp** is, zodat de HUD-onderdelen ongeschaald passen op een liggende telefoon.
+- Het bepaalt de grootte van **aanraakknoppen in millimeters** op basis van de werkelijke DPI van het scherm, met een ondergrens in echte pixels. Op het web en in headless runs is de DPI een schatting, dus alleen de pixelondergrens is gegarandeerd.
+- `fit_touch_buttons` vraagt het om een blok knoppen binnen het **veilige gebied** van het scherm te houden, vrij van notches en afgeronde hoeken, en opnieuw te passen wanneer de schaalfactor of DPI verandert.
+
+`GSGameClient` hangt er een aan het hoofdvenster wanneer `use_screen_fit` aanstaat en het platform een aanraakscherm meldt. Een spel stelt het af door `screen_fit` toe te wijzen voordat de client wordt toegevoegd, of ziet ervan af met `use_screen_fit = false`. Als het venster wordt hersteld (de client stopt), komt de oorspronkelijke schaling terug.
+
+<Related>
+- [`gs-game`](/learn/godot/addons/gs-game): de serverkant van dezelfde extractie
+- [`gs-menu`](/learn/godot/addons/gs-menu) en [`gs-console`](/learn/godot/addons/gs-console)
+- [Een spel bouwen](/learn/godot/build-a-game)
+</Related>

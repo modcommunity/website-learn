@@ -1,0 +1,127 @@
+---
+title: "gs-entity"
+description: "De id-ruimte die elk wereldobject deelt — een allocator, een tabel met opzoeken in beide richtingen, en een record dat naast de node wordt bijgehouden in plaats van erop."
+navTitle: "gs-entity"
+order: 15
+badge: new
+keywords:
+  - "entity"
+  - "entity id"
+  - "id"
+  - "handle"
+  - "lookup"
+  - "registry"
+  - "despawn"
+  - "sweep"
+source:
+  - dev02:godot/gs-entity/README.md
+  - dev02:godot/gs-entity/CLAUDE.md
+  - dev02:godot/gs-entity/docs/history.md
+  - dev02:godot/gs-entity/docs/design.md
+---
+
+Het deelt de ids uit waarmee elke andere addon zijn records sleutelt, en vervangt de onverenigbare schema's die de games ervoor bedachten — waarvan er één stilletjes botste.
+
+Vereist `gs-core`, en verder niets.
+
+## De bug die het onmogelijk moet maken
+
+[gs-combat](/learn/godot/addons/gs-combat) sleutelt hitboxen, health, gezaghebbende oorsprongen en zijn signaal `entity_killed` op een `entity_id: int`. Wat de familie niet had, was een plek waar dat getal vandaan kwam, dus bedacht elke game er een:
+
+| | spelers | al het andere |
+| --- | --- | --- |
+| een 3D-deathmatch | het peer-id | `1_000_000 + (instance_id % 1_000_000)` |
+| een asymmetrisch rondespel | een teller die bij het spawnen wordt uitgedeeld | — |
+| een movement-timerserver | de cijfers uit een `"u123"`-userid geparseerd | — |
+
+Drie id-ruimtes, drie handgeschreven varianten van ‘is dit een speler’, en één die kan botsen: twee nodes waarvan de instance-ids van de engine een veelvoud van een miljoen verschillen, leveren **hetzelfde** entity-id op, dus de tweede registreert zijn health over de eerste heen en de verliezer krijgt simpelweg geen schade meer.
+
+<Callout type="warning" title="Niets geeft een fout, en niets kan dat">
+Zo ziet die hele klasse bugs eruit. Een id-botsing is geen crash — het is een monster dat niet dood kan, en een health-record dat wijst naar een node die twintig minuten geleden is vrijgegeven.
+</Callout>
+
+## Wat een id is
+
+```
+id = kind * 1_000_000_000_000 + serial
+```
+
+```gdscript
+var id := GSEntity.make_id(GSEntity.KIND_NPC, 41)
+
+GSEntity.kind_of(id)                          # GSEntity.KIND_NPC
+GSEntity.is_kind(id, GSEntity.KIND_PLAYER)   # false
+GSEntity.describe_id(id)                      # "npc#41"
+```
+
+**Een id draagt zijn eigen soort**, omdat de vraag die er het vaakst over wordt gesteld niet ‘welke entity’ is maar ‘wat voor ding’ — een killfeed die beslist of er een naam komt, een schaderegel die beslist of friendly fire geldt, een toeschouwer die beslist of dit het volgen waard is. Elke game beantwoordde dat met een magische constante en een bereikcontrole; hier is het één deling.
+
+**Een decimale stap in plaats van een bitindeling**, omdat deze getallen veel vaker door mensen worden gelezen dan door machines gedecodeerd. Ze duiken op in killfeeds, in `describe()`-dumps, in serverlogs en in bugrapporten, en `2000000000041` is zichtbaar de eenenveertigste NPC.
+
+## De tabel
+
+```gdscript
+var table := GSEntityTable.new()
+
+var opened := table.open(GSEntity.KIND_PLAYER, body, &"", player.userid)
+if opened.ok:
+    var handle: GSEntityHandle = opened.value
+    combat.register_health(handle.id, health)
+
+# ... on despawn, in this order:
+table.close(handle.id, GSEntityTable.REASON_KILLED)
+combat.forget(handle.id)
+```
+
+`open()` weigert een node die al een entity is, een sleutel die er al een benoemt, een soort die deze build niet heeft en een null-node — elk met een `GSResult` waarop de aanroeper kan vertakken. Een weigering verbruikt geen serienummer en laat geen half geschreven indexregel achter.
+
+`close()` geeft de node **niet** vrij. Wie de node in de wereld zette, haalt hem eruit; dit vergeet alleen de boekhouding. De volgorde hierboven telt: sluit eerst de handle, zodat een luisteraar op `closed` nog kan lezen waar de entity was.
+
+### Beide richtingen, omdat beide voortdurend worden gevraagd
+
+| | |
+| --- | --- |
+| `id_for_node(node)` | een trace geeft een `Node` terug en schade is op id gesleuteld, dus dit draait één keer per korrel |
+| `id_for_key(&"u123")` | een game sleutelt spelers op een eigen naam en gs-combat op int |
+| `key_for_id(id)` | het omgekeerde, **opgezocht en nooit gereconstrueerd** |
+
+Die laatste rij is waarom `key` een opgeslagen veld is en geen formule. De twee uiteinden van een serialisatie kunnen net zo goed nooit bij elkaar komen als de twee uiteinden van een draad, en een aanroeper die in plaats daarvan een naam hasht, produceert een getal dat stabiel, aannemelijk en niet het getal is dat de health en de hitboxen gebruiken.
+
+### De sweep
+
+`sweep()` sluit elke handle waarvan de node is vrijgegeven zonder dat iemand `close()` aanriep — een scènereload, een `queue_free` op een parent, een ronderesset. Het geeft het aantal terug en **waarschuwt als dat niet nul is**, want een wees is herstelbaar maar betekent dat ergens een despawnpad `close()` niet aanroept.
+
+Zet `auto_sweep` op de tabel en elke opsomming sweept eerst (inclusief `count_of_kind`, `ids_of_kind`, `handles_of_kind` en `handles_of_owner`; tot voor kort deden die vier dat niet en konden ze de handle van een vrijgegeven node teruggeven).
+
+## Het record leeft naast de node, nooit erop
+
+Metadata op een node is onzichtbaar voor alles wat die er niet zelf zette, overleeft in een opgeslagen scène en is onbereikbaar zodra de node wordt vrijgegeven — en de tick waarin het record van een entity het meest telt, is de tick waarin ze sterft, en dat is de tick waarin haar node verdwijnt. gs-props, gs-npc en gs-vehicle kwamen hier elk onafhankelijk op uit.
+
+`GSEntityHandle` is **alleen de gemeenschappelijke helft**. Een prop wordt vastgehouden, een NPC denkt, een voertuig heeft stoelen: die records moeten hun eigen velden houden en er een handle bij krijgen, maar gs-props, gs-npc en gs-vehicle gebruiken `GSEntityHandle` nog niet.
+
+Alles is dimensievrij — een 2D-game krijgt een `Node2D` in de handle en de rest werkt ongewijzigd.
+
+## Wat er met opzet niet in zit
+
+**Geen `Node`-basisklasse waarvan entities erven.** Deze familie houdt de staat juist in een record naast de node zodat niets dat hoeft, een verplichte basisklasse is een forkpunt, en de `Node` van de engine is niet van ons.
+
+**Nog geen gedeelde spawner, catalogus of budgetten.** Die basis is ontworpen maar niet gebouwd; ze komt in één keer over gs-props, gs-npc en gs-vehicle en het dozijn games dat ze linkt. Een abstracte basis waar niemand van erft is erger dan geen basis.
+
+## Wie het gebruikt
+
+| | wat het verving | wat dat kostte |
+| --- | --- | --- |
+| game-fatal-contact | `1_000_000 + (instance_id % 1_000_000)` voor monsters | twee monsters een miljoen instance-ids uit elkaar deelden een id, en de verliezer was niet te doden |
+| mg-buses-from-hell | een `_next_entity_id`-teller, en nergens een `forget()` | een `GSHealth` per speler die ooit meedeed, wijzend naar een vrijgegeven node |
+| game-airdrift | `"u123"` → `123`, één functie met twee taken | nog niets; een loadout-bestandsnaam en een sessie-opzoeking reden mee op een runtime-handle |
+| game-playlot | een teller in de ene laag, een **naamhash** in de andere | één speler had twee ids afhankelijk van welke modi aanstonden |
+| mg-smash-copter | niets — het is vanaf het begin tegen de tabel geschreven | — |
+| game-hide-n-seek, game-zombie-zone, mg-deathrun, mg-prop-hunt, mg-wipeout | niets — vanaf het begin via de tabel geopend | — |
+
+De drie games die het niet gebruiken (game-hungario, mg-dangerous-delivery, mg-look-at-me) zijn de drie zonder enige combat-entity-ids.
+
+<Related>
+- [gs-combat](/learn/godot/addons/gs-combat) — de addon waarvan dit de sleutels zijn
+- [gs-props](/learn/godot/addons/gs-props) · [gs-npc](/learn/godot/addons/gs-npc) · [gs-vehicle](/learn/godot/addons/gs-vehicle)
+- [Conventies](/learn/godot/conventions)
+</Related>

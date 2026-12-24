@@ -1,0 +1,97 @@
+---
+title: "Een spel integreren"
+description: "Wat een serverplugin of spelmod rapporteert, wat de party daarmee wint en de twee regels die iedereen verrassen die er een schrijft."
+navTitle: "Een spel integreren"
+order: 50
+source:
+  - docs/api/integration-api.md
+---
+
+De status van een party vanuit het spel rapporteren brengt een spel van [`THIRD_PARTY` naar `THIRD_PARTY_SUPPORTED`](/learn/parties/tech-levels). Deze pagina is de conceptuele helft; de endpointreferentie is [de integratie-API](/learn/api/integration/parties).
+
+## Wat je wint
+
+| | Zonder integratie | Met integratie |
+| --- | --- | --- |
+| Spelerslijst op de server | Geraden op basis van namen | Gezaghebbend |
+| Aanwezigheid | Overal gemarkeerd als afgeleid | Bevestigd |
+| Scores | Leden worden achteraf gevraagd | Per ronde gerapporteerd |
+| Sessietijden | Afgerond op het scaninterval | Exact |
+| Chat | Aparte ruimtes | Beide kanten op doorgestuurd |
+| Scanfrequentie | De partywachtrij, ~15 s | Niet nodig: jij bent de bron |
+
+## Wat een rapporteur stuurt
+
+```
+# Once, at start-up: check the credential and the clock.
+GET  /me
+
+# Whenever a player joins or leaves the game.
+POST /party/session { partyId, event, player, ts, nonce }
+
+# Every 10-30 seconds, unconditionally.
+POST /party/state   { partyId, mapName, gameMode, players[], ts, nonce }
+
+# On round transitions.
+POST /party/match   { partyId, event: "start", mapName, gameMode, ts, nonce }
+POST /party/match   { partyId, event: "end",   players[], ts, nonce }
+
+# Optionally, per line of in-game chat.
+POST /chat          { partyId, player, body, ts, nonce }
+
+# And the other direction: inject what was typed on the site.
+GET  /chat/outbound?since=<last injected id>
+```
+
+Je hebt **geen** sessiegebeurtenissen nodig voor een correcte spelerslijst: statusrapporten alleen houden hem eerlijk. Sessies maken de *duur* exact.
+
+## De twee regels die iedereen verrassen
+
+### 1. Je kunt niemand lid van een party maken
+
+Een rapporteur stuurt wat hij weet: een weergavenaam en een platform-ID als die er is. We matchen dat met leden die **zelf al op de site lid van de party zijn geworden**. Een speler die we niet kunnen matchen wordt een niet-gekoppelde regel op het scorebord, nooit een lid.
+
+Een gameserver laten beweren *"speler X is gebruiker Y"* zou hem de macht geven om elk account in elke party te zetten en er speeltijd aan toe te schrijven.
+
+Matchen gebeurt op volgorde van betrouwbaarheid: platform-ID → onthouden naam in het spel → weergavenaam op de site. **Een naam die bij meer dan één lid past, wordt aan niemand gekoppeld.**
+
+### 2. De status is absoluut, niet incrementeel
+
+Stuur elke tick de **volledige** spelerslijst. Wij verwerken het verschil: spelers in het rapport zijn aanwezig, spelers die ontbreken niet.
+
+Een incrementeel protocol zou van jou vereisen dat elke aankomst en elk vertrek gegarandeerd aankomt, en één verloren pakket zou iemand voor altijd "in" een party houden.
+
+<Callout type="warning" title="In de party en in het spel zijn verschillende dingen">
+Deze API rapporteert altijd alleen het tweede. Een speler die in een statusrapport ontbreekt, wordt als niet in het spel gemarkeerd; hij wordt **niet** uit de party verwijderd.
+</Callout>
+
+## Parties aanmaken vanaf de spelkant
+
+Een credential met `PARTY_WRITE` kan een party aanmaken. Daaruit volgen twee beperkingen, op basis van waarvoor een machine verantwoordelijk kan worden gehouden:
+
+- **De host is de eigenaar van de credential**, nooit een speler die jij noemt. Een integratie handelt als het lid dat haar heeft gemaakt: dat is het enige account dat verantwoordelijk kan worden gehouden en het enige dat haar kan intrekken.
+- Het type is beperkt tot `PUBLIC` of `FRIENDS`. Een door een machine aangemaakte wachtwoordparty heeft een wachtwoord dat alleen de machine kent; een privéparty heeft een uitnodigingslijst die niemand kan beheren.
+
+Een credential met serverbereik maakt parties op zijn eigen server. Een credential met appbereik mag een server noemen, die tegen de app wordt gecontroleerd.
+
+## Klok en herhaling
+
+Elk schrijfendpoint accepteert een tijdstempel en een nonce. De tijdstempel moet binnen vijf minuten van onze klok liggen, wat begrenst hoe lang een onderschept verzoek bruikbaar blijft; de nonce wordt in dat venster onthouden, dus ook daarbinnen kan een onderschept verzoek niet opnieuw worden afgespeeld.
+
+`GET /me` geeft onze servertijd terug: vergelijk je klok daarmee bij het opstarten, voordat je iets verstuurt.
+
+Stel op de credential ook een **IP-allowlist** in. Het is de goedkoopste bescherming tegen een uitgelekt token, en een plugin draait op één bekende host.
+
+## Waar je moet kijken als het niet werkt
+
+Mislukte authenticatie en autorisatie geven allemaal hetzelfde vage `Unauthorized.` terug: onderscheid maken zou iemand met een gestolen credential laten uitzoeken wat hij ermee kan.
+
+De **specifieke** reden staat in je eigen verzoeklog, onder **Account → Integraties → Verzoeklogboek**. Daar zit het antwoord.
+
+Een aanhoudend hoog `matched: 0` in je statusantwoorden wijst op een probleem met naammatching, en dezelfde cijfers komen in dat log terecht, dus je ziet het zonder iets te instrumenteren.
+
+<Related>
+- [Integratie-API: parties](/learn/api/integration/parties)
+- [Techniekniveaus](/learn/parties/tech-levels)
+- [Serverstatistieken rapporteren](/learn/servers/reporting)
+</Related>

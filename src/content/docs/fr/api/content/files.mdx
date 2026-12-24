@@ -1,0 +1,103 @@
+---
+title: "Fichiers"
+description: "Envoyer des fichiers via l'API : les deux formes de requête, les limites de taille et le rattachement à une release au moment de l'envoi."
+order: 40
+source:
+  - docs/api/public-content-api.md
+---
+
+```
+POST   /api/content/file        upload
+GET    /api/content/file/{id}   metadata + CDN URL
+PUT    /api/content/file/{id}   update title / description
+PATCH  /api/content/file/{id}   same as PUT
+DELETE /api/content/file/{id}   delete the object and its row
+```
+
+Les fichiers appartiennent toujours à l'utilisateur de la clé et vivent dans un espace de noms propre à chaque utilisateur.
+
+| Limite | Compte standard | Supporter et au-delà |
+| --- | --- | --- |
+| Par fichier | 20 Mo | 1 Go |
+| Fichiers par requête | 20 | 20 |
+
+C'est le même quota que pour l'envoi depuis le navigateur. Le mécanisme diffère : le navigateur présigne un envoi direct vers le stockage, alors que **l'API reçoit elle-même les octets**, si bien qu'aucun identifiant d'envoi n'est jamais distribué.
+
+## multipart/form-data
+
+Le cas normal. Toute partie fichier est prise en compte, quel que soit le nom du champ :
+
+```bash
+curl -X POST https://api.moddingcommunity.com/api/content/file \
+  -H "Authorization: Bearer $TMC_TOKEN" \
+  -F "file=@dist/mod.zip" \
+  -F "file=@dist/readme.txt"
+```
+
+Le multipart **répond toujours avec un tableau**, même pour un seul fichier :
+
+```json
+{
+  "data": [
+    {
+      "id": "…",
+      "key": "uploads/public/…/mod.zip",
+      "type": "FILE_ZIP",
+      "size": 1024,
+      "title": "mod.zip",
+      "description": null
+    }
+  ]
+}
+```
+
+Avec exactement une partie fichier, vous pouvez aussi envoyer les champs `title` et `description`. Avec plusieurs, chaque fichier garde son nom comme titre (les champs seraient ambigus) et vous les définissez ensuite avec `PUT /api/content/file/{id}`.
+
+## Octets bruts
+
+Le corps **est** le fichier. Le moins coûteux à appeler depuis un script shell :
+
+```bash
+curl -X POST "https://api.moddingcommunity.com/api/content/file?name=mod.zip" \
+  -H "Authorization: Bearer $TMC_TOKEN" \
+  -H "Content-Type: application/zip" \
+  --data-binary @dist/mod.zip
+```
+
+Le nom vient de l'en-tête `x-file-name` ou de `?name=` ; `?title=` et `?description=` sont facultatifs.
+
+Cette forme répond avec **un seul objet**, pas un tableau. Cette différence n'est pas une incohérence à contourner : c'est ce qui permet à l'appelant de savoir quelle forme il a utilisée.
+
+## Rattacher à une release
+
+Passez `releaseId` (en paramètre de requête dans les deux encodages, ou en champ de formulaire en multipart) pour rattacher l'envoi à une release dès sa création :
+
+```bash
+curl -X POST "https://api.moddingcommunity.com/api/content/file?releaseId=42" \
+  -H "Authorization: Bearer $TMC_TOKEN" -F "file=@dist/mod.zip"
+```
+
+<Callout type="warning" title="Rattacher à une release modifie l'élément parent">
+Une release appartient à un élément de contenu : il vous faut donc **l'accès en écriture à l'asset, au mod ou au serveur parent**, avoir créé la release ne suffit pas. L'accès est vérifié *avant* que quoi que ce soit n'atteigne le stockage.
+</Callout>
+
+L'autre solution est d'envoyer d'abord puis de référencer les ids depuis la relation release, ce qui convient mieux quand vous remplacez tout l'ensemble de fichiers d'une release :
+
+```bash
+curl -X PUT https://api.moddingcommunity.com/api/content/asset/10/releases \
+  -H "Authorization: Bearer $TMC_TOKEN" -H "Content-Type: application/json" \
+  -d '[{ "id": 5, "version": "1.0.1", "files": ["<file-id>"] }]'
+```
+
+## Lire un fichier
+
+`GET /api/content/file/{id}` renvoie la ligne avec une `url` construite à partir du CDN, `null` quand aucun CDN n'est configuré.
+
+## Stockage indisponible
+
+Un `503` signifie qu'aucun stockage d'objets n'est configuré sur ce déploiement. Le problème ne vient pas de votre requête.
+
+<Related>
+- [Releases et fichiers](/learn/content/relations/releases)
+- [Relations](/learn/api/content/relations)
+</Related>

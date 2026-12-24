@@ -1,0 +1,87 @@
+---
+title: "gs-inventory"
+description: "Um inventário completo como um documento que o servidor valida: contêineres em grade e em slots, pilhas, peso, equipamento e contêineres aninhados. Toda mutação é uma op, então o formato de rede, a pilha de desfazer e a recusa de um único movimento saem de uma só coisa."
+navTitle: "gs-inventory"
+order: 270
+badge: new
+keywords:
+  - "inventory"
+  - "bag"
+  - "grid"
+  - "stacks"
+  - "weight"
+  - "equipment"
+  - "containers"
+  - "drag and drop"
+source:
+  - dev02:godot/gs-inventory/README.md
+---
+
+`gs-inventory` é o que está na mochila do jogador agora: contêineres em grade e em slots, pilhas, peso, slots de equipamento e contêineres aninhados, alterados só por operações que o servidor pode recusar uma a uma.
+
+Requer `gs-core`. [gs-loadout](/learn/godot/addons/gs-loadout) e [gs-ui](/learn/godot/addons/gs-ui) são opcionais e nenhum é nomeado.
+
+## Toda mutação é uma op
+
+```gdscript
+inv.apply(GSInvOp.move(&"backpack", uid, &"belt", Vector2i(0, 0)))
+```
+
+Quatro coisas decorrem disso:
+
+- **A forma na rede.** O cliente envia uma op; o servidor responde sim ou não. Enviar *estado* obriga o servidor a comparar dois documentos para deduzir o que o jogador diz ter feito, e "este rifle se moveu" e "este rifle foi destruído e apareceu um idêntico" dão o mesmo diff.
+- **Desfazer.** Uma op nomeia o que fez, não a aparência do resultado.
+- **Recusa parcial.** Um movimento em dez pode ser recusado sem que os outros nove voltem.
+- **Predição.** O cliente aplica localmente, envia e reverte diante de um não.
+
+Um gerente preditivo (`authoritative = false`) guarda o que aplicou e não teve resposta, e três chamadas o reconciliam com o servidor:
+
+```gdscript
+inv.confirm(op_dict)                 # the server said yes
+var lost := inv.rollback(op_dict)    # the server said no: undo that op, and only that op
+inv.apply_authoritative(server_op)   # a change the server made: a purchase, a reward
+```
+
+Uma reversão volta para antes da op recusada e reaplica tudo o que foi previsto depois, para que a recusa não leve junto um movimento posterior que o servidor vai aceitar; o que não se aplica mais é retornado e informado por `dropped`. A op do próprio servidor entra **por baixo** das predições, porque o que ainda está em voo não foi processado. Um movimento mantém seu uid, então o cliente pode encadear a segunda op no uid que a primeira previu. `validate` pergunta tudo que `apply` vai descobrir, espaço incluído: um ADD num contêiner cheio é `CODE_QUOTA` antes de a loja cobrar, e `unlimited_actors` isenta de `ops_per_second` o ator sob o qual o servidor dá itens.
+
+<Callout type="warning" title="O mapa de ocupação é derivado, nunca armazenado">
+Uma grade com mapa de células e lista de itens pode vê-los discordar. `cells_of()` e `occupied_cells()` são calculados a partir das entradas a cada chamada.
+</Callout>
+
+## Dois problemas mais difíceis do que parecem
+
+**Mover algo uma célula para a esquerda.** Um item movido dentro do próprio contêiner colide consigo mesmo, e o contorno óbvio (remover e depois colocar) perde o item se colocar falhar. `fits(..., ignore_uid)` faz a pergunta pretendida.
+
+**Aninhamento.** Uma bolsa dentro de si mesma é um laço infinito em todo percurso (peso, guardar, desenhar, buscar), então o sintoma é travamento, não número errado. `can_nest()` sobe **a partir** do destino antes do movimento, porque um ciclo já existente não é achado por nada que precise percorrer a estrutura para procurá-lo.
+
+## Comportamentos que vale conhecer
+
+| A reclamação | O que o addon faz |
+| --- | --- |
+| "Criou uma segunda pilha de cinco ao lado da minha pilha de cinco" | Coletar completa primeiro as pilhas existentes. |
+| "Arrastei vinte para uma pilha com espaço para cinco e nada aconteceu" | Uma junção parcial move cinco e deixa quinze. |
+| "Meu rifle não cabe e claramente há espaço" | A rotação é testada em cada célula, não depois de uma passada inteira falha. |
+| "A ordem muda toda vez que abro" | `sort_custom` não é estável no Godot, então toda comparação desempata pelo id. |
+
+## O painel faz a mesma pergunta que o servidor fará
+
+`GSInvPanel` é uma grade feita em código, sem arte nem `Theme`, que usa o arrastar e soltar do próprio Godot em vez do do gs-ui, e funciona em projetos com qualquer um.
+
+`_can_drop_data` chama `manager.validate(op)`. Um painel com ideia própria do que cabe vai acabar discordando do servidor, e o jogador verá um movimento aceito no ecrã e desfeito uma ida e volta depois.
+
+Filtrar e ordenar são do cliente: o servidor é dono do inventário, e um filtro enviado ao servidor custa uma ida e volta por tecla.
+
+## Encontra o gs-loadout num ficheiro
+
+`GSInvLoadoutLink`, por duck typing. A divisão é real:
+
+- **gs-loadout**: o que possui e trouxe. Permanente, limitado, validado contra direitos antes da partida.
+- **gs-inventory**: o que está na sua bolsa agora. Muda a cada poucos segundos, tem forma, e o servidor precisa poder recusar um movimento.
+
+Nenhuma direção é automática: se o inventário de uma rodada merece ser guardado é decisão de design, não algo que um addon deva supor.
+
+<Related>
+- [gs-loadout](/learn/godot/addons/gs-loadout) · [gs-weapon](/learn/godot/addons/gs-weapon)
+- [gs-economy](/learn/godot/addons/gs-economy): a questão por rodada
+- [gs-ui](/learn/godot/addons/gs-ui): opcional e nunca nomeado
+</Related>

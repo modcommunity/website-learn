@@ -1,0 +1,114 @@
+---
+title: "gs-loadout"
+description: "Ce qu’un joueur emporte dans un match, sous forme d’un document borné d’ids qu’un serveur dédié valide face à un schéma et à des droits sans charger de contenu — plus des objets ramassables déterministes dans le monde."
+navTitle: "gs-loadout"
+order: 260
+keywords:
+  - "loadout"
+  - "inventory"
+  - "items"
+  - "slots"
+  - "classes"
+  - "entitlements"
+  - "unlocks"
+  - "pickups"
+  - "budget"
+source:
+  - dev02:godot/gs-loadout/README.md
+  - dev02:godot/gs-loadout/CLAUDE.md
+  - dev02:godot/gs-loadout/docs/design.md
+---
+
+Un loadout est une correspondance d’ids d’emplacement vers des ids d’objet. Rien d’autre — ni scènes, ni maillages, ni ressources d’arme. Un serveur en reçoit un d’un client non fiable, le vérifie face à un `GSLoadoutSchema` et un `GSLoadoutEntitlements`, et le transmet au jeu, **sur une machine qui n’a peut-être aucun contenu installé**.
+
+Nécessite `gs-core`.
+
+```gdscript
+var res := await loadouts.active_for(user_key)
+for entry in loadouts.resolve(res.value):
+    arsenal.give(weapon_for(entry["item"]), entry["arsenal_slot"])
+
+var published := await loadouts.publish(user_key, submitted)
+if not published.ok:
+    GSLog.warn("game", "loadout refused: %s" % published.error)
+```
+
+Le même compromis que [`gs-user-avatar`](/learn/godot/addons/gs-user-avatar), pour la même raison.
+
+## Deux modes de défaillance autour desquels il est construit
+
+**Tout le monde possède tout.** `GSLoadoutEntitlements` démarre vide et `entitlement_source` n’est pas défini au départ : un serveur non branché n’autorise que les objets marqués `free`. C’est bruyant et corrigé en une minute. L’autre valeur par défaut — tout accorder — est silencieuse, et donne un jeu où chaque déblocage est gratuit.
+
+**Un changement de schéma met des joueurs dehors.** Retirer un objet ou ajouter un emplacement obligatoire rend invalide chaque loadout enregistré. `conform` répare à la **sortie** d’un magasin, si bien qu’un joueur absent depuis un mois reçoit une arme légèrement différente au lieu d’une erreur. `validate` refuse à l’**entrée** depuis un client, car un client capable de faire réparer le serveur jusqu’à un loadout légal peut mettre n’importe quoi n’importe où.
+
+## Où un jeu se branche
+
+<Params>
+  <Param name="GSItem">
+    Une chose qu’un joueur peut prendre : type, emplacements, étiquettes, coût, poids, droit.
+  </Param>
+  <Param name="GSItemCatalogue + resolver" type="Callable">
+    Chaque objet par id, plus le résolveur **facultatif, côté client**, qui le transforme en ressource. Un serveur ne l’appelle jamais. Un objet livré porte un `content_id`, et `ensure_content()` télécharge via `GSContent` les packs où résident les objets du catalogue — appelé par un **client**, car un serveur qui répond oui ou non n’a besoin que des ids, et un téléchargement sur le chemin de connexion ne déciderait rien qu’il ne puisse déjà décider.
+  </Param>
+  <Param name="GSLoadoutSlot">
+    Une position et ce qui y entre : types, étiquettes requises, étiquettes interdites.
+  </Param>
+  <Param name="GSLoadoutSchema">
+    Les emplacements, le catalogue et les budgets de points et de poids — les règles d’équipement d’un mode de jeu dans une seule ressource.
+  </Param>
+  <Param name="GSLoadoutEntitlements + GSLoadoutManager.entitlement_source">
+    Ce qu’un joueur peut prendre, et d’où cela vient.
+  </Param>
+  <Param name="Sous-classe de GSLoadoutStore">
+    `_fetch`, `_store`, `_remove`, `_open`, `_close`, `_writable`, `_store_name`. La mémoire et le JSON local sont fournis.
+  </Param>
+  <Param name="GSLoadoutValidator">
+    `validate` pour la frontière de confiance, `conform` pour la sortie d’un magasin.
+  </Param>
+  <Param name="GSPickup / GSPickupField">
+    Des choses au sol. `wants_fn` et `tags_fn` décident qui peut prendre quoi.
+  </Param>
+  <Param name="Signaux">
+    `loadouts_changed`, `loadout_refused`, `loadout_conformed`, `rules_changed`, `taken`, `collected`, `respawned`.
+  </Param>
+</Params>
+
+## Les règles d’un propriétaire de serveur (API 2)
+
+Le schéma est la conception du jeu et les droits sont ce qu’un joueur a débloqué ; les deux sont figés à la sortie du jeu. Ce que le propriétaire d’un *serveur* a décidé ce soir est une troisième chose, et `GSLoadoutRules` la détient, de sorte qu’un changement de cvar ne reconstruit jamais le schéma ni ne réadapte chaque loadout enregistré. Donnez-le à `manager.rules` (ou `set_rules()`, qui émet `rules_changed`) :
+
+```gdscript
+# Snipers only: the primary is any scoped weapon, everything else as usual.
+manager.rules = GSLoadoutRules.parse(true, "primary=tag:scoped", "").value
+```
+
+Le texte est la grammaire des trois cvars, que `GSLoadoutCommand` enregistre pour vous :
+
+```
+mp_loadout_allow "primary=rifle,carbine secondary=pistol"   # items by id
+mp_loadout_allow "*=-tag:explosive"                         # a leading - forbids; * is every slot
+mp_loadout_fixed "primary=marksman thrown=none"             # the server fills these; none keeps a slot empty
+mp_loadout_menu 0                                           # nobody chooses: defaults and fixed only
+```
+
+Les entrées sont séparées par des espaces et n’utilisent jamais de points-virgules, car une console serveur y découpe les lignes. `parse` échoue en nommant l’entrée qu’il ne sait pas lire, et l’appelant garde les règles qu’il avait : une coquille ne doit pas tout débloquer. Les cvars refusent aussi une telle valeur à la console, au lieu de la garder et de faire échouer chaque changement ultérieur.
+
+Les règles sont appliquées en copie à la sortie de `active_for`, refusées dans `publish` et passées comme argument facultatif `rules` de `GSLoadoutValidator.validate` / `conform`. `manager.offer_for(user_key)` est ce qu’un écran de loadout liste : par emplacement, les choix que ce joueur peut faire sous les règles de ce soir, en ids, noms et nombres uniquement (un serveur dédié peut n’avoir aucun visuel).
+
+`GSLoadoutCommand` est la moitié serveur du menu B. Un client envoie `/loadout`, le serveur répond par un avis `loadout_menu` portant cette offre, et le choix envoie `/loadout primary=rifle secondary=pistol`, qui passe par `publish` : un client hostile tapant la ligne obtient exactement ce que l’écran l’aurait laissé choisir. Il ne nomme aucune classe gs-server : l’hôte n’a besoin que d’`add_command` et `add_cvar`. Un mode qui distribue lui-même les armes (gun game, réserve d’armes) définit `closed_fn` pour que l’offre dise que le menu est fermé et qu’un choix soit refusé avec les mêmes mots, sans toucher aux règles du propriétaire.
+
+Le `digest()` d’un loadout est une empreinte sur laquelle deux processus doivent s’accorder ; `filled_slots()`, `to_list()` des droits et `ids()` du catalogue sortent donc en ordre textuel. `Array.sort()` sur des StringName trie selon l’endroit où chacun a été interné, ce qui différait entre processus.
+
+## Les objets ramassables ne sont pas des `Area3D`
+
+Les minuteries de réapparition comptent des **ticks**, pas des secondes, et la portée est un test de distance plutôt qu’un chevauchement physique. Les deux parce qu’un client prédit le ramassage et que le serveur le rejoue : un callback de zone se déclenche à la frame où le serveur physique y arrive, qui n’est pas la même sur deux machines.
+
+<Callout type="warning" title="Une publication ajoute sauf si elle remplace">
+Un joueur sans rien d’enregistré reçoit un loadout par défaut synthétisé. Si la publication en ajoute un *second* au lieu de le remplacer, alors sur un schéma plafonné à un, la seule publication qu’il ferait jamais est refusée.
+</Callout>
+
+<Related>
+- [`gs-weapon`](/learn/godot/addons/gs-weapon) — ce que deviennent la plupart des objets de loadout ; son `GSWeaponLoadoutBridge` remet un loadout à un arsenal
+- [`gs-user-avatar`](/learn/godot/addons/gs-user-avatar)
+- [`gs-match`](/learn/godot/addons/gs-match)
+</Related>

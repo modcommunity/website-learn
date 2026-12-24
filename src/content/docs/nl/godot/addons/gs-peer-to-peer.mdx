@@ -1,0 +1,91 @@
+---
+title: "gs-peer-to-peer"
+description: "Sessies die spelers voor elkaar hosten: deelnamecodes, gereedstatus, een hostverkiezing die een zuivere functie van de ledenlijst is, en een eerlijk verhaal over wat NAT niet voor je doet."
+navTitle: "gs-peer-to-peer"
+order: 170
+badge: new
+keywords:
+  - "peer to peer"
+  - "p2p"
+  - "webrtc"
+  - "lobby"
+  - "join code"
+  - "host migration"
+  - "nat"
+  - "relay"
+  - "signalling"
+source:
+  - dev02:godot/gs-peer-to-peer/README.md
+---
+
+`gs-peer-to-peer` is voor games die op een door een van de spelers gehoste sessie worden gespeeld in plaats van op een dedicated server: deelnamecodes, lidmaatschap, gereedstatus en hostmigratie.
+
+Vereist `gs-core`. WebRTC is optioneel en wordt gebruikt zonder het te noemen.
+
+## Het is een lobbyprobleem voordat het een transportprobleem is
+
+De transporthelft is een dozijn aanroepen naar een enginemodule. Wat misgaat zit in de lobby: twee mensen op dezelfde plek, een code die al gebruikt is, een host die vertrekt zonder dat men het eens is wie overneemt, twee peers die allebei denken de host te zijn. Niets daarvan heeft met een socket te maken, daarom houdt `GSP2PLobby` geen verbinding vast en wordt alles gedekt door een headless suite.
+
+## Gebruik
+
+```gdscript
+var p2p := GSP2PSession.new()
+p2p.config = my_config
+p2p.signaller = GSP2PSignallerHttp.new(url, my_id, http)
+add_child(p2p)
+p2p.setup()
+
+var code = (await p2p.host("Ada")).value   # show this to a friend
+await p2p.join("K7M4PX", "Bob")            # or type theirs
+```
+
+`host()` en `join()` wachten op de signaller, dus zijn het coroutines die met await moeten worden aangeroepen: een HTTP-signaller antwoordt een frame later, en een aanroep zonder await is een scriptfout die de sessie inactief laat. De loopback-signaller antwoordt meteen, daarom liet alleen de HTTP-variant dit ooit zien.
+
+`GSP2PSignaller` is vier werkwoorden. Er zit een loopbackvariant bij voor suites en split screen, en een HTTP-variant voor alles met een URL en vier routes; een backbone, een lobbydienst of een WebSocket die de game al heeft zijn allemaal subklassen.
+
+## De hostverkiezing is een zuivere functie
+
+```gdscript
+lobby.elect_host()     # stable first, then longest here, then lowest id
+```
+
+Elke peer berekent haar uit een ledenlijst die iedereen heeft. Een verkiezing die *overeenstemming* vereist, heeft een ronde berichten nodig, en het moment waarop een host verdwijnt is precies het moment waarop berichten niet aankomen.
+
+De beslissing bij gelijke stand is totaal en deterministisch, want twee peers die anders kiezen geven een gesplitste sessie die geen van beide opmerkt. Langst aanwezig in plaats van laagste latentie: iedereen meet latentie anders, en een waarde waarover twee peers het oneens zijn kan twee hosts kiezen.
+
+## Drie dingen die het niet verbergt
+
+<Params>
+  <Param name="Peer-to-peer heeft een server nodig om te starten">
+    Twee machines achter twee routers kunnen elkaar niet vinden zonder iets dat beide kunnen bereiken. Wat P2P wegneemt is de server die het *gameverkeer* draagt, het dure deel; het rendez-vous is een paar kilobyte, eenmalig.
+  </Param>
+  <Param name="Zonder relay kunnen sommige paren geen verbinding maken">
+    Tussen de vijf en vijftien procent: symmetrische NAT aan beide kanten, carrier-grade NAT, sommige bedrijfs- en mobiele netwerken. `relay_servers` is standaard leeg omdat een relay bandbreedte kost en niemand dat voor je kan kiezen; zonder ingestelde relay falen die paren snel en met naam, want met "we konden geen route naar die speler vinden" kan iemand iets doen en met een draaiend icoon niet.
+  </Param>
+  <Param name="Een host is een speler en kan valsspelen">
+    `GSP2PConfig.Trust` maakt er een keuze van: host-autoritatief (goed voor co-op onder vrienden), geverifieerd (betrapt een slordige host, geen vastberaden) of sandboxed, waarbij niets de sessie verlaat: geen records, geen statistieken, geen ranglijst. Een host die kan valsspelen en een ranglijst zijn geen twee functies, maar één exploit.
+  </Param>
+</Params>
+
+<Callout type="warning" title="Het transport wordt nooit bij naam genoemd">
+Godots WebRTC wordt native als optionele GDExtension geleverd en zit ingebouwd in de webexport. Op een desktopbuild zonder ontbreken alle WebRTC-klassen, en een script dat de identifier noemt compileert niet en trekt elk script mee dat ernaar verwijst.
+
+Alles gaat daarom via `ClassDB.instantiate` met een string, en een build zonder WebRTC parseert nog, draait nog en zegt welke van de twee redenen het is:
+
+```gdscript
+if not GSP2PSession.available():
+    push_warning(GSP2PSession.unavailable_reason())
+```
+</Callout>
+
+## Het alfabet van de deelnamecodes
+
+`23456789ABCDEFGHJKLMNPQRSTUVWXYZ`: geen 0, O, 1, I of l. Een speler die een code voorleest en een ander die iets anders intikt is de meest voorkomende supportvraag bij elke game met een deelnamecode. Zes tekens is ongeveer een miljard codes.
+
+Een code wordt op **vorm** gecontroleerd voordat er iets wordt opgezocht, wat zowel een beter antwoord op een typfout is als geen manier om te ontdekken welke sessies bestaan.
+
+<Related>
+- [gs-net](/learn/godot/addons/gs-net) — de dedicated-serverhelft
+- [gs-server](/learn/godot/addons/gs-server) · [gs-browser](/learn/godot/addons/gs-browser)
+- [gs-leaderboard](/learn/godot/addons/gs-leaderboard) — waarom een sandboxsessie niets rapporteert
+</Related>

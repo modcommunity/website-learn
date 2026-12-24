@@ -1,0 +1,173 @@
+---
+title: gs-matchmaking
+description: "Qui joue contre qui — des classements Glicko-2 par file, des playlists dont les tolérances commencent strictes et s’élargissent avec l’attente, des groupes placés en entier, des camps équilibrés, une étape d’acceptation qui conserve la place de chacun, et des classements calculés par le site."
+navTitle: gs-matchmaking
+order: 196
+badge: new
+keywords:
+  - "matchmaking"
+  - "matchmaker"
+  - "queue"
+  - "playlist"
+  - "skill rating"
+  - "mmr"
+  - "elo"
+  - "glicko"
+  - "glicko-2"
+  - "ranked"
+  - "team balance"
+source:
+  - dev02:godot/gs-matchmaking/README.md
+  - dev02:godot/gs-matchmaking/CLAUDE.md
+  - dev02:godot/gs-matchmaking/docs/design.md
+  - dev02:godot/gs-matchmaking/docs/backbone-contract.md
+  - ../website-city/docs/api/integration-api.md
+---
+
+Le [matchmaking](/learn/parties/matchmaking) du site trouve un **serveur** pour un
+groupe. Il ne contient aucune file de joueurs, et n’avait aucun classement de
+compétence avant que ses routes de classement soient ajoutées pour cet addon :
+`gs-matchmaking` est donc toute la moitié « file de joueurs » : qui joue contre
+qui, sur quel serveur, et comment le résultat déplace le classement de chacun.
+
+Nécessite `gs-core`. [gs-party](/learn/godot/addons/gs-party) n’est pas une
+dépendance — un groupe est simplement un ticket portant plusieurs ids — et le
+client backbone de gs-auth est atteint par duck typing.
+
+```gdscript
+var fives := GSMmPlaylist.of(&"ranked5", 2, 5)     # two sides of five
+fives.max_party_size = 3                             # no full five-stacks against strangers
+
+var mm := GSMatchmaker.new()
+mm.playlists = [GSMmPlaylist.of(&"duel", 2, 1), fives]
+mm.allocator = my_servers                            # anything with allocate(match)
+add_child(mm)
+
+mm.enqueue("t-81", &"ranked5", PackedStringArray(["ada", "bo"]),
+        [{"eu": 31, "na": 110}, {"eu": 44}], party_id)
+mm.match_found.connect(func(m, deadline): show_accept_prompt(m, deadline))
+mm.match_ready.connect(func(m): send_everyone_to(m.allocation["address"]))
+```
+
+`GSMatchmaker` ne détient aucun socket ; il peut donc tourner dans un serveur de
+lobby, un processus central ou tout ce qui peut entendre des clients.
+
+## Classements : Glicko-2, par file
+
+Un seul nombre affirme qu’un nouveau venu et un vétéran de mille parties qui ont
+ce nombre sont le même joueur. Glicko-2 en garde trois — un **classement**, un
+**écart** (notre degré de certitude) et une **volatilité** — et l’écart diminue à
+chaque partie et regrandit avec l’absence : les nouveaux et les revenants bougent
+vite, les habitués lentement.
+
+- **L’algorithme publié, étape par étape**, vérifié contre l’exemple traité dans
+  l’article de Glickman, à 0,001 près des valeurs exactes (l’article les imprime à
+  partir d’intermédiaires arrondis).
+- **Un classement appartient à une file.** Le niveau à deux contre deux et dans un
+  chacun pour soi à douze sont deux faits différents.
+- **Un tableau affiche le classement moins deux écarts**
+  (`GSMmRating.conservative()`), pour que deux victoires chanceuses n’en prennent
+  pas la tête.
+- **En équipe, c’est l’adversaire qu’on décale, pas le joueur.** Chaque joueur est
+  évalué contre `other_mean - (own_mean - player)` : tous ceux d’un camp voient
+  l’attente prédite par les deux moyennes et bougent selon leur propre écart. Un
+  2000 dans un camp de 1000 perd environ 6 points sur une défaite attendue, et non
+  les 20 naïfs.
+- **Un joueur qui quitte est compté comme perdant**, entièrement. Sinon, quitter
+  une partie perdante serait gratuit. Un joueur présent moins d’un quart de la
+  partie n’est pas classé du tout.
+
+## La file s’élargit avec l’attente
+
+<Params>
+  <Param name="Le ticket le plus ancien d’abord">
+    Chaque passe construit un match autour de celui qui attend depuis le plus
+    longtemps — le seul ordre qui n’affame personne. Sa fenêtre de niveau
+    (`skill_window`, `skill_window_growth`, `skill_window_max`) et son plancher de
+    qualité (`min_quality`, `min_quality_decay`) sont les versions assouplies.
+  </Param>
+  <Param name="La latence propre à chaque ticket">
+    Un candidat est jugé à **son propre** plafond de latence (`max_latency_ms`,
+    qui monte jusqu’à `max_latency_cap_ms`). Une longue attente fait accepter un
+    moins bon match à celui qui attend ; elle n’impose pas quatre-vingts
+    millisecondes de plus à un nouveau venu.
+  </Param>
+  <Param name="Les groupes ne sont jamais séparés">
+    Un groupe est un ticket. Sa latence vers une région est celle de son moins bon
+    membre, et son classement de matchmaking penche de la moyenne vers son
+    meilleur joueur (`party_skill_blend`, `premade_bonus`), car un joueur fort
+    porte les autres.
+  </Param>
+  <Param name="Des camps équilibrés">
+    `GSMmBalance` essaie toutes les répartitions en deux camps jusqu’à seize
+    tickets, puis glouton avec échanges au-delà, en déplaçant toujours des groupes
+    entiers. Déterministe.
+  </Param>
+  <Param name="L’étape d’acceptation">
+    Un refus ou un délai dépassé ne met en pause que la personne responsable
+    (`decline_cooldown_sec`) et retire son ticket — le groupe entier, puisque
+    remettre les autres en file le séparerait. **Tous les autres retournent dans la
+    file à l’heure de leur première inscription.** Un match sans serveur libre
+    tombe à l’eau sans que personne soit mis en pause.
+  </Param>
+</Params>
+
+## C’est le site qui classe
+
+Les classements décident contre qui d’autres personnes devront jouer ; sur TMC,
+**c’est donc le site qui les calcule, pas le serveur de jeu**. `GSMmBackbone`
+envoie aux [routes de classement de compétence](/learn/api/integration/ratings) le
+*résultat* — camps, places, participation, abandons — et enregistre les
+classements qui reviennent :
+
+```gdscript
+var bb := GSMmBackbone.new()
+bb.client = backbone     # gs-auth's GSBackboneClient: get_integration / post_integration
+bb.store = mm.store
+await bb.define(mm.playlists, mm.config)               # POST rating/define, once at boot
+await bb.submit(&"ranked5", match_id, sides, placements)  # POST rating/submit, per match
+```
+
+L’algorithme est volontairement dupliqué dans le site, comme la règle de fusion de
+gs-stats, et les deux moitiés testent les deux mêmes chiffres. Sans ces routes —
+et en permanence pour un serveur auto-hébergé — le matchmaker classe en local dans
+`user://matchmaking/ratings.json`.
+
+<Callout type="warning" title="Les classements viennent du stockage, jamais d’un client">
+`enqueue` reçoit des ids de joueurs, pas des classements. Un client qui pourrait
+envoyer son propre classement pourrait en envoyer n’importe lequel. Pour la même
+raison, l’id de joueur envoyé au site est un pseudonyme propre à la portée : un id
+de la forme `backbone:…` est refusé avant de quitter le serveur.
+</Callout>
+
+<Callout type="warning" title="Un résultat que le site refuserait serait perdu, il est donc refusé ici">
+Un corps que le site rejette revient en `400`, et un `400` n’est pas réessayé — le
+match est simplement perdu. `GSMmPlaylist.validate()` applique donc la règle d’id
+du site (1 à 64 caractères parmi `A-Za-z0-9._:-`, commençant par un
+alphanumérique) avant qu’un match soit joué dans cette file, et `submit` vérifie
+les bornes du site (2 à 64 camps, une place par camp, aucun joueur en double, au
+plus 128 joueurs) et échoue en donnant la raison. `define` envoie les files par 25
+et `refresh` lit 100 joueurs à la fois, car un de trop fait refuser toute la
+requête.
+</Callout>
+
+<Callout type="info" title="Le site classe selon les règles que vous fixez">
+`define(playlists, config)` envoie pour chaque file τ, la période d’inactivité, le plancher de participation et la défaite en cas d’abandon (`tau`, `ratingPeriodDays`, `minParticipation`, `leaverTakesLoss`), et refuse avant envoi une `GSMatchmakingConfig` hors des bornes du site — une file classée est donc évaluée par une même règle hors ligne et en ligne. Un site antérieur à ce changement ignore ces quatre clés.
+</Callout>
+
+Un résultat pour une file dont le site n’a jamais entendu parler — son `404` « No playlist » — redéclare cette seule file et soumet le résultat une fois de plus. Un résultat que le site refuse pour sa forme n’est **pas conservé** : `flush` l’abandonne avec un avertissement, le compte dans `refused` et continue, afin qu’un mauvais résultat ne reste pas en tête de file à bloquer tous les suivants. Un identifiant ou une route manquants arrêtent toujours la vidange et conservent tout.
+
+<Callout type="info" title="Pas encore là">
+Le remplissage d’un match en cours, les matchs en sous-effectif après une longue
+attente, les files par rôle et un orchestrateur qui démarre des serveurs à la
+demande. `allocator` est une seule méthode ; `GSMmAllocatorList` est la liste de
+serveurs fixe d’un petit déploiement.
+</Callout>
+
+<Related>
+- [Le matchmaking sur le site](/learn/parties/matchmaking)
+- [API d’intégration : classements](/learn/api/integration/ratings)
+- [`gs-party`](/learn/godot/addons/gs-party)
+- [`gs-stats`](/learn/godot/addons/gs-stats)
+- [`gs-leaderboard`](/learn/godot/addons/gs-leaderboard)
+</Related>

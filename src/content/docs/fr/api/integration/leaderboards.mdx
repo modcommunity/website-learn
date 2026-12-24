@@ -1,0 +1,185 @@
+---
+title: "Classements"
+description: "Déclarer les tableaux propres au jeu, y inscrire des entrées et relire une page pour un HUD dans le client — et pourquoi un tableau est une clé et une portée plutôt qu’un ensemble fixe de colonnes."
+order: 30
+keywords:
+  - "ranking"
+  - "highscore"
+  - "high score"
+  - "scoreboard"
+  - "records"
+  - "timer"
+  - "surf"
+  - "bhop"
+source:
+  - docs/api/integration-api.md
+  - src/app/api/integration/v1/leaderboard
+---
+
+Un classement est ici **celui du jeu**, pas le nôtre : vous le déclarez, vous inscrivez ses entrées, et nous le conservons et le classons. Les records de carte d’un chrono de surf, les meilleurs tireurs d’un deathmatch, les temps au tour d’un jeu de course.
+
+Rien dans aucun corps ne nomme une application ni un serveur. **Le jeton décide de quels tableaux il s’agit** — un identifiant limité à autre chose qu’une application ou l’un de ses serveurs est refusé, car des « classements pour un article » n’existent pas et une surface plus large reste une surface plus large.
+
+La déclaration et l’inscription acceptent `POST` et `PUT` ; la lecture se fait en `GET` uniquement, et un mauvais verbe donne `405` avec un en-tête `Allow`. Un identifiant lié ni à une application ni à l’un de ses serveurs donne `400`, et un identifiant dont l’application ou le serveur a été supprimé donne `404`.
+
+## Déclarer un tableau
+
+<Endpoint method="POST" path="/api/integration/v1/leaderboard/define" auth="Integration" scope="LEADERBOARD_WRITE">
+Déclarer les tableaux du jeu. Idempotent : envoyez tout le tableau au démarrage et seuls ceux qui changent bougent.
+</Endpoint>
+
+```json
+{
+  "boards": [
+    {
+      "key": "fastest",
+      "scope": { "map": "surf_beginner", "track": "0", "style": "normal" },
+      "name": "Fastest time",
+      "kind": "TIME",
+      "decimals": 3,
+      "unit": ""
+    }
+  ],
+  "ts": 1735689600,
+  "nonce": "…"
+}
+```
+
+```json
+{ "ok": true, "created": 1, "updated": 0 }
+```
+
+`boards` contient de 1 à 25 entrées. Par tableau, `key` ainsi que chaque nom et valeur de portée sont des identifiants de 64 caractères au plus (lettres, chiffres, point, tiret bas, deux-points, trait d’union, commençant par une lettre ou un chiffre), `name` fait de 1 à 120 caractères, `description` au plus 500, `decimals` de 0 à 6 (3 par défaut), `unit` au plus 16 caractères, `kind` vaut `TIME` par défaut et `visible` `true`. Un tableau refusé par l’appel est listé sous forme de texte dans `refused` et les autres s’appliquent quand même ; `refused` est omis lorsqu’il est vide.
+
+### Un tableau est une clé **et** une portée
+
+La portée est une **table associative**, pas un ensemble fixe de colonnes. Un chrono de surf distingue par carte, piste et style ; un deathmatch par carte et mode ; un jeu 2D par rien du tout. Des colonnes fixes obligeraient chaque consommateur à porter un champ `track` que la plupart des jeux laissent à zéro, et un jeu avec une quatrième dimension n’aurait nulle part où la mettre.
+
+Au plus **huit dimensions**, toutes des identifiants.
+
+<Callout type="warning" title="La portée est mise sous forme canonique côté serveur, et triée">
+L’ordre des clés d’un objet JSON n’est pas un contrat : sinon `{map, style}` et `{style, map}` seraient deux tableaux contenant chacun la moitié des entrées, sans rien nulle part pour le signaler.
+
+Cela signifie aussi qu’un appelant ne peut pas adresser un tableau en forgeant sa clé.
+</Callout>
+
+### `kind` ne concerne que le tri
+
+Il y en a quatre, car le tri est la seule chose qui diffère :
+
+| Type | Tri |
+| --- | --- |
+| `TIME` | Plus bas est meilleur |
+| `PENALTY` | Plus bas est meilleur |
+| `SCORE` | Plus haut est meilleur |
+| `POINTS` | Plus haut est meilleur |
+
+### Plafonds
+
+**25 tableaux par requête, 2000 par propriétaire.** Au-delà du second, `define` refuse et le dit dans `refused[]` au lieu de grossir.
+
+Ce plafond existe pour un bogue précis : un rapporteur qui délimite un tableau par *id de joueur* crée un tableau par joueur, et chaque requête prise isolément paraît parfaitement raisonnable.
+
+## Inscrire des entrées
+
+<Endpoint method="POST" path="/api/integration/v1/leaderboard/submit" auth="Integration" scope="LEADERBOARD_WRITE">
+Inscrire jusqu’à cinquante entrées — sinon, vingt joueurs finissant une manche feraient vingt POST vers un seul point de terminaison.
+</Endpoint>
+
+```json
+{
+  "entries": [
+    {
+      "board": "fastest",
+      "scope": { "map": "surf_beginner", "track": "0", "style": "normal" },
+      "player": "srv-scoped-pseudonym",
+      "name": "Christian",
+      "value": 42.517,
+      "setAt": 1735689600,
+      "meta": { "splits": { "1": 12.4 }, "jumps": 212, "sync": 0.91 }
+    }
+  ],
+  "overwrite": false,
+  "ts": 1735689600,
+  "nonce": "…"
+}
+```
+
+```json
+{ "ok": true, "accepted": 3, "improved": 1, "unchanged": 2 }
+```
+
+Par entrée, `player` est la clé propre du serveur (jusqu’à 64 caractères : lettres, chiffres, point, tiret bas, deux-points et trait d’union), `name` fait de 1 à 64 caractères, `value` est un nombre fini d’au plus 10^12 en valeur absolue, et `setAt` une date facultative en secondes Unix. Une entrée qui ne peut pas être inscrite (tableau non déclaré, valeur incohérente avec le type du tableau) est listée dans `refused` et le reste du lot s’applique quand même.
+
+**Seule une amélioration est écrite**, sauf si `overwrite` est activé. « Garder le meilleur » est ce que signifie un classement, et un rapporteur qui enverrait chaque tentative remplacerait sinon le record par le dernier échec. `overwrite` sert à un tableau dont la valeur est un total cumulé — points, temps de jeu —, où le chiffre le plus récent *est* le bon.
+
+Un résultat qui n’a pas battu le record du joueur est **accepté et compté dans `unchanged`**, pas refusé. La plupart des résultats sont moins bons que le record, et un rapporteur qui les envoie se comporte correctement.
+
+<Callout type="warning" title="Le tableau doit déjà exister">
+Une entrée pour un tableau inconnu est refusée plutôt que de le créer. Un tableau né d’un envoi n’a ni nom, ni tri, ni unité : il s’affiche comme une liste de nombres sans étiquette, triée à l’envers, et personne ne peut dire si c’est le fait du jeu ou le nôtre.
+</Callout>
+
+`meta` est plafonné à **2 Ko une fois sérialisé**, car la taille d’un objet imbriqué n’est pas son nombre de clés. L’omettre laisse ce qui était là ; envoyer un `null` explicite l’efface.
+
+Un tableau contient **10 000 entrées** et élague la **pire**, pas la plus ancienne : un classement est un ordre, et élaguer par ancienneté finirait par supprimer le record lui-même.
+
+<Callout type="info" title="Un tableau TIME refuse une valeur négative">
+Il trie par ordre croissant : −1 passe devant toute course réelle et ne peut jamais être battu, et un seul envoi mal formé occupe définitivement le haut du tableau.
+
+Les tableaux `SCORE` et `PENALTY` contiennent légitimement des valeurs négatives, et c’est pourquoi cela dépend du tableau et non du champ.
+</Callout>
+
+## `player` n’est jamais un compte du site
+
+C’est ce que le serveur rapporteur utilise pour désigner « ce joueur sur ce serveur ». Le socle de jeu remet à un serveur un **id pseudonyme par portée** précisément pour que les exploitants ne puissent pas recouper leurs joueurs d’un serveur à l’autre, et un classement stockant un id global déferait cela pour chaque jeu qui l’adopterait. Voir [Avatars](/learn/api/integration/avatars#la-clé-du-joueur) pour la dérivation de cette clé.
+
+Il n’existe volontairement **aucun champ pour relier un score à un compte du site**. Un serveur qui affirme « ce joueur est ce membre » peut mettre le nom de n’importe qui sur n’importe quel score ; la seule manière fiable est que le *joueur* prouve le lien. Tant que cela ne fonctionne pas de bout en bout, ces tableaux sont pseudonymes et un nom affiché n’est qu’un nom affiché.
+
+## Relire un tableau
+
+<Endpoint method="GET" path="/api/integration/v1/leaderboard/board" auth="Integration" scope="LEADERBOARD_READ">
+Une page d’un tableau propre à l’identifiant, pour un HUD dans le client.
+</Endpoint>
+
+```
+GET /api/integration/v1/leaderboard/board
+      ?board=fastest
+      &scope=map%3Dsurf_beginner%3Bstyle%3Dnormal%3Btrack%3D0
+      &offset=0&limit=25
+      &player=srv-scoped-pseudonym
+```
+
+`scope` est la chaîne canonique `k=v;k=v`, car une chaîne de requête ne peut pas porter un objet — et elle est tout de même retriée côté serveur, de sorte qu’un appelant qui écrit les segments dans le désordre atteint quand même le tableau voulu.
+
+`board` est requis, `scope` désigne par défaut le tableau sans dimensions, `offset` va de 0 à 100 000 (0 par défaut) et `limit` de 1 à 100 (25 par défaut). `player` est facultatif et, lorsqu’il a une entrée, remplit `self` ; sinon `self` vaut `null`. Un tableau jamais déclaré donne `404` avec `No such leaderboard.`
+
+```json
+{
+  "ok": true,
+  "board": {
+    "key": "fastest",
+    "scope": "map=surf_beginner;style=normal;track=0",
+    "name": "Fastest time",
+    "kind": "TIME",
+    "decimals": 3,
+    "unit": "",
+    "entries": 412
+  },
+  "rows": [
+    { "rank": 1, "player": "…", "name": "…", "value": 38.204, "setAt": 1735689600, "meta": null }
+  ],
+  "self": { "rank": 37, "player": "…", "name": "…", "value": 42.517, "setAt": 1735689600, "meta": {} }
+}
+```
+
+**Les rangs sont dérivés du tri, pas stockés.** Un rang stocké est faux dès que quelqu’un d’autre marque, et le garder juste impose de réécrire chaque ligne à chaque envoi. `self.rank` est le nombre d’entrées *strictement* meilleures plus un : une égalité est donc partagée au lieu de faire descendre quelqu’un.
+
+<Callout type="warning" title="Rapportez honnêtement">
+Tout ce qui est inscrit ici alimente des classements publics : un rapporteur qui ment manipule la plateforme. La même frontière de confiance — et les mêmes conséquences — que [le rapport des statistiques d’un serveur](/learn/servers/reporting).
+</Callout>
+
+<Related>
+- [Statistiques](/learn/api/integration/stats) — une statistique est le fait ; un tableau en est une vue
+- [API d’intégration](/learn/api/integration)
+- [Limites de débit](/learn/api/rate-limits#intégrations)
+</Related>

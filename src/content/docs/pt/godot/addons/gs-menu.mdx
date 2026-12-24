@@ -1,0 +1,129 @@
+---
+title: gs-menu
+description: "O menu do Escape como dados — uma barra lateral de páginas sobre valores do gs-settings sem botão Aplicar, configurações padrão que todos os jogos partilham, uma tabela de teclas, um ecrã de ajuda, temas, um editor de layout do HUD, uma sobreposição de conexão e o placar no Tab."
+navTitle: gs-menu
+order: 432
+badge: new
+keywords:
+  - "menu"
+  - "escape menu"
+  - "pause menu"
+  - "settings screen"
+  - "key bindings"
+  - "rebind"
+  - "scoreboard"
+  - "tab"
+  - "theme"
+  - "help"
+  - "net_stat"
+source:
+  - dev02:godot/gs-menu/README.md
+  - dev02:godot/gs-menu/CLAUDE.md
+---
+**O que é.** O menu que todo jogo GameSpice abre com Escape: uma barra lateral de páginas (Geral, Vídeo, Áudio, Controlos, Avançado e as que seu jogo adicionar), um botão Retomar, Ajuda e Sair. Cada chave, controlo deslizante e lista suspensa é uma visão de um valor do [gs-settings](/learn/godot/addons/gs-settings), então mostra o que está armazenado e grava quando altera. Não há botão Aplicar, e um valor alterado pelo console aparece na próxima vez que o menu abrir.
+
+**Quando usar.** Quer que seu jogo tenha configurações, teclas reconfiguráveis, um ecrã de ajuda e um placar que pareçam e se comportem como os de qualquer outro jogo GameSpice, sem copiá-los. Ele foi extraído dos menus de um jogo para que todos pudessem partilhar um. Se só precisa de um painel de configurações gerado a partir de uma configuração, o [gs-ui](/learn/godot/addons/gs-ui) é menor.
+
+Requer `gs-core`, [gs-ui](/learn/godot/addons/gs-ui) e [gs-settings](/learn/godot/addons/gs-settings). Abrir o projeto do addon executa um pequeno mundo de demonstração com o menu: Escape, H, P e M funcionam.
+
+## O que ganha
+
+- **Configurações padrão**: volumes, modo de janela, V-Sync, limite de quadros, escala de renderização, campo de visão, qualidade dos efeitos, sensibilidade, inverter rato, tremor de câmera, clarões de ecrã, tema, tamanho do HUD, um contador de quadros e a caixa de chat. São declaradas uma vez, com chaves e escopos fixos, então mover um jogo para este menu preserva as escolhas de cada jogador.
+- **Um aplicador** (`GSMenuApplier`) que leva cada configuração ao que ela controla (o motor, os barramentos de áudio, uma câmera, um sampler), uma vez no carregamento e de novo a cada mudança.
+- **Teclas**: `GSMenuBindings` é uma única tabela de ações. Ela declara uma configuração por tecla, coloca-as no InputMap, desenha um botão por linha na página Controlos e as lista no ecrã de ajuda. Atribuir uma tecla já usada troca as duas, e Escape nunca pode ser atribuída. Uma segunda tecla numa ação é uma linha extra (`add_extra`), nunca um segundo `add`, que substituiria a linha. A roda do rato é `add_wheel_jump()` num jogo sem nada para alternar e `add_wheel_weapons(prev, next)` num com armas; `add_movement()` não inclui nenhuma delas.
+- **Ajuda** no H: o objetivo e os modos do seu jogo, cada tecla como está atribuída, os comandos de chat do servidor e, num navegador, o que o navegador faz com Ctrl+W e afins.
+- **Temas**: sete acompanham (Midnight, Ember, Violet, Classic, Arcade, Paper, High contrast); um tema é uma paleta para os menus e o HUD e pode ser escrito em JSON. O HUD do Midnight é escuro e é o padrão; o Arcade é o claro. O HUD de um jogo segue o tema quando chama `menu.follow_hud(root, accent)` onde ele é construído: o menu reestiliza essa raiz na hora e a cada mudança, mantém sua cor de destaque em todos os temas e aplica a configuração `hud_scale` do jogador (0,7 a 1,4). Chame-o via `has_method` num jogo entregue, já que um shell antigo não o tem.
+- **Um seletor** (uma lista numerada, sete por página), um **editor de layout do HUD** (arraste as peças, guardadas como frações do ecrã) e o **net_stat**, uma sobreposição de conexão com quadros por segundo, ping, jitter, perda e largura de banda. Seus níveis vão de números a um gráfico de chegadas por canal e, no nível mais alto, a saídas, tempos de quadro reais divididos por parte, contadores do renderizador, engasgos e os custos de quadro e de previsão do próprio servidor.
+- **Regras do servidor**: enquanto conectado, um servidor pode ocultar linhas, restringir os temas e limitar configurações como o campo de visão. Ele nunca pode alterar nem ler o valor armazenado de um jogador, e sair coloca tudo de volta.
+- **Equipamentos lembrados**: o que um jogador escolheu no menu de equipamento fica na máquina dele e acompanha a conta quando o [gs-settings](/learn/godot/addons/gs-settings#sincronização-de-conta) sincroniza.
+- **O placar**: segure Tab para ver o nome, o mapa e as vagas do servidor, as equipas lado a lado e uma linha por jogador (nome, pontos, tempo, ping), além das colunas que seu jogo adicionar. Ele nunca captura o rato nem impede de se mover.
+
+## Exemplo mínimo
+
+```gdscript
+# The keys your game reads.
+var keys := GSMenuBindings.new()
+keys.add_movement()                                       # WASD, Space, Ctrl
+keys.add(&"mygame_flashlight", &"bind_flashlight", "Flashlight", "F", "View")
+keys.add_help()                                           # H opens help; rebindable like any key
+
+# The settings: the stock ones, your own, and your config over both.
+var config := GSMenuConfig.new()
+config.load_layered("res://menu.json")
+var schema := GSSettingsSchema.new()
+GSMenuStock.declare(schema)
+schema.add(GSSettingsDef.boolean(&"show_speed", true, &"hud"))
+keys.add_to_schema(schema)
+config.apply_to_schema(schema)
+
+var settings := GSMenuStock.manager(schema, "user://my_game_settings", &"my_game")
+add_child(settings)
+settings.setup()
+
+# What applies them.
+var applier := GSMenuApplier.new()
+applier.settings = settings
+applier.bindings = keys
+add_child(applier)
+applier.bind_camera(camera)          # field of view
+applier.on(&"show_speed", func(on, _why): hud.speed.visible = on)
+applier.setup()
+
+# The menu.
+var menu := GSMenu.new()
+menu.settings = settings
+menu.bindings = keys
+menu.config = config
+add_child(menu)
+menu.setup()
+menu.help.about = "First to twenty frags wins."
+menu.leave_on_its_own = true                              # Leave disconnects, or quits a solo game
+
+menu.overlays_changed.connect(func(open): sampler.suspended = open)   # stop game input while it is open
+```
+
+`applier.bind_audio(audio)` e `applier.bind_look(sampler.tunables)` fazem o mesmo para volumes e sensibilidade do rato.
+
+## Adicionando sua própria página
+
+```gdscript
+var page := GSMenuPage.make(&"gameplay", "Gameplay", "Your view and the HUD.")
+page.section("HUD").add(GSMenuRow.toggle(&"show_speed", "Speed", "Under the clock."))
+page.section("View").add(GSMenuRow.live_toggle("Flashlight", "",
+    func(): return light.on, func(on): light.on = on))
+menu.add_page(page, &"video")       # before Video
+```
+
+Uma linha é uma de `toggle`, `slider`, `select` (sobre uma configuração), `live_toggle`, `live_select`, `live_slider` (sobre um estado que seu jogo possui e que não é armazenado), `button`, `note` e `custom` (qualquer Control que construir). Uma linha de configuração tira o intervalo e as opções da configuração. Uma linha de uma configuração que seu esquema não tem não é desenhada, e é assim que as páginas padrão servem a um jogo que declarou apenas algumas das configurações padrão. Tudo numa página padrão pode ser movido, reescrito ou ocultado com `menu.page(&"general").take_row(...)` e `menu.find_row(...)`.
+
+## Configuração sem código
+
+`GSMenuConfig` é em camadas como toda configuração do GameSpice (padrões do inspetor, depois um ficheiro JSON, depois o ambiente, depois a linha de comando), então um desenvolvedor pode aplicar sua marca ao menu, ocultar linhas, restringir temas ou mudar o padrão e o intervalo de uma configuração a partir de um ficheiro:
+
+```json
+{
+  "brand_mark": "air", "brand_name": "drift",
+  "theme": "ember", "themes_allowed": ["ember", "paper", "contrast"],
+  "rows_hidden": ["render_scale"],
+  "settings": { "field_of_view": {"default": 90, "min": 75, "max": 120} }
+}
+```
+
+Um padrão alterado alcança um jogador que nunca rodou o jogo; um jogador que já tem um valor o mantém. O README do addon lista todas as chaves.
+
+## O placar e o servidor
+
+O placar é segurado na ação que nomear (`menu.scoreboard_action`, ligada ao Tab na sua tabela de teclas). Online, o [gs-server](/learn/godot/addons/gs-server) envia a lista de jogadores apenas enquanto alguém segura o placar, e seu servidor adiciona colunas e equipas próprias por meio de `server.scoreboard_fields` e `server.scoreboard_extra`. Offline, defina `menu.scoreboard.source` como uma função que retorne o mesmo dicionário. Um servidor entrega ao menu o que permite com `menu.apply_server_rules({...})` e o retira com `menu.release_server_rules()`.
+
+`menu.toast(...)` mostra uma linha curta, e `menu.toast_top` define quantos pixels abaixo da borda superior ela fica, para que um jogo cujo HUD desenha uma faixa ali (pontuações, um relógio) possa colocá-la abaixo.
+
+<Callout type="info" title="Um jogo cujo Escape é próprio">
+Uma garagem ou um lobby define `menu.open_on_escape = false` e abre o menu de outra forma; Escape continua fechando-o. Num navegador, onde Escape solta o rato, o menu abre mesmo assim, e um Escape que chegue logo depois é ignorado para que ele não se feche num piscar.
+</Callout>
+
+<Related>
+- [gs-settings](/learn/godot/addons/gs-settings) — os valores dos quais cada linha é uma visão
+- [gs-ui](/learn/godot/addons/gs-ui) — ecrãs e o HUD sobre o qual o menu desenha
+- [gs-server](/learn/godot/addons/gs-server) — a lista de jogadores que o placar mostra
+- [Jogos de referência](/learn/godot/games) — todo jogo o usa
+</Related>

@@ -1,0 +1,115 @@
+---
+title: "gs-npc"
+description: "NPC 是什么：无需加载场景即可检查的目录、种群预算、锁定目标的感知，以及从代码构建地图所用常量生成的导航。"
+navTitle: "gs-npc"
+order: 320
+badge: new
+keywords:
+  - "npc"
+  - "ai"
+  - "bots"
+  - "navigation"
+  - "navmesh"
+  - "pathfinding"
+  - "perception"
+  - "cover"
+  - "population"
+source:
+  - dev02:godot/gs-npc/README.md
+---
+
+`gs-npc` 是 NPC 层：定义目录、带种群预算和各类上限的生成器、感知、在有 gs-combat 时交给它的生命值，以及导航图。2D 世界就是它的 XZ 平面，因此感知、转向和导航在其中无需改动即可运行。
+
+需要 `gs-core`。
+
+## 用法
+
+```gdscript
+var npcs := GSNpcSpawner.new()
+npcs.authoritative = true                       # on the server only
+npcs.catalogue = catalogue
+npcs.limits = GSNpcLimits.new()
+npcs.world_ref = GSNodeRef.of_path(^"../World")
+add_child(npcs)
+
+npcs.set_nav_data(load("res://maps/pg_lobby.nav.tres"))   # once per map change
+
+# Every simulated tick:
+npcs.set_candidates(players_as_candidates())
+npcs.tick(delta)
+```
+
+<Details title="示例：定义与大脑">
+
+```gdscript
+var zombie := GSNpcDef.make(&"zombie", "res://npcs/zombie.tscn")
+zombie.brain_script_path = "res://npcs/zombie_brain.gd"   # a PATH, never a class name
+zombie.faction = &"hostile"
+zombie.max_health = 100.0
+zombie.sight_range = 30.0
+zombie.hearing_range = 12.0
+zombie.meta = {"speed": 3.4}
+catalogue.add(zombie)
+```
+
+```gdscript
+extends "res://addons/gs_npc/runtime/gs_npc_brain.gd"
+
+func _npc_think(delta: float) -> void:
+    if not npc.has_target():
+        return
+    steer_along_path(target_position(), tune(&"speed", 3.0), delta)
+```
+
+</Details>
+
+<Callout type="warning" title="服务器权威，不做预测">
+NPC 的位置是寻路、转向处理，以及刚体 NPC 物理解算的结果，都无法跨机器复现。每个 NPC 归服务器所有；客户端按收到的内容绘制，插值落后几十毫秒。
+</Callout>
+
+## 感知会锁定目标
+
+使用滞回和宽限期，而不是每 tick 重新挑最近候选。不断重新评估的 NPC 会在两个站得很近的玩家间闪烁，谁的攻击都完不成。
+
+## 导航
+
+本插件面向的地图（带 NPC 的游戏所用）由常量在代码中构建，没有可供烘焙 `NavigationMesh` 的手工几何。`GSNpcNavBuilder` 用同样的常量生成点图，测试套件比较 `GSNpcNavData.source_digest` 以发现地图动了而图没动。
+
+有手工几何的游戏应改用 Godot 的 `NavigationRegion3D`，这里并不阻止：没有导航数据的生成器可在任意处生成，带 `NavigationAgent3D` 的大脑用它寻路。
+
+超出 A* 的功能，借鉴了 Recast & Detour 和二十年导航网格实践：
+
+| | |
+| --- | --- |
+| 平滑 | 两米网格只能朝八个方向转，穿过开阔房间的路径像可见的楼梯。`find_smooth_path` 去掉世界中不存在的拐角。默认开启。 |
+| 区域 | 一个点可以是水、危险区或门口。`GSNpcNavFilter` 给区域设代价，NPC 会绕开水塘，绕行更差时才涉水。 |
+| 标志 | 蹲、跳、回避、门。`nav_exclude_flags` 指定某类 NPC 不能用什么：匍匐通道是地图事实，能否通过是 NPC 事实。 |
+| 部分路径 | 目标不可达时给出最接近的路径，`GSNpcPath.partial` 会标明。沿它走是对的，以为能到达则不对。 |
+| 掩体 | 生成时记录墙的位置和朝向，大脑可问“躲哪儿”；只拿到图的运行时无法对来源地图做射线检测。 |
+
+```gdscript
+var filter := GSNpcNavFilter.new()
+filter.set_area_cost(GSNpcNavData.AREA_WATER, 6.0)
+graph.filter = filter
+
+var path := graph.find_smooth_path(from, to, 2.0, true)   # smoothed, may be partial
+var spot := nav.cover_position_from(npc.position(), enemy_position)
+```
+
+默认使用原生搜索：`find_path` 运行 `AStar3D`（每种过滤签名一个，首次使用时构建），把繁忙波次的寻路从大半个 tick 降到不足一毫秒。`use_native_search = false` 保留脚本搜索，测试套件以它为参照。`can_walk_straight` 探测宽度不超过网格间距的四分之三，平滑不再切掉障碍角；`GSNpcSpawner.smooth_horizon` 只平滑路径前几个点（默认 0 表示全部），因为追踪者远未走到尽头就会重新寻路。被平滑路径蹭到的门框顶住的追踪者，可以对它调用 `GSNpcPath.go_rough(now, seconds)`：几秒内不平滑拐角、到达半径半米。
+
+## 种子按每次生成分配，而非按对象
+
+每个 NPC 有 `GSNpcInstance.seed`（API 2），由生成器在大脑绑定前设置，首次决策即可见。它来自 `GSNpcSpawner.seed_base`（用会话种子设置，使回放能拿到录制局的值；保持为零则每台服务器对同样的生成序列做同样选择）和生成计数，或当 `seed_source` 给出时来自游戏自己的数字，通常是 NPC 的实体 id。**切勿返回 `get_instance_id()`：** 引擎对象 id 取决于进程此前创建过多少对象，曾让运行同一回合的两台服务器分歧。一切仍以 `instance_id` 为键；种子仅用于决策。
+
+生成器持有加载过的每个场景和大脑，`warm()` 在载入地图时加载全部种类，因为以往某种类首次生成会在游戏中途触发脚本编译。
+
+## 有意分成三个插件
+
+**gs-npc** 是 NPC 是什么。[**gs-npc-ai**](/learn/godot/addons/gs-npc-ai) 是它如何决策。[**gs-npc-ai-director**](/learn/godot/addons/gs-npc-ai-director) 是种群与节奏。只想要目录和预算的游戏，不必安装用不上的决策引擎。
+
+<Related>
+- [gs-npc-ai](/learn/godot/addons/gs-npc-ai) · [gs-npc-ai-director](/learn/godot/addons/gs-npc-ai-director)
+- [gs-combat](/learn/godot/addons/gs-combat)：存在时 NPC 的伤害归它
+- [gs-spawn](/learn/godot/addons/gs-spawn)：另一个决定事物出现位置的东西
+</Related>

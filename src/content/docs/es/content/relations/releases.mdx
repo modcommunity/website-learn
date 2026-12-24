@@ -1,0 +1,208 @@
+---
+title: "Versiones y archivos"
+description: "Versiones y los archivos que la gente descarga: subidas, límites de tamaño, estado de escaneo y réplica automática de versiones desde un repositorio que has demostrado que es tuyo."
+order: 10
+badge: updated
+keywords:
+  - "release"
+  - "version"
+  - "mirror"
+  - "sync"
+  - "repository"
+  - "GitHub"
+  - "prerelease"
+  - "artifact"
+source:
+  - prisma/models/release.prisma
+  - prisma/models/file-upload.prisma
+  - prisma/models/content-release-sync.prisma
+  - src/worker/jobs/content/release-sync.ts
+  - src/types/content/repo_ownership.ts
+---
+
+Una **versión** (release) es una versión de un elemento: un número de versión, notas opcionales y un conjunto de archivos. Mods, recursos y servidores pueden crearlas.
+
+## Añadir una versión en el navegador
+
+1. Abre el editor de tu elemento. En un mod es **Distribución**, en un recurso **Publicación**. La pestaña **Versiones** de la página del elemento también tiene **Añadir versión**.
+2. Pulsa **Añadir versión**. En la página se abre un bloque llamado **Release 1**.
+3. Introduce la **Versión** (hasta 191 caracteres) y las notas que quieras.
+4. Añade tus archivos. Una cuenta normal puede subir **20 MB por archivo**; los supporters y superiores tienen 1 GB. Una versión admite hasta 200 archivos.
+5. Se puede subir una carpeta entera con **Subir una carpeta**, que la empaqueta en un archivo comprimido.
+6. Espera a que cada archivo muestre **Subido**.
+7. Deja el interruptor **Oculta** apagado para publicar la versión. Actívalo para retenerla. Luego pulsa **Guardar cambios**.
+
+![Un bloque de versión nuevo con el interruptor Hidden apagado, Version, Title y Description](/learn/img/publish/mod-release-form.webp)
+
+Debajo de la lista también puedes enlazar un repositorio del que compilar, replicar las versiones publicadas en tu repositorio y limitar cuántas versiones antiguas se conservan.
+
+Eliminar una versión pide confirmación y no se puede deshacer. Una versión puede quedar retenida para un moderador, por ejemplo cuando lleva un tipo de archivo arriesgado.
+
+## La versión en sí
+
+<Params>
+  <Param name="version" type="string" required>
+    El número de versión. Texto libre: no imponemos semver, porque muchos proyectos no lo usan.
+  </Param>
+  <Param name="title" type="string">
+    Un titular para la versión («Bug fixes», «The Vehicles Update»).
+  </Param>
+  <Param name="description" type="string">
+    Una línea, para listas.
+  </Param>
+  <Param name="content" type="markdown">
+    Las notas completas de la versión.
+  </Param>
+  <Param name="hidden" type="boolean" default="false">
+    Una versión en borrador. Se comporta como un elemento oculto: invisible para todos los que no tienen acceso.
+  </Param>
+  <Param name="files" type="string[]">
+    Ids de archivo adjuntos a esta versión.
+  </Param>
+</Params>
+
+Los seguidores del elemento pueden recibir un aviso cuando se publica una versión; está activado por defecto para quien sigue algo. Consulta [Seguimiento](/learn/content/relations/following).
+
+## Archivos
+
+Los archivos se suben por separado y se adjuntan por id. Siempre pertenecen a quien los sube y viven en un espacio de nombres por usuario.
+
+| Límite | Cuenta estándar | Supporter y superiores |
+| --- | --- | --- |
+| Por archivo | 20 MB | 1 GB |
+| Archivos por petición de API | 20 | 20 |
+
+El cargador del navegador y la API aplican la misma cuota. Difieren en el mecanismo: el navegador prefirma una subida directa al almacenamiento, mientras que **la API recibe los bytes ella misma**, así que nunca se entrega una credencial de subida a un script.
+
+### Estado de escaneo
+
+Cada archivo subido lleva un **estado de escaneo**: nuestro escaneo, ejecutado por nuestra parte.
+
+Eso es distinto de `virusScanLink` en el elemento, que es un enlace **aportado por el autor** a un informe de terceros. La página del elemento muestra ambos por separado, para que se pueda distinguir «el autor dice que lo escaneó» de «lo escaneamos nosotros». No los confundas ni presentes uno como si fuera el otro.
+
+## Subir a través de la API
+
+Bytes sin procesar: lo más barato de llamar desde un script de shell:
+
+```bash
+curl -X POST "https://api.moddingcommunity.com/api/content/file?name=mod.zip" \
+  -H "Authorization: Bearer $TMC_TOKEN" \
+  -H "Content-Type: application/zip" \
+  --data-binary @dist/mod.zip
+```
+
+O multipart, que acepta varios archivos a la vez:
+
+```bash
+curl -X POST https://api.moddingcommunity.com/api/content/file \
+  -H "Authorization: Bearer $TMC_TOKEN" \
+  -F "file=@dist/mod.zip" \
+  -F "file=@dist/readme.txt"
+```
+
+<Callout type="info" title="Las dos formas responden de manera distinta">
+Multipart **siempre** responde con un array, incluso para un solo archivo. Los bytes sin procesar responden con un único objeto. No es una incoherencia que haya que sortear: es lo que permite al llamante saber qué forma usó.
+</Callout>
+
+### Adjuntar al subir
+
+Pasa `releaseId` para adjuntar la subida a una versión directamente:
+
+```bash
+curl -X POST "https://api.moddingcommunity.com/api/content/file?releaseId=42" \
+  -H "Authorization: Bearer $TMC_TOKEN" -F "file=@dist/mod.zip"
+```
+
+Una versión pertenece a un elemento de contenido, así que adjuntar a ella es una **edición de ese elemento**: necesitas acceso de escritura al mod, recurso o servidor padre, no solo haber creado la versión. El acceso se comprueba *antes* de que nada llegue al almacenamiento.
+
+La alternativa (subir primero y luego referenciar los ids) encaja mejor cuando sustituyes todo el conjunto de archivos de una versión:
+
+```bash
+curl -X PUT https://api.moddingcommunity.com/api/content/asset/10/releases \
+  -H "Authorization: Bearer $TMC_TOKEN" -H "Content-Type: application/json" \
+  -d '[{ "id": 5, "version": "1.0.1", "files": ["<file-id>"] }]'
+```
+
+## Replicar versiones desde un repositorio
+
+Un autor publica `v1.2.0` en su repositorio con notas, y la pestaña Releases del elemento no dice nada hasta que se acuerda de escribirlo por segunda vez. Una **fuente de versiones** lee lo primero y produce lo segundo.
+
+Disponible en **mods** y **recursos**. Un elemento tiene como máximo una fuente de versiones.
+
+### Cuatro interruptores, y no tienen el mismo tamaño
+
+<Params>
+  <Param name="auto" default="false">
+    Importar versiones cada noche. Esta es la ventaja de **supporter**, y el rol se vuelve a leer en la cuenta que lo configuró en cada pasada en vez de quedar grabado cuando se escribió la fila: la fuente de un supporter caducado deja de importar por sí sola. La **extracción manual** del editor está disponible para todo el que pueda editar el elemento.
+  </Param>
+  <Param name="prereleases" default="false">
+    Replicar las prereleases como versiones **ocultas** en lugar de saltarlas, para que activarlo más tarde no deje en silencio un hueco en tu historial de versiones.
+  </Param>
+  <Param name="assets" default="false">
+    Traer también los **archivos** que la CI de la forja adjuntó a cada versión. Este es el interruptor que convierte una réplica de notas en una cadena de artefactos: tu propio flujo compila la versión y nosotros guardamos lo que produjo en lugar de compilarlo nosotros.
+  </Param>
+  <Param name="publish" default="false">
+    Una vez que esos archivos han llegado, publicar la versión como **pack firmado**. Solo para recursos: un pack se direcciona como `<owner>/<repo>` y se monta en un juego en ejecución, y un mod no tiene un id de contenido que se pueda resolver. En un mod queda inerte en vez de dar error.
+  </Param>
+</Params>
+
+Deliberadamente no hay ajuste de rama ni de ref. Una versión se nombra por su propio tag; «las versiones de una rama» no es una pregunta que ninguna forja responda, y un campo que parece acotar algo y no lo hace es peor que no tener campo.
+
+### Demostrar que el repositorio es tuyo
+
+**Adjuntar** un repositorio requiere acceso de escritura sobre el elemento y nada más, igual que cualquier otra función que lee una URL de repositorio. Replicar las *notas* de versión es igual: ya puedes escribir una versión a mano, notificación incluida, así que automatizar algo que ya puedes hacer no concede nada a nadie.
+
+Lo que necesita prueba es el paso siguiente. Descargar los **artefactos** de versión de un repositorio y publicarlos como pack firmado mete los archivos de alguien en los procesos de los jugadores, bajo tu nombre y firmados con la clave de este sitio. «Puedo pegar una URL» no es un derecho a eso.
+
+<Callout type="info" title="La prueba es una coincidencia de identidad, no una caza de tokens">
+A diferencia de [reclamar un servidor](/learn/servers/listing), no hay que colocar ningún token. Vincula tu cuenta de GitHub en la pestaña Conexiones (el mismo flujo de inicio de sesión) y compararemos el id de usuario permanente de GitHub con el propietario del repositorio. En una organización comprobamos en su lugar sus miembros públicos.
+
+No tienes que hacer nada, no hay ventana de caducidad y sobrevive a un cambio de nombre, porque un id no es un nombre.
+</Callout>
+
+Seis respuestas, cada una accionable:
+
+| | |
+| --- | --- |
+| `no-link` | No hay ninguna cuenta de GitHub vinculada a tu perfil. |
+| `unsupported-host` | GitLab y Codeberg adjuntan y replican notas sin problema, pero este sitio solo tiene vínculo OAuth para GitHub, así que no hay con qué comparar para publicar. |
+| `not-yours` | El propietario del repositorio no eres tú. |
+| `org-private` | Tu pertenencia a esa organización es privada. GitHub responde igual a «no es miembro» y «no se puede ver», así que informamos del caso sobre el que puedes actuar: haz pública tu pertenencia. |
+| `no-such-owner` | El propietario no existe. |
+| `unreachable` | No pudimos preguntar. |
+
+<Callout type="warning" title="No poder *preguntar* no es una respuesta negativa">
+Solo `unreachable` es transitorio, y un fallo transitorio deja intacta una prueba existente. Que una mala noche en GitHub dejara sin verificar todos los repositorios del sitio sería una caída peor que una noche sin importaciones.
+</Callout>
+
+La prueba se vuelve a pedir cuando queda **obsoleta** (una semana por defecto) y no en cada pasada, porque cuesta una petición a GitHub. La lista de hosts permitidos y el rol de supporter son lecturas locales y se comprueban en cada ciclo.
+
+Un **colaborador externo** no se puede verificar así en absoluto. Ese caso se enumera en lugar de ocultarse.
+
+### Qué hará y qué no hará la pasada nocturna
+
+<Params>
+  <Param name="Una fuente nunca leída importa todo su historial en silencio">
+    Apuntar un proyecto existente a su repositorio dispararía de otro modo una notificación a cada seguidor por cada tag histórico a la vez.
+  </Param>
+  <Param name="Después, como máximo diez versiones por elemento y pasada">
+    Una versión se difunde (cada seguidor y suscriptor se entera), así que el ritmo está acotado incluso cuando un repositorio publica una ráfaga.
+  </Param>
+  <Param name="Una versión que el elemento ya tiene nunca se toca">
+    Quien la escribiera. Las versiones replicadas llevan el tag del que proceden, y así una pasada posterior puede actualizar su propio trabajo y dejar en paz una versión escrita a mano; y así puedes editar las notas de una versión replicada sin que la siguiente pasada te revierta.
+  </Param>
+  <Param name="Un fallo nunca elimina una versión">
+    El elemento conserva el historial que tiene. El motivo del último fallo se muestra en el panel de la fuente y se borra al tener éxito.
+  </Param>
+  <Param name="Quitar la fuente no elimina tus versiones">
+    Pasan a ser versiones normales escritas a mano.
+  </Param>
+</Params>
+
+Un repositorio cuyo tag más reciente no ha cambiado desde la última pasada no cuesta nada, y por eso una tarea nocturna sobre un proyecto terminado es gratis.
+
+<Related>
+- [Fuentes](/learn/content/relations/sources): dónde vive el propio enlace al repositorio
+- [Archivos mediante la API](/learn/api/content/files)
+- [Publicar packs](/learn/api/app/publishing): qué es un pack firmado y sus reglas de espacio de nombres
+</Related>

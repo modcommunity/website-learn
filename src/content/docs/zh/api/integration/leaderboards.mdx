@@ -1,0 +1,185 @@
+---
+title: "排行榜"
+description: "声明游戏自己的榜单、提交条目、为客户端 HUD 读回一页数据——以及为什么榜单是一个键加一个作用域，而不是一组固定的列。"
+order: 30
+keywords:
+  - "ranking"
+  - "highscore"
+  - "high score"
+  - "scoreboard"
+  - "records"
+  - "timer"
+  - "surf"
+  - "bhop"
+source:
+  - docs/api/integration-api.md
+  - src/app/api/integration/v1/leaderboard
+---
+
+这里的排行榜是**游戏自己的**，不是我们的：由你声明、提交条目，我们负责保存和排名。冲浪计时器的地图纪录、死亡竞赛的击杀高手、竞速游戏的单圈时间。
+
+任何请求体都不指明应用或服务器。**令牌决定这是哪些榜单**——作用域不是应用或其服务器的凭据会被拒绝，因为“文章的排行榜”并不存在，而更大的暴露面就是更大的暴露面。
+
+声明和提交同时接受 `POST` 与 `PUT`；读取只支持 `GET`，方法错误返回带 `Allow` 头的 `405`。既未绑定应用也未绑定其服务器的凭据返回 `400`，其应用或服务器已被删除的返回 `404`。
+
+## 声明榜单
+
+<Endpoint method="POST" path="/api/integration/v1/leaderboard/define" auth="Integration" scope="LEADERBOARD_WRITE">
+声明游戏的榜单。幂等——启动时发送整张表，只有发生变化的会更新。
+</Endpoint>
+
+```json
+{
+  "boards": [
+    {
+      "key": "fastest",
+      "scope": { "map": "surf_beginner", "track": "0", "style": "normal" },
+      "name": "Fastest time",
+      "kind": "TIME",
+      "decimals": 3,
+      "unit": ""
+    }
+  ],
+  "ts": 1735689600,
+  "nonce": "…"
+}
+```
+
+```json
+{ "ok": true, "created": 1, "updated": 0 }
+```
+
+`boards` 包含 1 到 25 项。每个榜单的 `key` 以及每个作用域名和值都是最多 64 个字符的标识符（字母、数字、点、下划线、冒号、连字符，以字母或数字开头），`name` 为 1 到 120 个字符，`description` 最多 500，`decimals` 为 0 到 6（默认 3），`unit` 最多 16 个字符，`kind` 默认 `TIME`，`visible` 默认 `true`。调用拒绝的榜单以文本形式列在 `refused` 中，其余照常生效；`refused` 为空时省略。
+
+### 榜单是一个键**和**一个作用域
+
+作用域是一个**映射**，而不是固定的一组列。冲浪计时器按地图、赛道和风格划分；死亡竞赛按地图和模式；2D 游戏则完全不划分。固定列意味着每个使用方都带着一个多数游戏置零的 `track` 字段，而拥有第四个维度的游戏无处安放它。
+
+最多**八个维度**，全部为标识符。
+
+<Callout type="warning" title="作用域在服务端规范化并排序">
+JSON 对象的键顺序并非约定，否则 `{map, style}` 和 `{style, map}` 会是两个各持一半条目的榜单——而且没有任何地方会提示。
+
+这也意味着调用方无法通过伪造键来指向某个榜单。
+</Callout>
+
+### `kind` 只关乎排序
+
+共有四种，因为唯一的区别就是排序：
+
+| 类型 | 排序 |
+| --- | --- |
+| `TIME` | 越低越好 |
+| `PENALTY` | 越低越好 |
+| `SCORE` | 越高越好 |
+| `POINTS` | 越高越好 |
+
+### 上限
+
+**每次请求 25 个榜单，每个所有者 2000 个。** 超过后者时，`define` 会拒绝并在 `refused[]` 中说明，而不是继续增长。
+
+设这个上限是为了一个特定的错误：按*玩家 id* 划分榜单的上报方会为每个玩家建一个榜单，而其中每个单独的请求看起来都完全合理。
+
+## 提交条目
+
+<Endpoint method="POST" path="/api/integration/v1/leaderboard/submit" auth="Integration" scope="LEADERBOARD_WRITE">
+最多提交 50 条——否则一局结束的 20 名玩家就是对同一接口的 20 次 POST。
+</Endpoint>
+
+```json
+{
+  "entries": [
+    {
+      "board": "fastest",
+      "scope": { "map": "surf_beginner", "track": "0", "style": "normal" },
+      "player": "srv-scoped-pseudonym",
+      "name": "Christian",
+      "value": 42.517,
+      "setAt": 1735689600,
+      "meta": { "splits": { "1": 12.4 }, "jumps": 212, "sync": 0.91 }
+    }
+  ],
+  "overwrite": false,
+  "ts": 1735689600,
+  "nonce": "…"
+}
+```
+
+```json
+{ "ok": true, "accepted": 3, "improved": 1, "unchanged": 2 }
+```
+
+每个条目中，`player` 是服务器自己的键（最多 64 个字符：字母、数字、点、下划线、冒号和连字符），`name` 为 1 到 64 个字符，`value` 是绝对值不超过 10^12 的有限数，`setAt` 是可选的 Unix 秒时间。无法提交的条目（未声明的榜单、与榜单类型不符的值）列在 `refused` 中，批次其余部分照常生效。
+
+除非设置了 `overwrite`，**只写入更好的成绩。** “保留最好成绩”正是排行榜的含义，否则发送每次尝试的上报方会用最近一次失败覆盖纪录。`overwrite` 用于值为累计总数（积分、游戏时长）的榜单，那里最新的数字*才是*正确的。
+
+未超过玩家自己最好成绩的结果会被**接受并计入 `unchanged`**，而不是拒绝。大多数结果都不如个人最佳，发送它们的上报方行为正确。
+
+<Callout type="warning" title="榜单必须已经存在">
+未知榜单的条目会被拒绝，而不会借此创建榜单。由提交产生的榜单没有名称、没有排序、没有单位——只会显示成一串排错序的无标签数字，谁也说不清是游戏的问题还是我们的问题。
+</Callout>
+
+`meta` 序列化后上限为 **2 KB**，因为嵌套对象的大小并不等于它的键数。省略则保留原有内容；显式发送 `null` 则清除。
+
+每个榜单保存 **10,000 条**，淘汰**最差**的而非最旧的——排行榜是排名，按时间淘汰最终会删掉纪录本身。
+
+<Callout type="info" title="TIME 榜单拒绝负值">
+它按升序排列，因此 −1 会排在所有真实成绩之上且永远无法被超越：一次错误提交就永久占据榜首。
+
+`SCORE` 和 `PENALTY` 榜单可以合法地保存负值，因此这取决于榜单而不是字段。
+</Callout>
+
+## `player` 绝不是网站账户
+
+它是上报服务器用来表示“本服务器上的这名玩家”的任意值。游戏主干之所以给服务器**按作用域区分的假名 id**，正是为了让运营者无法跨服务器关联玩家，而保存全局 id 的排行榜会在每个采用它的游戏里破坏这一点。该键的推导方式见[头像](/learn/api/integration/avatars#玩家密钥)。
+
+这里有意**不提供把成绩关联到网站账户的字段**。能断言“这名玩家就是那位成员”的服务器，就能把任何人的名字安到任何人的成绩上；唯一可靠的办法是由*玩家*证明关联。在这一流程端到端跑通之前，这些榜单是假名的，显示名就只是显示名。
+
+## 读回榜单
+
+<Endpoint method="GET" path="/api/integration/v1/leaderboard/board" auth="Integration" scope="LEADERBOARD_READ">
+读取凭据名下某个榜单的一页，用于客户端 HUD。
+</Endpoint>
+
+```
+GET /api/integration/v1/leaderboard/board
+      ?board=fastest
+      &scope=map%3Dsurf_beginner%3Bstyle%3Dnormal%3Btrack%3D0
+      &offset=0&limit=25
+      &player=srv-scoped-pseudonym
+```
+
+`scope` 是规范化的 `k=v;k=v` 字符串，因为查询字符串无法携带对象——服务端仍会重新排序，所以调用方即使写错段的顺序，也能访问到想要的榜单。
+
+`board` 必填，`scope` 默认指无维度的榜单，`offset` 为 0 到 100,000（默认 0），`limit` 为 1 到 100（默认 25）。`player` 可选，有条目时填充 `self`；否则 `self` 为 `null`。从未声明的榜单返回 `404`，信息为 `No such leaderboard.`
+
+```json
+{
+  "ok": true,
+  "board": {
+    "key": "fastest",
+    "scope": "map=surf_beginner;style=normal;track=0",
+    "name": "Fastest time",
+    "kind": "TIME",
+    "decimals": 3,
+    "unit": "",
+    "entries": 412
+  },
+  "rows": [
+    { "rank": 1, "player": "…", "name": "…", "value": 38.204, "setAt": 1735689600, "meta": null }
+  ],
+  "self": { "rank": 37, "player": "…", "name": "…", "value": 42.517, "setAt": 1735689600, "meta": {} }
+}
+```
+
+**名次由排序推算，而非存储。** 存储的名次在别人得分的瞬间就过时了，要保持正确就得在每次提交时重写每一行。`self.rank` 是*严格*优于自己的条目数加一，因此并列者同名次，不会有人被挤下去。
+
+<Callout type="warning" title="如实上报">
+这里提交的一切都会进入公开排名，撒谎的上报方就是在操纵平台。信任边界和后果与[上报服务器自身的统计数据](/learn/servers/reporting)相同。
+</Callout>
+
+<Related>
+- [统计数据](/learn/api/integration/stats)——统计数据是事实；榜单是它的一种视图
+- [集成 API](/learn/api/integration)
+- [速率限制](/learn/api/rate-limits#集成)
+</Related>

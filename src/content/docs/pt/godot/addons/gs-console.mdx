@@ -1,0 +1,86 @@
+---
+title: "gs-console"
+description: "O console do jogador: uma tecla física, uma linha, histórico, autocompletar e um scrollback limitado, com fontes de comandos em vez de um sistema de comandos, de modo que o console de um servidor vira uma fonte por duck typing."
+navTitle: "gs-console"
+order: 440
+badge: new
+keywords:
+  - "console"
+  - "developer console"
+  - "commands"
+  - "rcon"
+  - "scrollback"
+  - "completion"
+  - "keybind"
+source:
+  - dev02:godot/gs-console/README.md
+---
+
+`gs-console` é o console que o jogador abre com uma tecla: edição de linha, histórico, autocompletar, scrollback e desenho. **Não** é um sistema de comandos. [gs-server](/learn/godot/addons/gs-server) já tem um (comandos, cvars, permissões, aliases, execução de config, autocompletar de argumentos); um segundo seriam duas cópias da mesma coisa, e nomear o do gs-server o tornaria dependência rígida.
+
+Requer `gs-core`. Não o gs-server, ao qual se liga por duck typing, nem o gs-ui.
+
+## As fontes executam a linha
+
+As fontes são consultadas em ordem e a primeira que reivindica um nome o trata, então um `quit` local fecha o cliente e não o servidor dedicado.
+
+| | |
+| --- | --- |
+| `GSConsoleLocal` | O que pertence à máquina do jogador: um volume, um bind, uma captura, `quit`. Funciona sem servidor no processo. |
+| `GSConsoleBridge` | Envolve qualquer coisa com `execute` (e usa `complete` quando há), para o console de um servidor virar fonte sem este addon nomear um tipo dele. |
+| `GSConsoleRemote` | Um `send_fn` que põe a linha num fio, para RCON ou um comando de chat. |
+
+`GSConsoleKit` coloca um conjunto pronto de comandos num `GSConsoleLocal`, e desde o nível de API 3 isso inclui `sm`, a lista de bloqueio do próprio jogador: `sm` lista quem está e `sm <number|name|#userid>` silencia ou reativa o chat e a voz desse jogador só neste cliente. É a mesma lista do `!sm` da caixa de chat, e `GSConsoleKit.add_self_mute(local)` retorna false, sem adicionar nada, quando [gs-chat](/learn/godot/addons/gs-chat) não está na build.
+
+## Uso
+
+```gdscript
+var console := GSConsoleController.new()
+add_child(console)
+console.setup()
+
+var local := GSConsoleLocal.new()
+local.add_command(&"quit", "Quit", func(_a): get_tree().quit())
+local.bind_setting(&"sensitivity", settings)      # duck-typed; one copy of the value
+console.add_source(local)
+console.add_source(GSConsoleBridge.wrap(server.console))   # when there is a server
+
+var panel := GSConsolePanel.new()
+panel.controller = console
+canvas_layer.add_child(panel)
+```
+
+E a linha que todo jogo com console esquece:
+
+```gdscript
+if panel.has_keyboard_focus():
+    return      # otherwise typing `noclip` walks the player forward
+```
+
+## Três detalhes que não são óbvios
+
+<Params>
+  <Param name="A tecla é associada pela posição, não pelo carácter">
+    A tecla do console é a abaixo do Escape, e produz `` ` `` num teclado britânico, `^` num alemão e `²` num francês. Vincular o caractere significa que o console não abre em grande parte da Europa, e a única pista é que nada acontece. `open_physical_key` é um keycode físico; `open_action` vem primeiro para que se possa remapear.
+  </Param>
+  <Param name="O histórico é um buffer circular">
+    Um buffer de console sem limite é um vazamento de memória com nome plausível: um servidor dedicado a registar uma linha por tick o enche numa tarde, e o console é o que abriria para descobrir por que o processo cresce.
+  </Param>
+  <Param name="Uma palavra-passe escrita numa consola já é pública">
+    Ela vai para o scrollback, para o histórico, onde a próxima seta para cima a traz de volta ao ecrã, e para a captura que alguém publica perguntando por que o servidor não sobe. `GSConsoleLine.redact` mantém o nome do comando e troca o resto por um número **fixo** de asteriscos, porque o tamanho de uma palavra-passe também é informação. Ele verifica cada instrução `;`, na primeira palavra ou na que segue um prefixo de encaminhamento, então `say hi; rcon_password x` e `rcon rcon_password x` também são pegos (chat que só menciona uma palavra-passe é deixado), e o histórico guarda a linha sem os segredos.
+  </Param>
+</Params>
+
+## O controlador não desenha nada
+
+`GSConsoleController` é um `Node` sem `Control`; `GSConsolePanel` é um `Control` que desenha o que ele diz. É isso que torna possível uma suíte headless.
+
+<Callout type="warning" title="O painel deliberadamente não usa gs-ui">
+Um console precisa funcionar quando a interface não funciona. Metade da utilidade é descobrir por que uma pilha de ecrãs travou ou o modo do rato está errado, e um console construído sobre o que se depura quebra na hora em que é preciso.
+</Callout>
+
+<Related>
+- [gs-server](/learn/godot/addons/gs-server) — o sistema de comandos ao qual se liga
+- [gs-settings](/learn/godot/addons/gs-settings) — o que `bind_setting` vincula
+- [gs-ui](/learn/godot/addons/gs-ui) — que deliberadamente não é usado
+</Related>

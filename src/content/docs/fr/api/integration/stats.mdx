@@ -1,0 +1,182 @@
+---
+title: "Statistiques"
+description: "Les chiffres par joueur qu’un jeu conserve : les déclarer, enregistrer des relevés, et comment un relevé rejoint la valeur déjà détenue."
+navTitle: "Statistiques"
+order: 40
+keywords:
+  - "counter"
+  - "gauge"
+  - "kills"
+  - "playtime"
+  - "metrics"
+  - "telemetry"
+  - "player stats"
+source:
+  - docs/api/integration-api.md
+  - src/app/api/integration/v1/stats
+  - src/app/api/app/v1/stats
+---
+
+Les statistiques sont les nombres qu’un jeu conserve **par joueur** : éliminations, sauts, mètres parcourus, secondes jouées, un niveau, une vitesse de pointe.
+
+<Callout type="info" title="Une statistique n’est pas un classement">
+Un [tableau de classement](/learn/api/integration/leaderboards) est un nombre par joueur, ordonné. Une statistique est un ensemble de nombres par joueur, accumulés, et rien ici n’ordonne quoi que ce soit à l’écriture.
+
+« Le plus d’éliminations » est un tableau qu’un jeu peut déclarer sur sa statistique `kills`, ou la lecture `top` ci-dessous. **La statistique est le fait et le tableau en est une vue.**
+</Callout>
+
+Comme pour les classements, rien dans le corps ne nomme une application ni un serveur : le jeton décide à qui sont les statistiques. Un identifiant limité à une application détient celles du jeu ; un identifiant limité à un serveur détient celles de ce serveur.
+
+## Déclarer une statistique
+
+<Endpoint method="POST" path="/api/integration/v1/stats/define" auth="Integration" scope="STATS_WRITE">
+Déclarer les statistiques que le jeu conserve. Idempotent : envoyez tout le tableau au démarrage et seules celles qui changent bougent.
+</Endpoint>
+
+```json
+{
+  "stats": [
+    { "key": "kills",     "name": "Kills",     "kind": "COUNTER" },
+    { "key": "level",     "name": "Level",     "kind": "GAUGE" },
+    { "key": "top_speed", "name": "Top speed", "kind": "BEST", "unit": "m/s", "decimals": 1 },
+    { "key": "best_lap",  "name": "Best lap",  "kind": "LOWEST", "decimals": 3 }
+  ],
+  "ts": 1735689600,
+  "nonce": "…"
+}
+```
+
+```json
+{ "ok": true, "created": 4, "updated": 0 }
+```
+
+Plafonds : **25 statistiques par requête, 200 par propriétaire.** Par statistique, `key` est un identifiant de 64 caractères au plus (lettres, chiffres, point, tiret bas, deux-points, trait d’union, commençant par une lettre ou un chiffre), `name` fait de 1 à 120 caractères, `description` au plus 500, `kind` vaut `COUNTER` par défaut, `decimals` de 0 à 6 (0 par défaut), `unit` au plus 16 caractères et `visible` vaut `true` par défaut. `define` et `submit` acceptent `POST` et `PUT` ; les deux lectures sont en `GET` uniquement, et tout autre verbe donne `405` avec un en-tête `Allow`. Un identifiant lié ni à une application ni à l’un de ses serveurs donne `400`.
+
+### Le type est tout le contrat
+
+Il indique comment un nouveau relevé rejoint la valeur détenue, et c’est la seule chose sur laquelle le serveur qui compte, le rapporteur qui regroupe et ce site doivent tous s’accorder :
+
+| Type | À un nouveau relevé |
+| --- | --- |
+| `COUNTER` | L’**ajoute**. Éliminations, sauts, mètres, secondes jouées |
+| `GAUGE` | **Remplace** la valeur détenue. Un niveau, un rang, un classement |
+| `BEST` | Garde la **plus haute**. Vitesse de pointe, plus longue série |
+| `LOWEST` | Garde la **plus basse**. Un record personnel où le plus bas gagne |
+
+Un premier relevé vaut tel quel quel que soit le type : le premier delta d’un compteur est son premier total, et un `LOWEST` comparé à un zéro implicite ne pourrait jamais être battu.
+
+<Callout type="danger" title="Un type ne change jamais">
+Un `define` nommant une statistique existante avec un autre type est refusé pour cette statistique, dans `refused[]`, et le reste s’applique.
+
+Un compteur redéfini en jauge verrait chaque total détenu relu comme un relevé, et toutes les valeurs seraient fausses à partir de là **sans que rien n’échoue**. Déclarez plutôt une nouvelle clé.
+</Callout>
+
+## Enregistrer des relevés
+
+<Endpoint method="POST" path="/api/integration/v1/stats/submit" auth="Integration" scope="STATS_WRITE">
+Jusqu’à cinquante joueurs par requête, un relevé par statistique chacun.
+</Endpoint>
+
+```json
+{
+  "players": [
+    {
+      "player": "srv-scoped-pseudonym",
+      "name": "Christian",
+      "stats": { "kills": 3, "level": 5, "top_speed": 41.2, "best_lap": 40.117 }
+    }
+  ],
+  "ts": 1735689600,
+  "nonce": "…"
+}
+```
+
+```json
+{ "ok": true, "players": 1, "readings": 4 }
+```
+
+`players` contient de 1 à 50 entrées. Chaque `player` est la clé du serveur (jusqu’à 64 caractères : lettres, chiffres, point, tiret bas, deux-points, trait d’union), `name` fait de 1 à 64 caractères, et `stats` est une table de 1 à 200 relevés, chacun un nombre fini compris dans ±1e12. Un relevé refusé est nommé dans `refused`, omis lorsqu’il est vide.
+
+**Ce qui arrive est un delta, pas un total.** Un rapporteur fusionne tout ce qui est arrivé à un joueur depuis son dernier envoi en une ligne, selon les mêmes règles de type : `kills: 3` signifie « ajouter trois » et `top_speed: 41.2` signifie « le meilleur depuis la dernière fois était 41.2 ». Chaque relevé est ensuite fusionné avec la valeur détenue selon le type de sa statistique.
+
+C’est ce qui permet à deux serveurs de rapporter le même joueur sans que l’un écrase l’autre, et rend indifférent l’ordre d’arrivée des lots.
+
+**La statistique doit déjà exister.** Un relevé pour une statistique non déclarée est refusé nommément dans `refused[]` — elle n’a pas de type, donc rien ne pourrait fusionner le second relevé —, et le reste du lot s’applique.
+
+Une valeur fusionnée au-delà de ±1e12 est **bornée plutôt que refusée**, car le delta qui l’a fait dépasser était correct en lui-même. Une statistique garde des valeurs pour **50 000 joueurs** et élague au-delà les pires selon son type.
+
+`player` n’est jamais un id d’utilisateur du site et n’est jamais résolu en un : la même règle que pour une [entrée de classement](/learn/api/integration/leaderboards#player-nest-jamais-un-compte-du-site), pour la même raison. La clé étant limitée à l’*identifiant*, un joueur sur deux serveurs d’un même jeu représente deux clés que rien ne peut relier. **C’est la propriété de confidentialité, pas un manque.**
+
+## Les relire
+
+<Endpoint method="GET" path="/api/integration/v1/stats/player" auth="Integration" scope="STATS_READ">
+Toutes les valeurs qu’un joueur détient sous le propriétaire de l’identifiant.
+</Endpoint>
+
+```
+GET /api/integration/v1/stats/player?player=srv-scoped-pseudonym
+```
+
+```json
+{
+  "ok": true,
+  "player": "…",
+  "name": "Christian",
+  "stats": [
+    { "key": "kills", "name": "Kills", "kind": "COUNTER", "unit": "", "decimals": 0, "value": 412 }
+  ]
+}
+```
+
+`player` est requis. Pour un tableau des scores qui montre les chiffres à vie à côté de ceux de la session. Un joueur sans rien d’enregistré renvoie une liste `stats` vide et un `name` `null`.
+
+<Endpoint method="GET" path="/api/integration/v1/stats/top" auth="Integration" scope="STATS_READ">
+Une statistique lue comme un classement.
+</Endpoint>
+
+```
+GET /api/integration/v1/stats/top?stat=kills&offset=0&limit=25&player=srv-scoped-pseudonym
+```
+
+```json
+{
+  "ok": true,
+  "stat": { "key": "kills", "name": "Kills", "kind": "COUNTER", "unit": "", "decimals": 0, "players": 1204 },
+  "rows": [ { "rank": 1, "player": "…", "name": "…", "value": 9130 } ],
+  "self": { "rank": 37, "player": "…", "name": "…", "value": 412 }
+}
+```
+
+`stat` est requis, `offset` va de 0 à 100 000 (0 par défaut), `limit` de 1 à 100 (25 par défaut), et `player` est facultatif et remplit `self` (sinon il vaut `null`). Une statistique jamais déclarée donne `404` avec `No such stat.`
+
+Un `LOWEST` se classe par ordre croissant, tout le reste par ordre décroissant. Les rangs sont dérivés et `self` est le nombre de valeurs strictement meilleures plus un, exactement comme le fait [la lecture d’un classement](/learn/api/integration/leaderboards#relire-un-tableau).
+
+## Chiffres auto-déclarés
+
+Le **client d’un joueur** peut enregistrer des relevés sur lui-même, avec l’identifiant du joueur plutôt que celui d’une intégration :
+
+<Endpoint method="POST" path="/api/app/v1/stats/submit" auth="App token">
+`{ "app": 12, "stats": { "launches": 1 } }`
+</Endpoint>
+
+`GET /api/app/v1/stats/me?app=<id>` et `GET /api/app/v1/stats/top?app=<id>&stat=<key>` les relisent. `app` provient d’un jeton de session de jeu lorsqu’il y en a un et il est requis avec un jeton d’appareil ; une session de jeu qui nomme une autre application est refusée plutôt qu’obéie.
+
+La statistique doit être l’une de celles que l’application a déclarées via `define` : **un client ne peut pas en déclarer.**
+
+Ils arrivent sur les **mêmes lignes** qu’enregistre et lit une intégration limitée à l’application, car la clé du client est la clé du membre pour la portée `app:<id>` — exactement ce à quoi se résout la cible d’un identifiant limité à l’application, et exactement ce que [`play/scope-key`](/learn/api/app/play#la-clé-de-joueur-délimitée) remet au client pour cette portée. Le service de l’application lit donc le journal auto-déclaré d’un joueur et les chiffres de ses serveurs en un seul appel `stats/player`, et un serveur qui exécute le jeu voit ce joueur sous le même id.
+
+<Callout type="warning" title="Rien ne prouve un chiffre auto-déclaré">
+Un jeu garde tout ce qui est compétitif sur son serveur et utilise ceci pour les lancements, le temps dans les menus, les préférences : **un journal, pas un tableau des scores.**
+</Callout>
+
+## Pourquoi ce n’est pas une colonne d’une table
+
+La table de roster du site dépasse les cent millions de lignes, n’accepte plus de nouveaux index, et chacune de ses colonnes est payée par chaque ligne de roster que le scanner écrira à jamais. Ses colonnes sont ce que *nous* mesurons sur n’importe quel serveur de n’importe quel jeu ; les statistiques d’un jeu, c’est au jeu de les nommer, et un ensemble fixe de colonnes nullables ne survit ni au deuxième jeu ni à la troisième année.
+
+Une table par jeu est l’autre mauvaise réponse : une migration par jeu et aucune surface commune. Donc : **un schéma déclaré, et des lignes indexées dessus.**
+
+<Related>
+- [Classements](/learn/api/integration/leaderboards)
+- [Avatars](/learn/api/integration/avatars) : d’où vient la clé de joueur délimitée
+- [API d’intégration](/learn/api/integration)
+</Related>

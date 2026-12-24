@@ -1,0 +1,187 @@
+---
+title: Aplicação API
+description: Toda a visão que o cliente de desktop tem do site, uma superfície versionada e deliberadamente estreita, separada de tudo o que o navegador usa.
+navTitle: Aplicação API
+order: 60
+source:
+  - src/types/app-api/contract.ts
+  - src/app/api/app/v1
+---
+
+**URL base:** `https://api.moddingcommunity.com/api/app/v1`. Tudo é JSON.
+O endereço raiz é redirecionado por proxy para o mesmo serviço e continua
+funcionando; veja [o índice das APIs](/learn/api#as-apis-estão-numa-origem-própria).
+
+Esta é a superfície com a qual a aplicação oficial de desktop do GameSpice (gamespice.net/app) conversa. Ela está documentada aqui porque é uma API HTTP real e estável, mas note que foi projetada para um cliente próprio, e os endpoints partem desse pressuposto.
+
+<Cards>
+  <Card title="Autenticação" href="/learn/api/app/auth">
+    O fluxo de dispositivo: como uma aplicação sem credenciais obtém um token perguntando
+    a uma pessoa, e como o par é rotacionado.
+  </Card>
+  <Card title="Navegação" href="/learn/api/app/browse">
+    Um único formato de linha para cada tipo de conteúdo, paginação por cursor e
+    facetas.
+  </Card>
+  <Card title="Biblioteca" href="/learn/api/app/library">
+    Inscrições, instalações e snapshots de download.
+  </Card>
+  <Card title="Jogar e avatares" href="/learn/api/app/play">
+    O catálogo da aplicação, a resolução de uma inicialização, a chave de jogador com
+    escopo limitado e o avatar do próprio jogador.
+  </Card>
+  <Card title="Parties, amigos e presença" href="/learn/api/app/social">
+    Entrar numa party e administrá-la de dentro de um jogo, pedidos de amizade
+    e contar aos amigos onde um jogador está.
+  </Card>
+  <Card title="Versões e atualização" href="/learn/api/app/releases">
+    Como a aplicação descobre que existe uma versão mais nova de si mesma, resolve um
+    build para a máquina em que está e como a CI publica uma versão.
+  </Card>
+  <Card title="Publicação de packs" href="/learn/api/app/publishing">
+    Reservar uma versão, fazer o upload e as regras de namespace e cota contra as
+    quais uma publicação é verificada.
+  </Card>
+</Cards>
+
+## Por que existe uma API separada
+
+A própria camada de dados do site retorna payloads no formato do **que uma página
+renderiza**, e eles mudam sempre que uma página muda. Uma aplicação instalada não é
+reimplantado junto com o servidor, então seu formato de transmissão precisa ser
+**versionado e deliberadamente estreito**: `/v1` significa aqui algo que não
+significa para o que o navegador busca de novo a cada deploy.
+
+Mais dois motivos, ambos concretos:
+
+- **Cada tipo de conteúdo tem um formato diferente.** Assets, mods, servidores e
+  mapas têm navegadores separados, com filtros separados e payloads de linha
+  separados. A aplicação desenha **uma única grade**, então quer um único tipo de linha,
+  e normalizar no servidor é o único lugar onde isso pode ser feito uma vez só.
+- **A camada nativa da aplicação também a chama.** A medição de latência precisa do
+  endereço de um servidor sem passar pela camada de interface da aplicação.
+
+## O envelope
+
+Sucesso:
+
+```json
+{ "ok": true, "data": { } }
+```
+
+Falha:
+
+```json
+{ "ok": false, "code": "token_expired", "message": "…", "retryAfter": 30 }
+```
+
+`code` é o valor estável em que os clientes se baseiam para ramificar; `message` é para pessoas e pode ser reescrito a qualquer momento. `retryAfter` aparece em `429` e no slow-down da consulta de dispositivo.
+
+As recusas que o próprio pipeline faz, antes de qualquer rota ser executada:
+
+| `code` | Status | Significa |
+| --- | :-: | --- |
+| `unauthorized` | 401 | Um token é obrigatório e nenhum foi enviado |
+| `token_expired` | 401 | O token de acesso expirou ou foi revogado. Renove uma vez e tente de novo |
+| `wrong_credential` | 403 | Um token de publicação numa rota que o recusa, ou uma sessão de jogo numa rota que não a aceitou |
+| `rate_limited` | 429 | Sem orçamento, com `retryAfter` |
+| `unidentified` | 429 | Não foi possível determinar o endereço de origem da requisição |
+| `bad_body` | 400 | O corpo está ausente ou não é JSON |
+| `bad_request` | 400 | O corpo ou a consulta não passaram na validação; `message` é o primeiro problema |
+
+<Callout type="info" title="O contrato é espelhado na aplicação, literalmente">
+A aplicação interpreta cada resposta com os mesmos esquemas com que o servidor valida.
+Uma divergência entre os dois aparece como um erro de validação barulhento já na
+primeira requisição, e não como um `undefined` três ecrãs adiante.
+</Callout>
+
+## Tipos de conteúdo
+
+Um único vocabulário em toda a superfície:
+
+`asset` · `mod` · `server` · `serverMap` · `article` · `community` ·
+`collection` · `user`
+
+## Dois tipos de credencial
+
+Um token de **dispositivo** é o que o [fluxo de dispositivo](/learn/api/app/auth) emite para um cliente instalado, e ele alcança toda a superfície que o dono alcança.
+
+Um token de **jogo** é o que o carregador de um player web resgata, e ele quase não alcança nada dela: é código de terceiros rodando na nossa origem, então uma rota precisa optar explicitamente por aceitá-lo. Veja [a passagem](/learn/api/app/auth#a-passagem-para-o-player-web).
+
+## Consultar servidores pela aplicação
+
+A aplicação consulta os servidores de jogo **por conta própria**, para que o jogador veja
+a latência e a contagem de jogadores medidas a partir da conexão *dele*, e não da
+do nosso scanner. Essa é toda a razão pela qual a aplicação consegue fazer algo que um
+separador do navegador não consegue.
+
+Por isso o resumo de cada servidor traz uma **configuração de consulta**, o bloco `query`: quais protocolos os servidores falam e as regras de porta. São as próprias configurações do scanner do site, expostas em vez de reimplementadas, porque errar a porta de consulta é disparado o motivo mais comum de um servidor no ar aparecer como morto, e o site já descobriu a resposta certa para cada jogo.
+
+<Callout type="warning" title="Um protocolo é retido de propósito">
+`PALWORLD_REST` nunca é oferecido à aplicação. É o único protocolo que precisa de uma
+credencial (a palavra-passe de administrador do servidor), e a aplicação não tem nenhuma e nunca
+deve receber uma. Uma aplicação configurada com os dois simplesmente recebe `A2S`.
+</Callout>
+
+## Verificação de versão e atualização
+
+<Endpoint method="GET" path="/api/app/v1/version">
+A aplicação de desktop mais nova que existe. Não precisa de token; 60 por minuto.
+</Endpoint>
+
+Este serve para um **banner**: uma string de versão e uma página de download, sem
+URL de artefato, assinatura nem checksum. A aplicação compara a própria versão com
+`latest` para decidir se deve desenhar um.
+
+A aplicação também **atualiza a si mesma**, o que é uma rota separada com um formato
+separado: `/api/app/v1/update/{target}/{arch}/{current}` entrega um manifesto
+assinado para o `tauri-plugin-updater`, e a chave que assina um artefato não está
+neste banco de dados. Os dois não são intercambiáveis e a divisão é proposital;
+veja [Versões e atualização](/learn/api/app/releases).
+
+## Denunciar de dentro da aplicação
+
+<Endpoint method="POST" path="/api/app/v1/report" auth="Token">
+Denunciar um item.
+</Endpoint>
+
+Ela grava uma linha de denúncia de verdade, e esse é o ponto: uma denúncia feita
+na aplicação precisa chegar à mesma fila de moderação que uma feita no site, ou a aplicação
+vira um lugar onde denunciar algo não faz nada, sem avisar.
+
+Ela também faz duas coisas que o esquema não consegue: **verifica se o item
+existe** (uma denúncia que cita um id inexistente é uma linha que um moderador
+precisa abrir para descobrir que não significa nada) e **recusa uma duplicata da
+mesma pessoa**.
+
+Uma denúncia nova responde `201` com `{ "reported": true }`. Um `kind` desconhecido é um `400` (`unsupported_kind`) e um item inexistente um `404` (`not_found`). O limite é de 10 por hora, durável.
+
+## Avaliações
+
+<Endpoint method="GET" path="/api/app/v1/reviews">
+O que as pessoas disseram sobre um item, mais a distribuição das notas. A
+autenticação é **opcional**: as avaliações de um mod são públicas no site, e
+exigir um token faria uma aplicação desligada mostrar uma página vazia onde o
+navegador mostra cinquenta.
+</Endpoint>
+
+A distribuição é calculada no servidor. É um `groupBy` sobre uma coluna indexada,
+e fazê-lo na aplicação significaria transferir todas as avaliações para desenhar cinco
+barras.
+
+<Endpoint method="POST" path="/api/app/v1/reviews/write" auth="Token">
+Deixar ou editar uma avaliação.
+</Endpoint>
+
+A escrita é limitada a 10 por minuto, durável. `DELETE` no mesmo caminho remove a sua própria avaliação (20 a cada 5 minutos) e `PUT` vota na de outra pessoa (60 por minuto). Um `kind` desconhecido é `400 unsupported_kind`, um alvo inexistente ou oculto `404 not_found`, e votar na própria avaliação `400 own_review`.
+
+Cada invariante aqui é a do próprio site, **chamada em vez de copiada**: a
+verificação de penalidades, a de engajamento, os limites de texto configurados
+pelo operador, as notificações de menção, o registo de atividades. Uma segunda
+implementação de "esta pessoa pode avaliar esta coisa" é uma que se desvia, e a
+metade que se desvia é sempre a que ninguém está olhando.
+
+<Related>
+- [Autenticação](/learn/api/app/auth)
+- [Inscrições e a aplicação](/learn/account/subscriptions)
+</Related>

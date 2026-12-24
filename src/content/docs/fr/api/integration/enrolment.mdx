@@ -1,0 +1,89 @@
+---
+title: Enrôlement des serveurs
+description: Comment un serveur de jeu obtient son propre identifiant d'intégration au premier démarrage, en prouvant qu'il tourne à l'adresse indiquée par sa fiche.
+navTitle: Enrôlement
+order: 62
+keywords:
+  - "enrolment"
+  - "enrollment"
+  - "server token"
+  - "tmc_enroll"
+  - "credential"
+source:
+  - dev02:godot/gs-server-deploy/docs/enrollment.md
+---
+
+L'enrôlement donne à un serveur son jeton d'[intégration](/learn/api/integration) sans que
+personne n'en copie un à la main. Le serveur demande, le site lui remet un défi, le
+serveur publie le défi dans ses règles A2S, et le site le relit depuis
+l'adresse qu'il **a déjà** pour la fiche.
+
+## Démarrage
+
+<Endpoint method="POST" path="/api/integration/v1/server/enroll" auth="None">
+`{host?, ports}`, avec un à quatre ports. 10 par minute et par adresse.
+</Endpoint>
+
+La réponse est `{enrollment, challenge, rule, server_id, query_address,
+expires_at}`. `rule` vaut `tmc_enroll`, et tout expire au bout de dix minutes.
+`enrollment` est le secret ; le défi est public et inutile sans lui.
+
+| Statut | `code` |
+| --- | --- |
+| `400` | `bad_request`, `no_port` |
+| `403` | `foreign_listing` |
+| `404` | `unknown_server` |
+| `409` | `unclaimed`, `no_address` |
+| `413` | Corps de plus de 4096 octets |
+| `429` | `rate_limited` |
+
+## Finalisation
+
+Publiez `challenge` comme la règle A2S nommée par `rule`, puis :
+
+<Endpoint method="POST" path="/api/integration/v1/server/enroll/complete" auth="None">
+`{enrollment}`, les 64 caractères hexadécimaux du démarrage. 30 par minute.
+</Endpoint>
+
+La réussite est `{token, scopes, server_id}`. `202` avec `{pending: true}` et un
+`code` valant `in_progress`, `challenge_not_seen` ou `no_answer` signifie qu'il faut réessayer.
+Chaque corps d'erreur est `{error, code}` : `error` est une phrase destinée à une personne et
+`code` la valeur à tester. `404 unknown_enrollment`, `409 already_completed`, `unclaimed` ou `no_address`,
+ainsi que `410` (expiré), sont définitifs.
+
+<Callout type="warning" title="Un nouvel enrôlement révoque le dernier jeton">
+Il révoque l'identifiant précédent nommé « Enrolled by the server ». Les identifiants
+que vous avez créés à la main sont laissés tels quels, et un jeton que vous avez mis dans le fichier du serveur
+n'est jamais remplacé.
+</Callout>
+
+## Ce que le jeton permet
+
+`SERVER_STATS`, `SERVER_USERS`, `USER_LOOKUP`, `AVATAR_READ`, `PARTY_READ`,
+`PARTY_STATE`, `PARTY_SESSION`, `PARTY_STATS`, `STATS_READ`, `STATS_WRITE`,
+`LEADERBOARD_WRITE`, `RATING_READ`, `RATING_WRITE`, `ACHIEVEMENTS_WRITE`,
+`PROFILE_READ`, `PROFILE_WRITE`, `SAVES_READ`, `SAVES_WRITE`, `STORE_READ`, `CHAT_READ`, `CHAT_WRITE`,
+`POINTS_WRITE`, `MODERATION_READ`, `MODERATION_WRITE` et `MAP_DATA_READ`.
+
+Chaque route limite le jeton à son propre serveur et au jeu de ce serveur.
+`POINTS_WRITE` ne rapporte rien tant que les points ne sont pas activés pour le jeu et que la
+clé du serveur n'est pas enregistrée (voir [Points d'application](/learn/api/integration/points)). Il n'existe pas
+de `ACHIEVEMENTS_READ`, `AVATAR_WRITE` ni `LISTING_WRITE`. L'import des définitions de succès
+ou de classements d'un jeu exige un identifiant du jeu, pas d'un serveur.
+
+## Avec l'image serveur Godot
+
+`gs-server-deploy` fait tout cela au démarrage (`host/tmc_enroll.gd`). Il faut qu'A2S
+soit activé. Il attend jusqu'à 30 secondes, puis continue et poursuit ses essais en
+arrière-plan ; un jeton arrivé tard est utilisé immédiatement pour la fiche et la connexion,
+et pour la lecture des parties et des avatars après le prochain redémarrage ou changement de jeu. Le
+résultat est écrit dans `listing.json`, lisible uniquement par l'utilisateur du serveur.
+
+Définissez `TMC_ENROLL=off` pour le désactiver. Il ne s'exécute qu'au démarrage réel d'un serveur, pas lors
+d'un auto-test.
+
+<Related>
+- [API d'intégration](/learn/api/integration)
+- [Héberger un serveur](/learn/godot/hosting)
+- [Rapports depuis un serveur](/learn/servers/reporting)
+</Related>

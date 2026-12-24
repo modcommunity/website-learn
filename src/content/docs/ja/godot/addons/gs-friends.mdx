@@ -1,0 +1,100 @@
+---
+title: "gs-friends"
+description: "TMC ウェブサイトから取得するプレイヤーのフレンドリストとプレゼンス — 誰がオンラインで、どのゲーム、どのサーバー、どのパーティーにいるか — そして、どちらの名前も出さずにゲームのパーティーコードや接続コードへ引き渡す「フレンドに参加」。"
+navTitle: "gs-friends"
+order: 192
+badge: new
+keywords:
+  - "friends"
+  - "friends list"
+  - "friend request"
+  - "presence"
+  - "online status"
+  - "rich presence"
+  - "join friend"
+  - "join game"
+  - "heartbeat"
+source:
+  - dev02:godot/gs-friends/README.md
+  - dev02:godot/gs-friends/CLAUDE.md
+  - dev02:godot/gs-friends/docs/design.md
+  - dev02:godot/gs-friends/docs/backbone-contract.md
+  - ../website-city/docs/api/app-social.md
+---
+
+ウェブサイトには以前からフレンド機能がありましたが、ゲームクライアントが持たないセッション Cookie の内側だけでした。そしてゲームに必要な意味での**プレゼンスがありませんでした**。誰がどのサーバーにいて、参加できるのか、という情報です。`gs-friends` はその両方のゲーム側で、ウェブサイトの[アプリ用ルート](/learn/api/app/social)を使います。
+
+`gs-core` が必要です。gs-auth のクライアント、[gs-party](/learn/godot/addons/gs-party) のクライアント、ゲームの接続コードはダックタイピングで呼び出し、名前を指定することはありません。
+
+```gdscript
+var friends := GSFriendsClient.new()
+var app := GSFriendsBackendApp.new()
+app.client = auth          # gs-auth's GSAuthClient: it holds the token and refreshes it
+friends.backend = app
+friends.join_party_fn = func(party_id: String, _friend: GSFriend) -> GSResult:
+    return await party.join(party_id)          # a GSPartyClient, if the game has parties
+friends.connect_fn = func(server_id: int, _friend: GSFriend) -> GSResult:
+    return await game.connect_to_server(server_id)
+add_child(friends)
+
+friends.friend_online.connect(func(f: GSFriend): hud.toast("%s is online" % f.display_name))
+party.joined_party.connect(func(p): friends.set_party(p.id))
+```
+
+## リストの所有者はウェブサイト
+
+フレンド関係の申請、回答、解除はウェブサイトで行われ、ゲームは最後のポーリング時点のスナップショットを保持します（30 秒ごと。サイトからのプッシュはありません）。すべての変更は `GSFriendsBackend` に依頼します。
+
+| | |
+| --- | --- |
+| `GSFriendsBackendApp` | サインイン済みプレイヤーとしてのウェブサイト。 |
+| `GSFriendsBackendLocal` | ウェブサイトのルールを `GSFriendsLocalHub` 上でプロセス内実行 — LAN、オフラインビルド、テストスイート向け。 |
+
+ハブはサイトのルールを、推測ではなくルーターから読み取って持っています。**すでに自分に申請している相手に申請すると、その申請を承認します**。拒否された場合、7 日間待つのは拒否された送信者だけです。回答できるのは宛先だけ、取り下げられるのは送信者だけです（取り下げにクールダウンはありません）。拒否はどちらのバックエンドでも `GSError.detail` にサイトのキーを持ちます — `friends.request.deny.pending`、`friends.request.deny.cooldown`、`presence.deny.detail`。
+
+`GSFriendsClient` は `send_request`、`accept`、`decline`、`cancel_request`（送った申請を `outgoing` の id で取り下げ）、`remove_friend` を提供し、`friend_added`、`friend_removed`、`friend_online`、`friend_offline`、`friend_presence_changed`、`request_received`、`requests_changed`、`friends_changed`、`presence_posted`、`request_failed` を発行します。
+
+## プレゼンス
+
+プレゼンスはフレンドに見えるものです。ステータス（`offline`、`online`、`in_game`、`away`）、ゲーム、サーバー、パーティー、参加可否、そしてゲームが書く 1 行（「ラウンド 3/5」）。ゲームが `set_status`、`set_server`、`set_party`、`set_joinable`、`set_detail` で各要素を設定し、クライアントが送信します。
+
+- **ハートビートで** 45 秒ごとに送信します。サイト側の有効期間は 120 秒なので、プレイヤーが一瞬オフラインに見えるまでに 2 回の送信失敗を許容できます。サイトがより短い `ttlSec` を返した場合、ハートビートはその 40% に短縮されます。
+- **変更時は即座に、デバウンスして**送信します。起点は一連の変更の最初の 1 回です。サーバーへの参加はサーバー、パーティー、「joinable」の順に設定されますが、送信は 1 回です。始まった状態で終わる一連の変更は送信されません。
+- **`go_offline()`** は即座に送信してハートビートを止めます。終了時に呼び出してください。呼ばないと、フレンドには最大 2 分間オンラインに見え、参加しようとされます。送信中のハートビートがあれば待つため、オフラインの送信が遅れた「online」に追い越されることはありません。
+
+## フレンドに参加する
+
+`join(friend_user_id)` は、リストが 30 秒ほど古い可能性があるため、まずそのフレンドに対して新しい `GET presence` を 1 回行い、その後次のいずれかを行います。
+
+1. 参加可能であれば `join_party_fn` でその**パーティー**に参加する。
+2. `connect_fn` で相手の**サーバー**に接続する — パーティーに断られた場合も同様です。プレイヤーはフレンドのいる場所に行きたいと求めたからです（パーティーの拒否は結果の `partyRefused` に残ります。成功時は `value` に、サーバー接続も失敗した場合は `error.context` に入ります）。
+3. `friends.join.deny.notFriend`、`.offline`、`.notJoinable`、`.unsupported` で拒否する — 最後は、ゲームが相手のパーティーにもサーバーにも到達できない場合です。
+
+`GSResult` 以外を返す `join_party_fn` は、黙って成功扱いにせずエラーになります。アプリ用ルートからの素の 404 は、サイトがフレンド用ルートより古い（または別のサイトである）ことを意味します。クライアントはヒントの文言ではなく、エラーのコンテキストにあるフラグで判別します。
+
+プレゼンスはサイトのサーバー **id** を持ちます。アドレスへの変換は `connect_fn` の仕事で、通常は [gs-browser](/learn/godot/addons/gs-browser) を使います。
+
+<Callout type="warning" title="理由を問わず、オフラインは空白">
+期限切れのプレゼンス、送信された `offline`、ウェブサイトで活動を非公開にしているプレイヤーは、すべて同じように読めます。全フィールドが null で、参加不可、タイムスタンプなしです。代わりに「オフライン、最後はサーバー 12」と出すと、非公開のプレイヤーのサーバーが全員に見えてしまいます。3 つとも `GSPresence.has_destination()` は false なので、下流でそれをたどることはできません。
+</Callout>
+
+<Callout type="warning" title="送信はプレゼンス全体を置き換える">
+送信から省いたフィールドは、サイト上で保持されず消去されます。また、プレイヤーの居場所を設定できるのは **game** トークンだけです。デバイストークンの送信では `status` と `detail` は残りますが、サーバー、パーティー、`joinable` は破棄されます。
+</Callout>
+
+<Callout type="info" title="初回ポーリングは静かに、申請は別">
+起動時にすでに遊んでいるフレンド全員分の「オンラインになりました」を出すと、トーストの壁から始まってしまうため、最初のリストは `friends_changed` だけを発行します。保留中の申請はステータスではなく受信箱なので、`request_received` は起動時も含め、初めて確認した各申請に対して発火します。
+</Callout>
+
+<Callout type="info" title="申請 id は整数">
+`GSFriendRequest.id` は `int` です。サイトのフレンド関係 id が整数で、文字列で送り返すと拒否されるためです。一方、パーティー id は文字列です。
+</Callout>
+
+対象外: ブロック、フレンド検索とおすすめ、あらゆる UI — 描画は [gs-ui](/learn/godot/addons/gs-ui)、こちらはシグナルを出すだけです。フレンド用ルートのないサイトは、障害としてではなく INFO で 1 回だけ記録されます。
+
+<Related>
+- [App API: フレンド、プレゼンス、パーティー](/learn/api/app/social)
+- [`gs-party`](/learn/godot/addons/gs-party)
+- [`gs-chat`](/learn/godot/addons/gs-chat)
+- [`gs-auth`](/learn/godot/addons/gs-auth)
+</Related>

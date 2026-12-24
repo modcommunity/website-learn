@@ -1,0 +1,104 @@
+---
+title: "Erfolge"
+description: "Den eigenen Erfolgskatalog eines Spiels deklarieren, die Freischaltungen seiner Spieler einreichen und die eines Spielers zurücklesen – und warum diese nie ein Website-Konto oder Website-Punkte berühren."
+order: 47
+keywords:
+  - "unlock"
+  - "trophy"
+  - "badge"
+  - "catalogue"
+  - "rules"
+  - "gs-achievements"
+source:
+  - src/app/api/integration/v1/achievements
+  - src/types/integration/achievements.ts
+  - src/lib/integration/achievements.ts
+---
+
+Die **eigenen** Erfolge eines Spiels: die, die seine Server deklarieren und melden. Es sind nicht die Mitgliedererfolge der Website (die Stufen, die du durch die Nutzung der Website erreichst), und nichts hier vergibt Website-Punkte. Ein Spieler ist der eigene pseudonyme Schlüssel der Zugangsdaten (derselbe [bereichsgebundene Spielerschlüssel](/learn/api/integration/avatars) wie überall in dieser API) und wird **nie auf ein Website-Konto aufgelöst**.
+
+Der Client ist der Reporter des Addons [gs-achievements](/learn/godot/addons/gs-achievements), und diese Formate sind sein Übertragungsformat. Wie bei den anderen Integrationsrouten nennt kein Body eine App oder einen Server: Die Zugangsdaten entscheiden, wessen Erfolge das sind.
+
+## Den Katalog deklarieren
+
+<Endpoint method="POST" path="/api/integration/v1/achievements/define" auth="Integration" scope="ACHIEVEMENTS_WRITE">
+Sende den gesamten Katalog einmal pro Start. Idempotent: Ein unveränderter Katalog schreibt nichts. `PUT` wird ebenfalls akzeptiert. Die Zugangsdaten müssen auf eine App oder einen ihrer Server beschränkt sein.
+</Endpoint>
+
+```json
+{
+  "achievements": [
+    {
+      "id": "first_blood",
+      "name": "First blood",
+      "description": "Get a kill.",
+      "points": 10,
+      "require_all": true,
+      "rules": [{ "stat": "kills", "op": "at_least", "value": 1, "merge": "sum" }],
+      "category": "combat",
+      "hidden": false,
+      "secret": false,
+      "series": "",
+      "tier": 0
+    }
+  ]
+}
+```
+
+```json
+{ "ok": true, "created": 1, "updated": 0, "unchanged": 0 }
+```
+
+- Die ID ist `id` (oder `key`, der Name der Statistikrouten; werden beide gesendet, müssen sie übereinstimmen). Sie besteht aus Buchstaben, Ziffern, `.`, `_`, `:` oder `-`, bis zu 64 Zeichen.
+- `rules` nimmt 1 bis 16 Bedingungen auf [Statistiken](/learn/api/integration/stats): `op` ist `at_least`, `at_most`, `equals` oder `not_equals`; `merge` ist `sum`, `latest`, `highest` oder `lowest`, das sind die Statistikarten `COUNTER`, `GAUGE`, `BEST` und `LOWEST`.
+- `points` liegt zwischen 0 und 100000 und ist standardmäßig 10; `name` fällt auf die ID zurück.
+- Obergrenzen: **500 Erfolge pro Anfrage und pro Besitzer.** Eine ID zweimal in einer Anfrage ist ein `400`. Die, die die Website namentlich ablehnt, kommen in `refused` zurück, der Rest wird trotzdem angewendet.
+- Ein `app` auf oberster Ebene, das der Reporter sendet, wird ignoriert.
+- `category` und `series` haben höchstens 64 Zeichen, `icon` höchstens 128, `description` höchstens 500 und `name` höchstens 120. `tier` ist 0 bis 1000, und `hidden`, `secret` und `require_all` sind Booleans (`require_all` ist standardmäßig `true`). Der `value` einer Regel liegt innerhalb von ±1e12, `op` ist standardmäßig `at_least` und `merge` `sum`.
+- Zugangsdaten, die weder an eine App noch an einen ihrer Server gebunden sind, ergeben ein `400`; `define` und `unlock` akzeptieren `POST` und `PUT`, das Lesen nur `GET`.
+
+## Freischaltungen einreichen
+
+<Endpoint method="POST" path="/api/integration/v1/achievements/unlock" auth="Integration" scope="ACHIEVEMENTS_WRITE">
+Bis zu **fünfzig** Zeilen `{ player, key, unlockedAt }` pro Anfrage, `unlockedAt` in **Unix-Sekunden**.
+</Endpoint>
+
+```json
+{ "unlocks": [{ "player": "…", "key": "first_blood", "unlockedAt": 1735689600 }] }
+```
+
+```json
+{ "ok": true, "unlocked": 1, "already": 0 }
+```
+
+- **Idempotent pro Spieler und Schlüssel.** Ein wiederholter Batch ändert nichts, und eine zweite Meldung einer Freischaltung verschiebt ihre Zeit nur nach vorn.
+- Der Erfolg muss bereits deklariert sein. Ein unbekannter Schlüssel wird in `refused` genannt, und der Rest des Batches wird angewendet.
+- `unlockedAt` wird zwischen den Jahren 2000 und 2100 akzeptiert, was Millisekunden deutlich ablehnt. Eine Zeit in der Zukunft wird auf jetzt begrenzt statt abgelehnt.
+- Ein `player` in Form einer Konto-ID (`backbone:…`) wird mit `400` abgelehnt, aus demselben Grund wie bei den Bewertungen.
+- Ein fehlerhafter Batch ist ein `400`. Der Reporter verwirft ihn, statt ewig zu wiederholen.
+
+## Die Freischaltungen eines Spielers lesen
+
+<Endpoint method="GET" path="/api/integration/v1/achievements/player" auth="Integration" scope="ACHIEVEMENTS_READ">
+Alle Erfolge, die ein Spieler unter dem Besitzer dieser Zugangsdaten hat, die ältesten zuerst. Nimmt `player` im Query-String.
+</Endpoint>
+
+```json
+{
+  "ok": true,
+  "player": "…",
+  "points": 10,
+  "unlocks": [
+    { "key": "first_blood", "name": "First blood", "description": "Get a kill.",
+      "points": 10, "category": "combat", "icon": "", "unlockedAt": 1735689600 }
+  ]
+}
+```
+
+`points` ist die Summe über diese Freischaltungen, in den eigenen Punkten des Spiels. Die Scopes sind aus demselben Grund wie bei jedem Paar getrennt: Ein HUD, das nur liest, darf nie einreichen können.
+
+<Related>
+- [Statistiken](/learn/api/integration/stats) – was eine Regel liest
+- [gs-achievements](/learn/godot/addons/gs-achievements)
+- [Integrations-API](/learn/api/integration)
+</Related>

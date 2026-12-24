@@ -1,0 +1,88 @@
+---
+title: "gs-locale"
+description: "读取网站自身语言文件的本地化。支持 ICU MessageFormat、CLDR 复数规则、按语言的数字分组、以键本身收尾的回退链以及伪本地化。"
+navTitle: "gs-locale"
+order: 435
+badge: new
+keywords:
+  - "locale"
+  - "localisation"
+  - "localization"
+  - "i18n"
+  - "translation"
+  - "icu"
+  - "messageformat"
+  - "plural"
+  - "cldr"
+  - "pseudo-localisation"
+source:
+  - dev02:godot/gs-locale/README.md
+  - dev02:godot/gs-locale/CLAUDE.md
+  - dev02:godot/gs-locale/docs/design.md
+---
+
+在此之前，**整个系列没有任何本地化**：没有插件或游戏调用 `TranslationServer`，每个界面的每个字符串都是英文字面量。而网站已翻译成九种语言，拒绝 API 请求时返回的是**键**（`party.join.deny.full`）而非文字。gs-locale 无需第二张表，就能把这样的键变成玩家语言的句子。
+
+需要 `gs-core`。别无其他。
+
+```gdscript
+var loc: GSLocale = GSLocaleConfig.new().make().value   # reads res://locales
+label.text = loc.t("party.ready.count", {"count": 3})
+status.text = loc.explain(result.error)                    # a website refusal, in the player's language
+```
+
+## 原样读取网站的目录结构
+
+每种语言一个文件夹，每个领域一个 JSON 文件，内部是嵌套对象：
+
+```
+locales/
+  en/party.json    { "join": { "deny": { "full": "This party is full." } } }
+  de/party.json    { "join": { "deny": { "full": "Diese Party ist voll." } } }
+```
+
+消息的键是文件名加路径，因此 `party.join.deny.full` 在网站 API、语言文件和游戏中是同一个键。`explain()` 渲染详情中带有此类键的 `GSError`，当目录缺少时回退到错误自带的英文消息。
+
+网站文件不复制进插件，因为它们按网站节奏变化。游戏随附所用的文件或拉取它们：[`gs-cloud`](/learn/godot/addons/gs-cloud) 像其他内容一样分发语言包。
+
+## 功能
+
+| | |
+| --- | --- |
+| **ICU 消息** | `{user} joined.`、`{n, number}`、`select`，以及带 `=N` 和 `#` 的 `plural`，可任意嵌套：即网站上 next-intl 渲染的子集。无法解析的模式按原样显示。 |
+| **复数规则** | 按语言使用 CLDR：俄语按末一两位数字在四种形式中选择，法语把零与一归为一类，日语只有一种。规则跟随**模式**的语言，因此给俄语玩家的英文回退按英文处理复数。 |
+| **数字** | 按读者习惯分组：英语 `12,500`，德语 `12.500`，法语 `12 500`。 |
+| **回退** | `pt-BR → pt → en → 键本身`。绝不出现空标签。`missing_keys()` 列出所有请求过但任何语言都没有的键。 |
+| **伪本地化** | `--locale-pseudo true` 把每条消息加重音、加方括号并拉长约三分之一：`[Ŝáɱ ĵóíñéð. ~·~·]`。该屏幕上的纯英文即硬编码字符串；缺少右括号意味着标签在德语中会被裁切。 |
+| **检查** | `catalogue.missing_in("de")` 列出某语言缺少的键；`catalogue.argument_mismatches("de")` 查找占位符与英文不一致的翻译。 |
+
+## 游戏接入点
+
+<Params>
+  <Param name="GSLocaleConfig">
+    `language`、`default_language`、`directory`、`pseudo` 分层配置，因此无需设置界面即可用 `--locale-language de`。`make()` 加载目录并返回翻译器。
+  </Param>
+  <Param name="GSLocale">
+    翻译器：`t`、`explain`、`set_locale`、`chain`、`missing_keys` 和 `locale_changed` 信号。**不是自动加载，也不是 Node**：为四种语言玩家渲染消息的服务器需要四个翻译器。`register()` 把一个放进 `GSRegistry`，供不想指名它的代码查找。
+  </Param>
+  <Param name="GSLocaleCatalogue">
+    locale → 键 → 模式。`load_dir` 读取网站结构；坏文件只拒绝它自己，结果中带有文件、行号和消息。
+  </Param>
+  <Param name="to_translation(tag)">
+    一个只含**无参数**消息的引擎 `Translation`，使启用自动翻译的 `Control` 显示同一目录中的静态文本。`tr()` 不懂 ICU；传给它的复数会露出花括号。
+  </Param>
+</Params>
+
+<Callout type="warning" title="英语复数规则在网站的大多数语言中是错的">
+“1 是单数，其余是复数”能通过所有英文检查，却在俄语、波兰语、法语和葡萄牙语中出错。自检的第一节就是为证明这一点：对一个在其他语言上失败的规则，所有英文检查照样通过。
+</Callout>
+
+<Callout type="info" title="尚未支持">
+从右到左布局（网站没有 RTL 语言）、日期和时间格式（`{d, date}` 显示原始值）、序数（`selectordinal` 按复数解析，对“1st, 2nd”不正确）以及 CJK 字体回退（属于主题决定，而非字符串问题）。
+</Callout>
+
+<Related>
+- [`gs-ui`](/learn/godot/addons/gs-ui)
+- [`gs-settings`](/learn/godot/addons/gs-settings)
+- [`gs-cloud`](/learn/godot/addons/gs-cloud)
+</Related>

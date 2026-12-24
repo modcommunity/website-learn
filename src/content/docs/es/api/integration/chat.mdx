@@ -1,0 +1,132 @@
+---
+title: "Relé de chat"
+description: "Retransmitir el chat del juego al sitio, inyectar el chat del sitio de vuelta en el juego e indicar al sitio qué comandos de consola acepta tu servidor."
+order: 20
+badge: updated
+keywords:
+  - "relay"
+  - "chat"
+  - "commands"
+  - "slash commands"
+  - "composer"
+source:
+  - docs/api/integration-api.md
+  - src/app/api/integration/v1/chat/commands
+  - src/types/integration/ingest.ts
+---
+
+Sin un relé, la conversación de una party queda en una sala que ninguno de los jugadores de la partida puede ver. Estos dos endpoints cierran ese circuito.
+
+## Chat del juego → el sitio
+
+<Endpoint method="POST" path="/api/integration/v1/chat" auth="Integration" scope="CHAT_WRITE">
+Retransmite una línea del chat del juego.
+</Endpoint>
+
+```json
+{
+  "partyId": "4471",
+  "player": { "name": "Ashley", "steamId": "76561198000000000" },
+  "body": "nice shot",
+  "ts": 1753822850
+}
+```
+
+`player.name` es obligatorio (de 1 a 128 caracteres), `steamId` y `gameId` son opcionales, y `body` tiene al menos un carácter y como máximo el límite de mensajes de chat del sitio (4.000 por defecto). La respuesta es `{ "ok": true, "id": "8815" }`, el id de la línea publicada.
+
+Omite `partyId` para publicar en cambio en la sala de relé del juego **propia del servidor**. Esa forma requiere una credencial con ámbito de servidor; cualquier otra clase se rechaza con `403`. No hace falta `serverId` y, si lo envías, debe ser el servidor de tu propia credencial. Con `partyId` se aplican las comprobaciones habituales de party (`403` fuera de tu servidor o app, `404`, `409` una vez terminada la party).
+
+<Callout type="warning" title="El cuerpo es texto plano y se escapa al entrar">
+Se renderiza con el mismo proceso Markdown que el resto del sitio, y cualquiera en tu servidor puede escribir en tu cuadro de chat; así que un jugador no debe poder publicar aquí una imagen, una incrustación o un encabezado escribiéndolo en el juego.
+</Callout>
+
+Un autor que no podamos identificar conserva su nombre del juego y no enlaza a ningún sitio. **Un mensaje nunca se muestra como si lo hubiera dicho un miembro del sitio a menos que de verdad hayamos resuelto uno.**
+
+## El sitio → dentro del juego
+
+<Endpoint method="GET" path="/api/integration/v1/chat/outbound" auth="Integration" scope="CHAT_READ">
+Líneas escritas en el sitio que deben inyectarse en el juego.
+</Endpoint>
+
+```
+GET /api/integration/v1/chat/outbound?since=8813&limit=50
+```
+
+`since` es un id de mensaje y `limit` va de 1 a 100 (50 por defecto). Los mensajes llegan del más antiguo al más nuevo, y `newest` es el id que hay que enviar como `since` la próxima vez, o `null` cuando no hay ninguno (también cuando el servidor aún no tiene sala de relé).
+
+```json
+{
+  "ok": true,
+  "messages": [
+    {
+      "id": "8814",
+      "at": "2026-07-29T20:41:02.000Z",
+      "author": "Ashley",
+      "authorId": "clx…",
+      "body": "rotating to B",
+      "muted": false
+    }
+  ],
+  "newest": "8814"
+}
+```
+
+**Solo credenciales con ámbito de servidor**; cualquier otra clase recibe `403`. Sirve la sala de relé propia del servidor **más** la sala de cualquier party en curso en ese servidor.
+
+### El cursor es un id, no una marca de tiempo
+
+Consulta con el `id` más alto que ya hayas inyectado. Dos mensajes pueden compartir un milisegundo, y un cursor por marca de tiempo saltaría o volvería a entregar una línea.
+
+Una página son las `limit` líneas **más recientes** posteriores a `since`, no las más antiguas. Si han llegado más de `limit` líneas desde tu última consulta, las más antiguas se omiten; consulta con la frecuencia suficiente para que una página cubra el hueco, o sube `limit` a 100.
+
+Llamarlo **sin** `since` devuelve la página más reciente, así que un mod recién reiniciado no reproduce todo el historial en el juego.
+
+### Qué se devuelve
+
+Solo mensajes escritos en el sitio. Las líneas que vinieron *del* juego se excluyen (devolverlas crearía un bucle), igual que las líneas de sistema, que son nuestra contabilidad interna y no significan nada en el juego. Los mensajes borrados y ocultos también se excluyen.
+
+`author` es el nombre del autor en el **sitio**, para que puedas etiquetar la línea en el juego como procedente del sitio web y no de un jugador que está a su lado.
+
+`muted: true` significa que el autor no estaba en la party cuando lo escribió. El sitio los muestra atenuados, y quizá tú también quieras omitirlos o restarles importancia.
+
+## Indicar al sitio qué comandos aceptas
+
+<Endpoint method="POST" path="/api/integration/v1/chat/commands" auth="Integration" scope="CHAT_WRITE">
+Lo que este servidor acepta como comandos de consola, para que el editor de chat del sitio pueda ofrecerlos cuando un miembro escribe `/`. **Solo credenciales con ámbito de servidor.**
+</Endpoint>
+
+La lista viene del servidor porque solo el servidor la tiene. Un miembro que escribe `/` en un chat de juego retransmitido está escribiendo en una máquina que no controlamos, cuya tabla de comandos depende del juego cargado y de los módulos instalados por el operador; una lista fija aquí quedaría obsoleta la primera vez que cambiara cualquiera de los dos.
+
+<Params>
+  <Param name="commands" type="array" required>
+    Hasta 256, y el campo debe estar presente. Cada uno tiene un `name` (una palabra de letras, dígitos y `_ . + -`, como máximo 64 caracteres, sin prefijo) y opcionalmente `usage` (`<map_id>`, `[reason]`, como máximo 128), una `description` de una línea (como máximo 256), `chatAllowed` (booleano, `false` si se omite) y `permission` (como máximo 64).
+  </Param>
+  <Param name="prefix" type="string">
+    El prefijo que los miembros escriben delante, como máximo 4 caracteres: **solo para la etiqueta del menú**. El disparador propio del sitio es `/` y sigue siendo `/` diga lo que diga esto: es lo que hace el teclado de un miembro, no lo que analiza tu servidor. Un servidor con el prefijo `!` sigue teniendo aquí un menú `/` y recibe la línea que espera, porque el relé escribe el prefijo al entrar.
+  </Param>
+</Params>
+
+<Callout type="warning" title="Nada de lo que envíes aquí es un permiso">
+Tu servidor decide cada vez, con su propio archivo de administradores, qué puede ejecutar un miembro concreto. `permission` y `chatAllowed` son **texto para el menú**. Un informe que afirme que un comando no necesita nada, por tanto, no concede nada; y esa es la propiedad que hace seguro aceptar esta lista de un programa externo.
+</Callout>
+
+La carga es **absoluta, no incremental**: sustituye lo que tenemos. Un comando que el operador ha quitado debe desaparecer del menú, y una fusión no puede expresarlo. Una lista vacía es la forma en que un servidor desactiva el menú.
+
+De nuestro lado ocurren dos cosas que conviene saber. Los nombres se deduplican sin distinguir mayúsculas antes de escribir, así que una carga que nombra `map` y `Map` no hace fallar todo el lote; de lo contrario, el operador lo leería como «el sitio rechaza mi lista de comandos» en vez de «has puesto uno dos veces». Y la sustitución es una sola transacción, así que un servidor que informa mientras un miembro tiene el menú abierto nunca puede mostrarle primero una lista vacía y luego una completa.
+
+Una credencial con ámbito de app se rechaza con `403`: cubre todos los servidores de la app, y una lista de comandos publicada con ella no tendría servidor al que pertenecer. La respuesta es `{ "ok": true, "count": 12 }`, el número de comandos conservados tras descartar duplicados.
+
+## Retención
+
+El chat retransmitido **no tiene límite por informe**, y no es un descuido: retransmitir es precisamente *para lo que* sirve el endpoint, así que el único límite honesto es tu tasa de peticiones.
+
+Se limita por el otro extremo: una tarea de purga recorta las líneas retransmitidas según una ventana de retención, 30 días por defecto.
+
+<Callout type="warning" title="No trates el relé de chat como almacenamiento duradero">
+Si una línea importa más allá de la sala donde se dijo, guarda tu propia copia.
+</Callout>
+
+<Related>
+- [Parties](/learn/api/integration/parties)
+- [Integrar un juego](/learn/parties/integration)
+</Related>

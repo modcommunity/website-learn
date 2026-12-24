@@ -1,0 +1,117 @@
+---
+title: "Explorar"
+description: "Una sola forma de fila para cada tipo de contenido, el conjunto completo de filtros, paginación por cursor y las facetas que rellenan un panel de filtros."
+order: 20
+source:
+  - src/types/app-api/contract.ts
+---
+
+<Endpoint method="GET" path="/api/app/v1/browse" auth="Optional">
+Explora cualquier tipo de contenido. Una sola forma de respuesta, sea cual sea el tipo.
+</Endpoint>
+
+El token es opcional: una app sin sesión explora las mismas filas públicas, y el token sirve para contar el límite (300 por minuto, dimensionado para una dirección compartida) y para resolver `mine`. `mine` sin token no tiene a qué resolverse y no filtra nada.
+
+## Una fila para cada tipo
+
+La app dibuja una sola cuadrícula, así que cada tipo (asset, mod, servidor, mapa, artículo, comunidad, colección, usuario) vuelve con la **misma forma de resumen**. Normalizar en el servidor es el único lugar donde puede hacerse una sola vez.
+
+Un servidor lleva además un bloque en vivo; los demás tipos no.
+
+## Filtros
+
+Todos los filtros son opcionales, y **los filtros que un tipo no puede expresar se ignoran en lugar de rechazarse**. Un panel de filtros que sobrevive a un cambio de tipo vale más que un `400`.
+
+### En todas partes
+
+| Parámetro | |
+| --- | --- |
+| `kind` | Obligatorio: `asset`, `mod`, `server`, `serverMap`, `article`, `community`, `collection` o `user` |
+| `search` | Texto libre, hasta 128 caracteres |
+| `apps` | Ids de apps, como máximo 50 |
+| `categories` | Ids de categorías, como máximo 50 |
+| `tags` | Ids de etiquetas, como máximo 50 |
+| `tagsOr` | **Por defecto, Y entre etiquetas**; `true` cambia a CUALQUIERA |
+| `communityId` | |
+| `ownerId` | |
+| `nsfw`, `archived` | |
+| `mine` | Los elementos propios del usuario con sesión. Se resuelve en el servidor a partir del token y prevalece sobre un `ownerId` explícito |
+| `environment` | `ALL` / `SERVER` / `CLIENT`: mods y assets |
+
+Las etiquetas se combinan con Y por defecto porque los chips de la app se leen como «todas estas».
+
+### Solo servidores
+
+| Parámetro | |
+| --- | --- |
+| `onlineOnly` | |
+| `mapName` | Coincidencia de subcadena en el mapa actual |
+| `countries` | Ids de países, de `/facets`, como máximo 50 |
+| `os` | `WINDOWS` / `LINUX` / `MAC` |
+| `password`, `secure`, `isOfficial` | |
+| `hideEmpty`, `hideFull` | |
+| `minUsers`, `maxUsers` | **Población** actual |
+| `minSlots`, `maxSlots` | **Capacidad**, con nombres distintos para no confundirlas |
+| `wasOnline` | Visto en línea dentro de la ventana de inactividad |
+| `adultAges` | Limitar a servidores cuya **comunidad** declara una de estas edades mínimas (`NONE`, `ADULT_18`, `ADULT_21`, …), como máximo 8 |
+
+<Callout type="warning" title="`wasOnline` no es `alguna vez ha estado en línea`">
+Significa «visto en línea dentro de la ventana de eliminación por inactividad». El campo propio del sitio lleva la misma advertencia.
+</Callout>
+
+`adultAges` **solo incluye, nunca es una lista de exclusión**: un array vacío o ausente no aplica ninguna restricción. Aquí nada verifica la edad de nadie; respeta lo que una comunidad dice de sí misma. Consulta [Comunidades](/learn/content/communities).
+
+### Ordenación y paginación
+
+| Parámetro | Por defecto |
+| --- | --- |
+| `sort` | `createdAt`. También `lastEdit`, `name`, `views`, `downloads`, `rating`, `reviews`, `favorites` y, para servidores, `curUsers`, `maxUsers`, `avgUsers`, `bots`, `map`, `lastOnline`, `lastScanned` |
+| `sortDir` | `desc` |
+| `timeRange` | `all`; también `24h`, `7d`, `30d` |
+| `limit` | 30, de 1 a 50 |
+| `cursor` | — |
+
+Una ordenación que un tipo no admite se ignora en lugar de rechazarse, y `players` es la grafía antigua de `curUsers`, todavía aceptada porque las apps instaladas siguen enviándola. **Solo paginación por cursor.** Las cuadrículas de la app son infinitas, nunca numeradas.
+
+```json
+{
+  "items": [ ],
+  "nextCursor": "…",
+  "total": 1284
+}
+```
+
+`nextCursor` es `null` al final. `total` está presente cuando el backend puede calcularlo a bajo coste y es `null` en caso contrario: es un detalle, no un compromiso.
+
+### Booleanos en una cadena de consulta
+
+Cada indicador booleano aquí es de **activación explícita**, así que todo lo que no sea afirmativo se lee como falso. Es deliberado: una conversión ingenua leería la cadena `"false"` como `true`, justo el valor predeterminado equivocado para un filtro.
+
+## Facetas
+
+<Endpoint method="GET" path="/api/app/v1/facets" auth="Optional">
+Facetas de la barra lateral, para que los filtros de la app se rellenen con datos reales y no con una lista fija. Recibe `kind` como parámetro de consulta (obligatorio) y está limitado a 120 por minuto.
+</Endpoint>
+
+Devuelve `apps`, `categories` y `countries`, cada uno con un `count` para ese tipo. No hay faceta de etiquetas. Los tipos sin juego (comunidades, colecciones, usuarios) no reciben apps, y solo los servidores reciben países, limitados a los que alojan al menos uno. La configuración de consulta que la app necesita para sondear los servidores de un juego **no** está aquí: es el bloque `query` del resumen de cada servidor (`protocols`, `timeoutMs`, `swapGamePort`, `portOffset`), que es `null` cuando el juego no declara ningún protocolo o el propietario ocultó los datos de red.
+
+## Un elemento
+
+<Endpoint method="GET" path="/api/app/v1/content/{kind}/{id}" auth="Optional">
+La página completa de un solo elemento. Limitado a 300 por minuto. Un tipo desconocido o un id que no se resuelve dan `404 not_found`.
+</Endpoint>
+
+La carga de detalle incluye un `summary` **idéntico byte a byte a la fila del explorador de ese elemento**, así que una app que llegó desde una cuadrícula no tiene que conciliar dos versiones de lo mismo.
+
+Además del resumen lleva lanzamientos, multimedia, enlaces y dependencias.
+
+### Las dependencias vuelven en forma reducida
+
+Una dependencia es un nombre, un id, algo que dibujar y el **tipo de arista**, no un resumen completo. La app las muestra como lista y las usa para responder una sola pregunta (*¿qué más necesito y habrá algún conflicto?*), así que una fila de tarjeta triplicaría la carga para una pantalla que no muestra nada de ello. Al tocar una se navega por tipo e id, lo que obtiene la fila real.
+
+El tipo de arista viaja precisamente porque reducir todas las aristas a «dependencias» convierte *«estos dos no deben instalarse juntos»* en *«instala también este»*. Consulta [Dependencias](/learn/content/relations/dependencies).
+
+<Related>
+- [Biblioteca](/learn/api/app/library)
+- [Elementos de contenido](/learn/content)
+</Related>

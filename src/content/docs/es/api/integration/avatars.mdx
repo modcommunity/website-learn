@@ -1,0 +1,123 @@
+---
+title: "Avatares"
+description: "Leer y publicar el avatar de un jugador mediante su clave con ámbito, el formato del documento y por qué un servidor nunca conoce un id de cuenta."
+order: 50
+keywords:
+  - "cosmetics"
+  - "skins"
+  - "character"
+  - "backbone"
+  - "gs-user-avatar"
+  - "godot"
+  - "scoped key"
+source:
+  - docs/api/avatar-protocol.md
+  - src/app/api/integration/v1/user/[key]/avatar
+  - src/app/api/avatar/v1
+---
+
+El avatar de un jugador lo acompaña de un servidor a otro. Con estos endpoints un juego lee qué aspecto tiene un jugador y, con un segundo ámbito, publica un cambio en su nombre.
+
+Son lo que llama el addon de Godot de código abierto [`user-avatar`](https://github.com/gamespice-platform/user-avatar), y ese addon es la implementación de referencia de todo el protocolo: si él y esta página discrepan, el código tiene razón y esto es un error. Lo que sigue es lo que necesita un integrador en este sitio.
+
+## Los endpoints
+
+<Endpoint method="GET" path="/api/integration/v1/user/{key}/avatar" auth="Integration" scope="AVATAR_READ">
+Qué aspecto tiene este jugador.
+</Endpoint>
+
+```json
+{
+  "avatar": {
+    "version": 1,
+    "schema_id": "builtin",
+    "parts": { "top": "top.jacket" },
+    "colours": { "top": ["2b4c7e"] }
+  },
+  "digest": "81ac5b2e0a82a697",
+  "schema": { "id": "builtin", "version": 1 },
+  "saved": true,
+  "twoD": { "url": "https://…/avatar-2d.png", "digest": "3f1c…", "width": 128, "height": 128 },
+  "updatedAt": "2026-08-27T10:04:00.000Z"
+}
+```
+
+`saved` merece la pena. El documento nunca falta (un jugador que nunca ha abierto un editor recibe los valores por defecto del esquema, que es una figura vestida y no un hueco), así que esta es la **única** forma de distinguir «este es él» de «este es el aspecto de cualquiera».
+
+El `digest` tiene dieciséis caracteres y es lo que permite que un marcador de treinta jugadores lleve treinta digests y solo descargue los documentos que aún no tiene.
+
+<Endpoint method="PUT" path="/api/integration/v1/user/{key}/avatar" auth="Integration" scope="AVATAR_WRITE">
+Publica un documento en nombre del jugador.
+</Endpoint>
+
+<Endpoint method="DELETE" path="/api/integration/v1/user/{key}/avatar" auth="Integration" scope="AVATAR_WRITE">
+Olvídalo. La siguiente lectura vuelve a los valores por defecto del conjunto de assets.
+</Endpoint>
+
+El cuerpo del `PUT` es el propio documento del avatar: `version` (un número entero), `schema_id` (como máximo 64 caracteres), `parts` (ranura a id de pieza, ambos de 64 caracteres como máximo) y `colours` (ranura a un máximo de tres cadenas de color de 16 caracteres como máximo). Todos los campos son opcionales. La respuesta es el documento almacenado con la misma forma que en la lectura. `DELETE` responde `{ "ok": true }`.
+
+Un `{key}` que no tenga de 8 a 64 caracteres de letras, dígitos, `_` o `-` no puede pertenecer a nadie y responde `404` con `No such player.`, como una clave de otro ámbito. Cuando el sitio tiene los avatares desactivados, todos los verbos responden en cambio `404` con `Avatars are not available on this site.`.
+
+Escribir es un **ámbito aparte del de lectura** porque cambia cómo se ve ese miembro en el sitio y en todos los demás juegos. Casi todos los servidores necesitan dibujar a sus jugadores; casi ninguno necesita vestirlos.
+
+Dos lecturas públicas no necesitan credencial alguna, porque describen contenido y no a una persona:
+
+| | |
+| --- | --- |
+| `GET /api/avatar/v1/schema` | El conjunto de assets, como `GSAvatarSchema` |
+| `GET /api/avatar/v1/manifest` | El mismo conjunto de assets en la forma propia del sitio web |
+
+Guarda el esquema en caché. Cambia cuando un operador despliega assets nuevos (semanas, no segundos) y la respuesta lo indica en `Cache-Control`.
+
+## La clave del jugador
+
+<Callout type="danger" title="`{key}` no es un id de miembro">
+Es una derivación por ámbito, así que **el mismo miembro es una clave distinta en cada servidor**. Dos operadores no pueden comparar registros y reconstruir los movimientos de alguien por la plataforma.
+</Callout>
+
+```
+key = base64url(HMAC-SHA256(secret, scope + U+001F + account_id))[:22]
+```
+
+- **`scope`** identifica el servidor o la comunidad. Aquí es el objetivo propio de la credencial: `server:412`, `app:7`.
+- **`secret`** nunca sale de nuestras manos. Sobre esa propiedad descansa todo: un servidor capaz de calcular la derivación podría correlacionar jugadores por su cuenta, y la limitación por ámbito sería puro teatro.
+- Es un **MAC con clave, no un hash.** Un hash sin clave de un id de cuenta se invierte enumerando la población, lo que lleva aproximadamente un segundo.
+- **22 caracteres base64url** (132 bits), porque una clave se pega en registros, archivos de baneos y URL, y 43 caracteres es inutilizable.
+
+Una clave es estable para ese jugador en ese servidor (así funcionan baneos, perfiles y avatares) y distinta en cualquier otro ámbito.
+
+Tu credencial resuelve claves **solo en su propio ámbito**. Una clave del ámbito de otro servidor responde `404`, que es también lo que responde un jugador desconocido.
+
+### Cómo obtiene una tu servidor
+
+**De un ticket de conexión (preferido).** El flujo de tickets de `gs-auth` genera un token firmado de corta duración, limitado a una audiencia y de un solo uso, que el servidor verifica sin conexión. La clave con ámbito va dentro, así que el servidor conoce la clave **y** que el jugador es realmente quien la clave dice.
+
+**Desde el cliente**, mediante [`POST /api/app/v1/play/scope-key`](/learn/api/app/play#la-clave-de-jugador-con-ámbito). Más sencillo y suficiente para un despliegue amistoso, pero una clave es un **identificador, no una prueba**: un cliente puede presentar una clave que le haya dado otra persona. Lo que consigue con ello es llevar la ropa de otro jugador, porque todo lo que hay tras la clave está limitado a tu propia credencial. Donde importe, usa un ticket.
+
+## `404` es una respuesta normal
+
+Un jugador que entra por primera vez es lo habitual, y el cliente debe tratar `404` como «este jugador aún no tiene avatar» y no como un fallo. Un servidor que lo tratara como error rechazaría a todos los jugadores nuevos.
+
+## Qué se repara y lo único que no
+
+Al escribir, un documento con un **`schema_id` distinto es un `409`** (`{ "error": "…", "reason": "…" }`): nada de él significa nada aquí, así que no hay nada que reparar, y restablecer en silencio al jugador a los valores por defecto informando de éxito es como alguien pierde un avatar en el que ha invertido diez minutos.
+
+Todo lo demás se degrada en vez de rechazarse: una pieza desconocida vuelve a la predeterminada de la ranura, una pieza archivada en la ranura equivocada se descarta, un color fuera de la paleta se conserva. Retirar una pieza o añadir una ranura obligatoria invalida todos los documentos existentes, y rechazarlos significaría que un jugador que lleva un mes sin entrar se encontrara con un error en vez de con un sombrero algo distinto.
+
+<Callout type="info" title="El cliente del propio jugador usa otra dirección">
+`GET` y `PUT /api/app/v1/avatar` son los mismos documentos dirigidos como «yo», autenticados con el token de app del propio jugador. En esa dirección no hay a propósito ninguna clave con ámbito: la limitación existe para que un *servidor* no pueda correlacionar a un jugador, y alguien que pregunta por sí mismo no tiene nada de lo que protegerse.
+</Callout>
+
+## Protección contra repetición
+
+Una escritura puede llevar `ts` (**segundos** Unix) y `nonce`, exactamente como [cualquier otra escritura de integración](/learn/api/authentication#protección-contra-repeticiones-en-escrituras).
+
+Aquí valen menos que en un endpoint de estadísticas (un `PUT` repetido reescribe el mismo avatar y un `DELETE` repetido borra uno ya borrado, así que ambos son idempotentes). Lo que acotan es cuánto tiempo sigue siendo útil una publicación *capturada*.
+
+**No forman parte del documento** y nunca deben tratarse como ranuras.
+
+<Related>
+- [Juego y avatares](/learn/api/app/play): la mitad del propio jugador
+- [Estadísticas](/learn/api/integration/stats): la misma clave con ámbito, usada para cifras
+- [Tu perfil](/learn/account/profile)
+</Related>

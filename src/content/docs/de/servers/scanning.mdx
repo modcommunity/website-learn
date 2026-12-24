@@ -1,0 +1,181 @@
+---
+title: "Wie das Scannen funktioniert"
+description: "Discovery, Abfrageprotokolle, die Scan-Warteschlange und ihre sieben Stufen, Portreparatur und die automatischen Detektoren, die einen Eintrag markieren."
+order: 20
+badge: new
+keywords:
+  - "a2s"
+  - "query port"
+  - "spy"
+  - "uptime"
+  - "offline"
+  - "player count"
+  - "heartbeat"
+  - "ping"
+source:
+  - prisma/models/spy.prisma
+  - prisma/models/spy-scanner.prisma
+  - prisma/models/spy-seed.prisma
+  - prisma/models/spy-protocol-port.prisma
+  - src/types/server/scan_tier.ts
+  - src/lib/server/scan-queue.ts
+---
+
+Der Scanner – intern **Spy** – macht aus einer Adresse einen Live-Eintrag. Er läuft fortlaufend gegen rund zwei Millionen Server, und wie oft er bei deinem vorbeikommt, ist nicht willkürlich.
+
+## Die drei Prozesse
+
+Ein Scanner-Deployment führt drei unabhängige Dinge aus:
+
+<Params>
+  <Param name="Scanner">
+    Server aus der Fälligkeits-Warteschlange holen und abfragen. Das ist der Großteil der Arbeit und die Quelle von allem auf der Seite eines Servers.
+  </Param>
+  <Param name="Seeds">
+    Discovery. Sie findet Server, die noch nicht in der Datenbank sind. Vier Arten – siehe unten.
+  </Param>
+  <Param name="Die Party-Warteschlange">
+    Eine kurze, separate Warteschlange für Server, die eine laufende [Party](/learn/parties) von Drittanbietern hosten. Sie ist von den Scannern getrennt, weil sie nicht mit ihnen um die Rotation konkurrieren darf, sie legt keine Server an und hat daher nichts mit Seeds zu tun, und sie ist durch die Zahl laufender Partys begrenzt statt durch die Größe der Flotte – was ein viel kürzeres Intervall erschwinglich macht.
+  </Param>
+</Params>
+
+## Discovery: die vier Seed-Typen
+
+| Typ | Findet Server durch |
+| --- | --- |
+| `VMS` | Valves Master-Server-Liste über die Steam Web API |
+| `TS3` | Aufzählen der virtuellen Server hinter einem TeamSpeak-3-ServerQuery-Port – ein Host stellt viele virtuelle Server auf unzusammenhängenden Voice-Ports bereit, und nur der Query-Port kann sie benennen |
+| `WEB` | Auslesen einer öffentlichen Serverliste von einer Webseite |
+| `SWEEP` | Abtasten benachbarter Ports auf Adressen, die wir schon haben |
+
+`SWEEP` ist der interessante. Jeder andere Typ findet Server, die **jemand veröffentlicht hat**. Dieser findet die, die niemand veröffentlicht hat: Gameserver kommen in Blöcken, eine Maschine, die einen betreibt, betreibt meist weitere auf den Ports daneben. Er besucht nur Adressen, die schon in der Datenbank sind – es gibt kein Netblock-Feld und bewusst keine Möglichkeit, eines hinzuzufügen.
+
+### Anreicherung
+
+Was ein Seed liefert, ist eine **Behauptung**. Eine Folgeabfrage ersetzt sie durch das, was der Server selbst meldet, und verwirft Kandidaten, die nichts antworten.
+
+Ein abgefragter Server kann auch korrigieren, unter welcher App er geführt wird, anhand des Spielverzeichnisses, das seine eigene Abfrage liefert – die eine Kennung, die sein Betreiber nicht beiläufig ändern kann. Diese Korrektur ist **standardmäßig aus**, weil sie nur richtig ist, wenn die Abfrage die vertrauenswürdigere Quelle ist: Ein gescrapter Eintrag mit „tf2“ ist eine prüfenswerte Behauptung; Valves Master-Server hat die Frage schon beantwortet.
+
+## Abfrageprotokolle
+
+| | |
+| --- | --- |
+| `A2S` | Source / GoldSrc |
+| `MINECRAFT`, `MINECRAFT_SLP` | |
+| `QUAKE3` | |
+| `GAMESPY1`–`GAMESPY4` | |
+| `FROSTBITE` | |
+| `SAMP`, `GTA_NETWORK`, `GTA_RAGE`, `FIVEM` | |
+| `SCUM`, `HYTALE_NITRADO` | |
+| `TEAMSPEAK3`, `DISCORD` | Voice-Plattformen |
+| `PALWORLD_REST` | Palworlds eigene REST-API |
+
+`PALWORLD_REST` ist der Sonderfall: Es ist das einzige Protokoll, das **Zugangsdaten** braucht (das Admin-Passwort des Servers), daher hält der Scanner diese in seiner eigenen lokalen Konfiguration und überspringt jeden Server, für den er keine hat. Nutze es *zusammen mit* `A2S` statt stattdessen – A2S antwortet für jeden Palworld-Server, liefert aber eine leere Spielerliste, und die REST-API ist die einzige Quelle für die Spielerliste, die echte maximale Spielerzahl und die Einstellungen.
+
+Welche Protokolle probiert werden, auf welchen Ports, mit welchen Timeouts und Wiederholungen, wird **pro App** konfiguriert. Siehe [Apps](/learn/content/apps#serverkonfiguration).
+
+## Den Query-Port finden
+
+Der *Query*-Port eines Servers ist das Einzige, was die Discovery nicht ableiten kann. Die Adresse ist veröffentlicht, der Spiel-Port meist auch, und der Query-Port ist das, was das Control-Panel des Hosts vergeben hat – deshalb ist ein gespeicherter Query-Port manchmal schlicht falsch und zeigt auf einen Nachbarserver oder ins Leere.
+
+Es gibt genug Anhaltspunkte: Jedes Protokoll hat eine Handvoll Ports, auf denen es fast immer läuft, weil Spiele einen Standard mitbringen und Panels davon ausgehend blockweise vergeben. Dieses Wissen ist eine Tabelle, die ein Betreiber bearbeiten kann – wer also bemerkt, dass ein neuer Hoster Rust-Server auf 28080 vergibt, kann ohne Scanner-Release reagieren.
+
+Über Einträge, deren Port falsch aussieht, laufen zwei Reparaturdurchläufe:
+
+<Params>
+  <Param name="Der schnelle Durchlauf">
+    Probiert die wahrscheinlichen Ports des Protokolls. Repariert die meisten Zeilen.
+  </Param>
+  <Param name="Der gründliche Durchlauf">
+    Geht den gesamten Portraum mit **einer Probe alle dreißig Sekunden** ab – das Einzige, was eine Reparatur von einem Portscan fremder Rechner unterscheidet und einen vollständigen Durchlauf einer Adresse auf etwa 23 Tage bringt.
+
+    Kein Lauf lebt so lange, daher gehört der Fortschritt zur **Zeile**: Jeder Durchlauf deckt ein Stück ab, notiert, wo er aufgehört hat, und der nächste macht dort weiter.
+  </Param>
+</Params>
+
+Jeder Durchlauf führt seinen eigenen Cursor. Sie sind unabhängig, und ein gemeinsamer würde bedeuten, dass ein stundenlanges tiefes Stück als Schnellprüfung zählt – die Zeile vor dem Durchlauf verbirgt, der die meisten repariert – und jeder schnelle Durchlauf die Ruhezeit des tiefen zurücksetzt, sodass kein Tiefendurchlauf je vorankäme.
+
+Beide erfassen ihr Ergebnis, **auch wenn sie nichts gefunden haben**, was verhindert, dass dieselbe hoffnungslose Adresse jede Nacht erneut abgetastet wird.
+
+## Die Scan-Warteschlange
+
+Jeder Server hat seinen **eigenen Fälligkeitszeitpunkt** und eine **Stufe**. Die Warteschlange liest „was ist fällig, dringendste Stufe zuerst“.
+
+### Warum keine einzige flache Warteschlange
+
+Früher zog der Scanner aus einer Liste, sortiert nach „am längsten nicht gescannt“. Bei zwei Millionen Zeilen wird aus „alles frisch halten“ dann „in jedem Zyklus die ganze Tabelle scannen“, was nicht möglich ist – also tauschte eine Reihe von Zählern regelmäßig den ganzen Filtersatz aus, damit ein anderer Ausschnitt der Tabelle drankam. Ein Server mit 200 Spielern und beanspruchtem Besitzer wurde genauso oft gescannt wie eine tote IP, die nie geantwortet hatte.
+
+Fälligkeitszeiten pro Server ersetzen das. Die Last ist kein Wettlauf mehr, sondern ein Regler.
+
+### Die Stufen
+
+Nach Dringlichkeit geordnet. **Diese Takte sind Standardwerte und vom Betreiber konfigurierbar** – fest ist die *Spur*, in der jede Serverklasse landet.
+
+| Stufe | Takt | Enthält |
+| :-: | --- | --- |
+| 0 | So bald wie möglich | Ein erzwungener Neuscan (eine Beanspruchung, ein Moderator, jemand, der das Hinzufügen-Formular beobachtet) – und noch nie gescannte Server |
+| 1 | ~1 min | Der beanspruchte Server eines **Unterstützers** und ein Server mit einer **laufenden Party** |
+| 2 | ~2 min 30 s | Beansprucht und online |
+| 3 | ~3 min 30 s | **Aktiv** – gerade Spieler drauf, oder leer, aber meist genutzt |
+| 4 | ~5 min | Beansprucht und offline; gerade offline gegangen |
+| 5 | ~10 min | Online und leer; offline, aber erst seit Kurzem |
+| 6 | ~30 min | Seit langer Zeit offline |
+| 7 | ~12 h | **Markierte** Server und Adressen, die noch nie geantwortet haben |
+
+Nur nach Fälligkeit zu sortieren würde „sechs Stunden überfällig bei 24-Stunden-Takt“ dringender machen als „eine Minute überfällig bei Zwei-Minuten-Takt“ – sobald der Scanner zurückfiel, verdrängte der langsame Ramsch genau die Server, die die Takte frisch halten sollen. Die Stufenspalte verhindert das.
+
+<Callout type="info" title="Stufe 3 ist bewusst eng">
+Sie enthält genau die Server, die **laufen und genutzt werden** – die, auf denen ein Leser mitspielen und ein Spiel finden könnte. Alles nur *Interessante* (eine Beanspruchung eines dunklen Servers, eine vor einer Minute weggefallene Adresse) ist Stufe 4 oder darunter. Diese teilten sich einmal die Spur, und dadurch hatte sie keinen Namen, in dem sich jemand wiederfinden konnte.
+</Callout>
+
+Stufe 0 enthält bewusst zwei Gruppen. Ein **erzwungener** Neuscan wird direkt mit einer Sentinel-Fälligkeit dorthin geschrieben. Eine **nie gescannte** Zeile landet ebenfalls dort, weil „wir haben keine Ahnung, was diese Adresse ist“ die eine Frage ist, die ein Scan sofort und dauerhaft beantwortet – ein Scan stuft sie in ihren echten Takt um, sodass Stufe 0 sich leert und nicht wieder füllt. Innerhalb der Spur kommt ein erzwungener Neuscan vor dem Kaltstart-Durchlauf.
+
+Der ehrliche Preis: Ein Massenimport von *N* Adressen stellt *N* Zeilen vor die geplante Flotte, bis jede einmal angeschaut wurde.
+
+### Markierte Server werden gebremst, nicht ausgeschlossen
+
+Ein [markierter](/learn/community/penalties#server-markierungen) Server fällt in die langsamste Stufe, statt herausgefiltert zu werden. Das macht Markierungen **selbstheilend**: Ein Server, der das behebt, was ihm die Markierung eingebracht hat, wird irgendwann erneut geprüft und automatisch entmarkiert, ohne dass jemand es bemerken muss.
+
+## Automatische Detektoren
+
+Drei Prüfungen laufen unabhängig, und jeder gehört genau ein Markierungs-Untertyp:
+
+<Params>
+  <Param name="Scan-Filter">
+    Wird bei einem normalen Scan ausgelöst. Ein Servername, der auf ein **Schimpfwort**-Muster passt, eine Adresse in einem **Bad-IP**-Bereich oder ein Netz in einem **Bad ASN**.
+
+    Eine **Good-IP**-Liste übersteuert diese, und eine Tabelle **offizieller Server** erkennt firmeneigene Server anhand von Namensmuster, Adressbereich oder ASN.
+  </Param>
+  <Param name="Duplikaterkennung">
+    Redirect- und Proxy-Farmen: zu viele *sichtbare* Server auf einer IPv4.
+  </Param>
+  <Param name="Erkennung von Fake-Spielern">
+    Eine Spielerzahl, die sich über Tausende Scans kaum bewegt. Die Grenzen werden pro App konfiguriert, da sich verdächtig flach bei einem 64-Slot-Shooter und einem persistenten Survival-Server unterscheidet.
+  </Param>
+</Params>
+
+Jeder Detektor darf **seine eigene** Markierung setzen und aufheben und muss die anderen in Ruhe lassen. Eine Markierung ohne Untertyp wurde von einem Menschen gesetzt, und kein automatischer Job rührt sie je an. Die Begründung steht unter [Strafen](/learn/community/penalties#server-markierungen).
+
+## Automatische Erkennung
+
+Neben dem Live-Zustand ermittelt der Scanner:
+
+| Was | Abklingzeit |
+| --- | --- |
+| Zu welcher **App** der Server gehört | Pro Scanner, Standard 5 Minuten |
+| Zu welcher **Kategorie** er gehört, nach Namens-, Map- und Spielmodus-Mustern | Standard 5 Minuten |
+| In welchem **Land** er steht, per IP-Geolokalisierung | Standard 24 Stunden |
+
+Jedes lässt sich pro Server abschalten, sobald du es von Hand richtig gesetzt hast (`autoDetectApp`, `autoDetectCat`, `autoDetectCountry`).
+
+Die Kategoriezuordnung nutzt die Musterregeln der Kategorie selbst – siehe [Kategorien](/learn/content/categories#muster-zur-automatischen-erkennung).
+
+## Was der Scanner nicht überschreibt
+
+Ein Besitzer kann ein Feld mit einem **Query-Override** übernehmen, und der Scanner schreibt es dann nicht mehr. Siehe [Eigene Statistiken melden](/learn/servers/reporting).
+
+<Related>
+- [Eigene Statistiken melden](/learn/servers/reporting)
+- [Server-Markierungen und Strafen](/learn/community/penalties#server-markierungen)
+- [Apps – Serverkonfiguration](/learn/content/apps#serverkonfiguration)
+</Related>

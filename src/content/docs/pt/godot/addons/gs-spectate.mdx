@@ -1,0 +1,72 @@
+---
+title: "gs-spectate"
+description: "Quem está a ver quem, o que o servidor o deixa ver e onde está a câmara: modos de observador, uma política de câmara forçada, a cadeia da câmara de morte e um atraso de transmissão."
+navTitle: "gs-spectate"
+order: 210
+badge: new
+keywords:
+  - "spectate"
+  - "spectator"
+  - "observer"
+  - "camera"
+  - "death cam"
+  - "freeze cam"
+  - "broadcast delay"
+source:
+  - dev02:godot/gs-spectate/README.md
+---
+
+O `gs-spectate` decide quem um espectador pode observar e calcula onde a sua câmara deve estar. É um sistema de integridade competitiva antes de ser uma câmara: a câmara são quatro linhas de aritmética vetorial, e o resto existe porque as vistas de espectador são usadas para fazer batota.
+
+Requer `gs-core`.
+
+## Utilização
+
+```gdscript
+var spectate := GSSpectatorManager.new()
+spectate.participants_fn = roster.keys
+spectate.team_fn = match_node.team_of
+spectate.alive_fn = world.is_alive
+spectate.pose_fn = world.eye_transform_of     # eyes, not the body's origin
+spectate.setup()
+add_child(spectate)
+
+spectate.next_target(me)
+spectate.set_mode(me, GSSpectatorView.Mode.CHASE)
+```
+
+Depois, em separado, uma vez por tick e uma vez por frame:
+
+```gdscript
+spectate.advance(tick)
+camera.global_transform = spectate.camera_of(me)
+```
+
+Calcula uma transformação e não toca em nenhuma câmara, o que permite que um só gestor sirva um rig 3D, um 2D (`camera_2d_of` dá uma posição e um ângulo) e uma suite headless.
+
+Um cliente desenha a sua lista de ciclo a partir de `targets_for(me)` e esbate entradas com `may_watch(me, them)`, por isso nunca mostra um nome que o servidor recusaria.
+
+## As duas regras do lado do servidor
+
+| | |
+| --- | --- |
+| **Câmara forçada** | `all`, só a própria equipa ou ninguém, com a numeração que os operadores já escrevem de cor. "Só a própria equipa" também força a primeira pessoa, porque uma câmara de perseguição atrás de um colega vê esquinas que esse colega não consegue ver. |
+| **Atraso de transmissão** | A câmara amostra um tick no passado, para que um espectador não seja uma fonte de informação em direto. Noventa segundos é o valor habitual em transmissões; num servidor competitivo são poucos. |
+
+## A cadeia da câmara de morte
+
+```gdscript
+spectate.on_death("ada", where_they_fell, "bob", tick)
+```
+
+Câmara de morte no corpo, câmara congelada no assassino, depois um alvo real: três temporizadores que passam a vez. A última passagem é a que um jogo que escreva isto sozinho costuma falhar, deixando o jogador a olhar para o assassino até reaparecer.
+
+Uma câmara de perseguição ou de morte calculada às cegas pode acabar dentro de uma parede. Defina `camera_world` (e `camera_mask` com as camadas de colisão do nível) em qualquer cliente que desenhe uma câmara de espectador 3D, e ambas são puxadas para fora do nível através do `GSCameraProbe` do gs-core: a câmara de perseguição em direção ao olho do alvo, a de morte para um ponto acima de onde caiu, e depois reapontada ao assassino. Se o nível estiver entre a câmara de morte e o assassino, ela recua do corpo para o lado oposto ao assassino e olha para o corpo, decidido uma vez por morte para que um assassino a passar numa porta não faça a câmara saltar entre dois sítios. Há uma sonda por observador, mantida até `forget`. A sua suavização existe apenas para não entrar numa parede; não é suavização de câmara. Sem definir, a transformação é exatamente a que era, que é o que um servidor ou um jogo 2D querem.
+
+Chame-o onde correm os temporizadores: na autoridade. Um cliente espelho não corre temporizadores, por isso ali `on_death` é recusado; o cliente é informado da cadeia através da forma de rede da vista, que transporta a posição da morte para que uma câmara de morte não seja desenhada a partir da origem do mundo.
+
+<Related>
+- [gs-team](/learn/godot/addons/gs-team): a política ciente dos lados sobreposta a esta
+- [gs-player](/learn/godot/addons/gs-player): um espectador é um participante sem corpo
+- [gs-match](/learn/godot/addons/gs-match): de onde vem "a ronda acabou"
+</Related>

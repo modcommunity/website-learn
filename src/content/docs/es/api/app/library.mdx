@@ -1,0 +1,117 @@
+---
+title: "Biblioteca"
+description: "Suscripciones, instalaciones e instantáneas de descargas: qué mantiene sincronizado la app y qué no envía nunca, a propósito."
+order: 30
+source:
+  - src/types/app-api/contract.ts
+  - src/app/api/app/v1
+---
+
+## Suscripciones
+
+<Endpoint method="GET" path="/api/app/v1/subscriptions" auth="Token">
+La biblioteca, como delta o como lista completa. Limitado a 120 por minuto.
+</Endpoint>
+
+Query: `since` (la última `revision` que recibiste) y `limit` (de 1 a 200, por defecto 200). La respuesta es `{ items, removed, revision, full }`. `removed` lista los ids de las suscripciones que hay que quitar. Cada elemento lleva `kind`, `itemId`, `name`, `description`, `image`, `webUrl`, `app`, los interruptores `autoUpdate`, `notifyUpdates` y `paused`, `viaCollectionId` (se rellena cuando la creó una colección), `installable` y `release` con la `version` y el `file` (`url`, `size`, `sha256`, `name`) de la publicación más reciente.
+
+Hay tres tipos a los que te puedes suscribir, y la lista cerrada es importante: `asset`, `mod`, `collection`. Un servidor no es algo que se instale; un artículo no es algo de lo que un dispositivo guarde una copia.
+
+### Sincronizar con una marca de revisión
+
+La respuesta lleva una **revisión** monótona que la app devuelve en la siguiente consulta. El servidor responde con todo lo que cambió desde entonces.
+
+Eso permite que un dispositivo consulte cada minuto sin transferir toda la biblioteca, y hace que una suscripción creada en el **navegador** aparezca en el escritorio en una sola consulta.
+
+Una respuesta también puede declararse **completa** en lugar de delta, lo que indica a la app que puede descartar todo lo que tenga y no esté en la lista.
+
+<Callout type="info" title="Una suscripción puede apuntar a nada instalable">
+El archivo al que se resuelve una suscripción es **nullable**, porque una suscripción sobrevive a la publicación contra la que se creó: un elemento cuya única publicación se oculta después sigue teniendo una suscripción activa, y la app debe mostrarlo como «aún no hay nada que instalar» en lugar de fallar al analizar toda la lista.
+</Callout>
+
+<Endpoint method="POST" path="/api/app/v1/subscriptions" auth="Token">
+Suscribirse o cancelar la suscripción. Limitado a 60 por minuto, duradero.
+</Endpoint>
+
+```json
+{ "kind": "mod", "itemId": 123, "subscribed": true }
+```
+
+`subscribed` es opcional y alterna el estado si se omite. La respuesta es `{ subscribed, propagated, skipped }`: para una colección, `propagated` indica cuántas suscripciones a elementos creó (o, al cancelar, quitó) y `skipped` cuántas no pudo. Un elemento al que no se puede suscribir da `400 not_installable` con un mensaje que la app puede mostrar tal cual; un elemento que no existe o está oculto da `404 not_found`.
+
+<Endpoint method="POST" path="/api/app/v1/subscriptions/prefs" auth="Token">
+Preferencias por suscripción. Limitado a 60 por minuto, duradero.
+</Endpoint>
+
+Envía `kind`, `itemId` y cualquiera de los booleanos `autoUpdate`, `notifyUpdates` y `paused`; la respuesta es `{ "ok": true }`. Las preferencias de un elemento al que no estás suscrito dan `404 not_found`.
+
+Suscribirte a una colección crea suscripciones a elementos en tu nombre; estas recuerdan qué colección las creó, así que la limpieza es correcta. Un elemento puede excluirse por completo de las instalaciones con un clic con `subDisabled`; consulta [Suscripciones](/learn/account/subscriptions).
+
+## Instalaciones
+
+<Endpoint method="GET" path="/api/app/v1/installs" auth="Token">
+Los sandboxes de los equipos de esta cuenta, como `{ installs: [...] }`. Una query opcional `appId` lo limita a un juego. Limitado a 120 por minuto.
+</Endpoint>
+
+<Endpoint method="POST" path="/api/app/v1/installs" auth="Token">
+Crea un sandbox. Responde `201` con la instalación. Limitado a 20 cada 5 minutos, duradero.
+</Endpoint>
+
+`PATCH` en la misma ruta actualiza una (60 por minuto, duradero) y `DELETE` la elimina (30 cada 5 minutos, duradero) con `{ "deleted": true }`. El cuerpo de `POST` acepta `appId`, `name` (de 1 a 64 caracteres) y opcionalmente `description`, `gameVersion`, `loader`, `isDefault`, `strategy`, `environment` y un bloque `launch` con `args`, `env` y `options`. `PATCH` y `DELETE` identifican el sandbox mediante `id` en el cuerpo; `PATCH` también puede vaciar `description`, `gameVersion` y `loader` con `null`, y acepta `playedSeconds` (hasta un día) para sumarlos al tiempo de juego de la instalación. Un juego que la app oficial no puede gestionar da `400 app_unsupported`, más de 50 instalaciones de un juego dan `400 too_many`, y una instalación que no es tuya o no existe da `404 not_found`.
+
+<Endpoint method="POST" path="/api/app/v1/installs/items" auth="Token">
+Añade un elemento a una instalación.
+</Endpoint>
+
+El cuerpo es `installId`, `kind` (`asset`, `mod` o `collection`), `itemId` y, opcionalmente, `enabled` y `order`. `PATCH` en la misma ruta cambia `enabled` u `order` (240 por minuto) y `DELETE` quita el elemento (120 por minuto); `POST` es de 120 por minuto, todos duraderos. Cada uno responde con la instalación completa actualizada. Un elemento o instalación que no existe da `404 not_found`, y una instalación admite como máximo 1000 elementos (`400 too_many`).
+
+Una instalación es un juego, un conjunto de elementos desplegados y opciones de lanzamiento.
+
+### Estrategia de despliegue
+
+Cómo pone la app los archivos de un sandbox delante del juego:
+
+| Estrategia | |
+| --- | --- |
+| `direct` | Copia en la carpeta del juego, guardando una copia de seguridad de lo que desplazó |
+| `hardlink`, `symlink` | Dejan la carpeta del juego compuesta de punteros |
+| `usvfs` | Interceptación de API en tiempo de ejecución: declarada, aún sin implementar |
+
+El servidor acepta `direct`, `hardlink`, `symlink` y `usvfs` y usa `hardlink` por defecto; un valor que no reconozca **no es fatal para la app**: recurre a su propio valor por defecto. Eso permite que una estrategia nueva llegue a la app antes de llegar aquí.
+
+### Entorno
+
+`client`, `server` o `shared` (por defecto `client`). No es decoración: decide qué mods se ofrecen para el sandbox y qué opciones propias del juego se muestran. Un servidor dedicado y la partida de un jugador son los mismos archivos dispuestos de otra forma, y un gestor que no puede distinguirlos ofrece a todos las dos mitades de cada lista.
+
+`shared` acepta ambos, que es lo que significa el entorno `ALL` de un mod.
+
+### Opciones de lanzamiento
+
+Todos los campos son opcionales y todos tienen un significado de «no tocar». Son `graphics` (`default`, `low`, `medium`, `high`, `ultra`), `windowMode` (`default`, `windowed`, `borderless`, `fullscreen`), `width`, `height`, `monitor`, `fpsLimit` (0 para ninguno), `vsync`, `memoryMb`, `hideOnLaunch` y `confirmUpdates`, cada uno con comprobación de rango, junto a `launch.args` (hasta 64) y `launch.env`. La inmensa mayoría de las instalaciones no sobrescriben nada, y un lanzador que impone en silencio 1920×1080 a alguien que nunca lo pidió es peor que uno sin ningún ajuste.
+
+Lo que **significa** cada clave para un juego concreto lo decide el plugin de lanzamiento de ese juego, no esta API.
+
+## Descargas
+
+<Endpoint method="GET" path="/api/app/v1/downloads" auth="Token">
+Lo que está descargando cada dispositivo de este usuario, como `{ devices: [...] }`, primero los que informaron más recientemente y como máximo 25. Cada dispositivo tiene un `deviceName`, `isThisDevice`, los recuentos `active`, `queued`, `paused`, `failed` y `finished`, `speedBps`, `remainingBytes`, hasta 25 `items` (`id`, `label`, `status`, `done`, `total`, `speedBps`) y `updatedAt`. Limitado a 120 por minuto.
+</Endpoint>
+
+<Endpoint method="POST" path="/api/app/v1/downloads" auth="Token">
+La app informa de su cola (responde `{ "ok": true }`). Limitado a 600 cada 5 minutos.
+</Endpoint>
+
+La fila está ligada al token, así que dos equipos son dos filas y cerrar sesión en uno elimina su fila. Una sesión no vinculada a un dispositivo da `400 no_device`, y un dispositivo cuya sesión se cerró desde entonces, `401 no_device`. `DELETE` en la misma ruta vacía las filas de la cuenta (`{ "cleared": true }`, 60 cada 5 minutos).
+
+Alguien inicia un modpack de 40 GB en su equipo de sobremesa y luego quiere saber, desde el móvil, si ha terminado. No hay otra forma de responderlo: la app es la única que lo sabe y no se puede alcanzar desde fuera de la máquina donde se ejecuta. Así que informa, y aquí queda lo último que dijo.
+
+<Callout type="warning" title="Esto es una instantánea para mostrar, no una cola">
+Nunca dirige una descarga. La cola vive en el dispositivo y es la autoridad en todo; esto se sobrescribe con cada informe y se puede perder sin problema.
+</Callout>
+
+Fíjate en lo que una fila de descarga **no** lleva: ni URL, ni ruta del sistema de archivos, ni identificador de dispositivo más allá de la etiqueta que el usuario puso a la máquina. Una ruta metería en una fila el nombre de usuario y la disposición de las unidades de alguien.
+
+<Related>
+- [Suscripciones y la app](/learn/account/subscriptions)
+- [Colecciones](/learn/content/collections)
+</Related>

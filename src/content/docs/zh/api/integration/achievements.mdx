@@ -1,0 +1,104 @@
+---
+title: "成就"
+description: "声明游戏自有的成就目录、提交玩家的解锁记录、读取某位玩家的成就，以及为什么这些从不影响网站账号或网站积分。"
+order: 47
+keywords:
+  - "unlock"
+  - "trophy"
+  - "badge"
+  - "catalogue"
+  - "rules"
+  - "gs-achievements"
+source:
+  - src/app/api/integration/v1/achievements
+  - src/types/integration/achievements.ts
+  - src/lib/integration/achievements.ts
+---
+
+游戏**自有**的成就：由其服务器声明并上报。它们不是网站的会员成就（你因使用网站而获得的等级），这里也不会发放网站积分。玩家以凭据自己的化名密钥表示（与本 API 其他部分相同的[限定范围玩家密钥](/learn/api/integration/avatars)），并且**永远不会解析为网站账号**。
+
+客户端是 [gs-achievements](/learn/godot/addons/gs-achievements) 插件的上报器，这些结构就是它的传输格式。与其他集成接口一样，请求体不指定应用或服务器：由凭据决定这些成就属于谁。
+
+## 声明目录
+
+<Endpoint method="POST" path="/api/integration/v1/achievements/define" auth="Integration" scope="ACHIEVEMENTS_WRITE">
+每次启动发送一次完整目录。幂等：未改变的目录不会写入任何内容。也接受 `PUT`。凭据的范围必须限定为某个应用或其某台服务器。
+</Endpoint>
+
+```json
+{
+  "achievements": [
+    {
+      "id": "first_blood",
+      "name": "First blood",
+      "description": "Get a kill.",
+      "points": 10,
+      "require_all": true,
+      "rules": [{ "stat": "kills", "op": "at_least", "value": 1, "merge": "sum" }],
+      "category": "combat",
+      "hidden": false,
+      "secret": false,
+      "series": "",
+      "tier": 0
+    }
+  ]
+}
+```
+
+```json
+{ "ok": true, "created": 1, "updated": 0, "unchanged": 0 }
+```
+
+- 标识为 `id`（或统计接口使用的名称 `key`；两者同时发送时必须一致）。由字母、数字、`.`、`_`、`:` 或 `-` 组成，最长 64 个字符。
+- `rules` 接受 1 到 16 个针对[统计数据](/learn/api/integration/stats)的条件：`op` 为 `at_least`、`at_most`、`equals` 或 `not_equals`；`merge` 为 `sum`、`latest`、`highest` 或 `lowest`，对应统计类型 `COUNTER`、`GAUGE`、`BEST` 和 `LOWEST`。
+- `points` 为 0 到 100000，默认 10；`name` 缺省时使用标识。
+- 上限：**每个请求、每个所有者 500 个成就。** 同一请求中出现两次相同标识返回 `400`。网站按名称拒绝的条目会在 `refused` 中返回，其余仍会生效。
+- 上报器发送的顶层 `app` 会被忽略。
+- `category` 和 `series` 最长 64 个字符，`icon` 最长 128，`description` 最长 500，`name` 最长 120。`tier` 为 0 到 1000，`hidden`、`secret` 和 `require_all` 为布尔值（`require_all` 默认为 `true`）。规则的 `value` 在 ±1e12 以内，`op` 默认为 `at_least`，`merge` 默认为 `sum`。
+- 既未绑定应用也未绑定其服务器的凭据返回 `400`；`define` 和 `unlock` 接受 `POST` 和 `PUT`，读取仅支持 `GET`。
+
+## 提交解锁
+
+<Endpoint method="POST" path="/api/integration/v1/achievements/unlock" auth="Integration" scope="ACHIEVEMENTS_WRITE">
+每个请求最多 **50** 行 `{ player, key, unlockedAt }`，`unlockedAt` 为 **Unix 秒**。
+</Endpoint>
+
+```json
+{ "unlocks": [{ "player": "…", "key": "first_blood", "unlockedAt": 1735689600 }] }
+```
+
+```json
+{ "ok": true, "unlocked": 1, "already": 0 }
+```
+
+- **按玩家和键幂等。** 重试的批次不会改变任何内容，对同一解锁的第二次上报只会把时间提前。
+- 成就必须已经声明。未知的键会列在 `refused` 中，批次其余部分仍会生效。
+- `unlockedAt` 仅接受 2000 年到 2100 年之间的值，因此毫秒会被明确拒绝。未来的时间会被截断为当前时间，而不是拒绝。
+- 形似账号 id 的 `player`（`backbone:…`）会以 `400` 拒绝，原因与评分接口相同。
+- 格式错误的批次返回 `400`。上报器会丢弃它，而不是无限重试。
+
+## 读取玩家的解锁记录
+
+<Endpoint method="GET" path="/api/integration/v1/achievements/player" auth="Integration" scope="ACHIEVEMENTS_READ">
+某位玩家在此凭据所有者名下的所有成就，按时间从早到晚。在查询字符串中传入 `player`。
+</Endpoint>
+
+```json
+{
+  "ok": true,
+  "player": "…",
+  "points": 10,
+  "unlocks": [
+    { "key": "first_blood", "name": "First blood", "description": "Get a kill.",
+      "points": 10, "category": "combat", "icon": "", "unlockedAt": 1735689600 }
+  ]
+}
+```
+
+`points` 是这些解锁的总和，使用游戏自有的积分。权限范围分开的原因与其他成对范围相同：只读取的 HUD 绝不应能够提交。
+
+<Related>
+- [统计数据](/learn/api/integration/stats)：规则读取的内容
+- [gs-achievements](/learn/godot/addons/gs-achievements)
+- [集成 API](/learn/api/integration)
+</Related>

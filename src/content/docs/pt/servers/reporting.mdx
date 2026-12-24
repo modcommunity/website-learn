@@ -1,0 +1,225 @@
+---
+title: Informar suas próprias estatísticas
+description: Por que não pode escrever sua própria contagem de jogadores, as duas formas de ser confiável para isso e os endpoints que um plugin de servidor usa.
+navTitle: Informar estatísticas
+order: 30
+source:
+  - prisma/models/spy-info-override.prisma
+  - docs/api/integration-api.md
+---
+
+Contagem de jogadores, o indicador de online, o mapa atual, o modo de jogo, a versão e
+os indicadores de plataforma são coisas que nós **medimos**, não coisas que um dono pode alegar.
+
+A API pública de conteúdo se recusa a gravá-los para **todos**, inclusive o
+dono e a equipa. Um servidor capaz de escrever o próprio `curUsers` ficaria no
+topo de toda lista de "mais populares" sem motivo.
+
+## As duas formas de ser confiável num campo
+
+### 1. Uma substituição de consulta
+
+O formulário de edição do servidor tem uma secção **Query overrides**. Ligar uma faz duas
+coisas ao mesmo tempo, porque é uma única decisão:
+
+1. o scanner **para de gravar** aquele campo, e
+2. a API de conteúdo **passa a aceitá-lo**.
+
+Assumiu a responsabilidade pelo valor. Se o scanner e a API discordassem sobre quem é dono de
+uma coluna, o campo ficaria piscando entre duas fontes a cada scan; por isso é um
+único interruptor.
+
+| Substituição | Abrange |
+| --- | --- |
+| `LIVE_STATS` | `online`, `curUsers`, `maxUsers`, `bots` |
+| `MAP` | O mapa atual |
+| `GAME_MODE` | O modo de jogo informado |
+| `VERSION` | A versão informada |
+| `PLATFORM` | `password`, `secure`, `os`, `dedicated` |
+| `PLAYERS` | A lista de jogadores no jogo |
+| `NAME`, `APP`, `QUERY_PORT`, `CATEGORY`, `TAGS`, `LOCATION` | Os campos editoriais que o scanner também preenche |
+
+### 2. Uma integração
+
+Um plugin **na máquina**, que informa em primeira mão, revogável e com trilha de
+auditoria. Crie uma em **Painel → Integrações**, com escopo no servidor, com
+`SERVER_STATS` e/ou `SERVER_USERS`.
+
+Essa é a melhor opção quando tem um plugin, porque ele informa continuamente
+e com honestidade em vez de tornar responsável por um campo que depois precisa
+manter atualizado à mão.
+
+#### Obter a credencial sem colar (inscrição)
+
+Um servidor que o site já lista e que alguém [reivindicou](/learn/servers/listing)
+pode buscar a própria credencial de integração, sem ninguém copiar um token para a máquina:
+
+1. `POST /api/integration/v1/server/enroll` (sem credencial; qualquer um pode abrir
+   uma) com `{ "host", "ports": [1 to 4 ports] }`; `host` é opcional e tem no máximo 253 caracteres. A resposta traz um
+   `challenge` público, um `enrollment` secreto, `rule` (`tmc_enroll`), `server_id`,
+   `query_address` e `expires_at` (válido por dez minutos).
+2. O servidor publica o desafio como a regra A2S `tmc_enroll`.
+3. `POST /api/integration/v1/server/enroll/complete` com `{ "enrollment" }`.
+   O site consulta o endereço **que já tem armazenado** para aquele servidor, nunca
+   um que a requisição cite, e só se o desafio estiver lá responde com
+   `token`, `scopes` e `server_id`. Um `202` significa que ainda não viu a regra:
+   pergunte de novo em breve.
+
+Responder no endereço armazenado prova que controla o servidor, e ter o
+segredo prova que é o processo que pediu; nenhum deles sozinho conclui. Um servidor
+que ninguém reivindicou não pode se inscrever. A credencial tem os escopos que um servidor de jogo
+GameSpice chama e nada mais: `SERVER_STATS`, `SERVER_USERS`, `USER_LOOKUP`, `AVATAR_READ`, `PARTY_READ`, `PARTY_STATE`, `PARTY_SESSION`, `PARTY_STATS`, `STATS_READ`, `STATS_WRITE`, `LEADERBOARD_WRITE`, `RATING_READ`, `RATING_WRITE`, `ACHIEVEMENTS_WRITE`, `PROFILE_READ`, `PROFILE_WRITE`, `SAVES_READ`, `SAVES_WRITE`, `STORE_READ`, `CHAT_READ`, `CHAT_WRITE`, `POINTS_WRITE`, `MODERATION_READ`, `MODERATION_WRITE` e `MAP_DATA_READ`. Concluir de novo **rotaciona**: a credencial criada pela inscrição anterior deste servidor é revogada, e a que fez à mão fica como está.
+
+Nenhuma das duas rotas recebe credencial, então cada uma é limitada por endereço de origem, e a contagem é persistente: `enroll` 10 por minuto e `enroll/complete` 30. Acima disso vem um `429` com `code: "rate_limited"` e um cabeçalho `Retry-After`. Um corpo acima de 4 KB dá `413`, e um corpo que não é JSON ou não segue o formato dá `400`. Toda falha traz um `code` legível por máquina:
+
+| Estado | `code` | Significado |
+| --- | --- | --- |
+| `400` | `no_port` | A requisição não informou porta |
+| `403` | `foreign_listing` | A requisição não veio do endereço que a ficha consulta |
+| `404` | `unknown_server` | O site não tem servidor nesse endereço; adicione-o e deixe-o ser escaneado primeiro |
+| `409` | `unclaimed` | Ninguém reivindicou o servidor (também retornado por `complete` se a reivindicação caiu nesse meio tempo) |
+| `409` | `no_address` | O site não tem endereço que possa consultar para este servidor |
+| `404` | `unknown_enrollment` | `complete` recebeu um `enrollment` que não existe |
+| `409` | `already_completed` | Essa inscrição já gerou sua credencial; comece uma nova |
+| `410` | `expired` | Os dez minutos acabaram |
+| `202` | `challenge_not_seen` ou `no_answer` | Não é erro: o site ainda não viu a regra, `pending` é `true`; pergunte de novo em breve |
+
+As duas rotas são **atos deliberados registados no servidor**, o que torna
+"este servidor tem informado números falsos" uma pergunta com resposta.
+
+## Os dois endpoints
+
+Eles ficam **fora** de `/api/integration/v1` (em
+`/api/content/server/integration/*`) porque são como um servidor informa sobre
+**si mesmo**, e não sobre uma party que roda nele. Autenticação, escopos,
+proteção contra repetição e limite de taxa são idênticos ao restante da [API de
+integração](/learn/api/integration).
+
+Ambos aceitam `POST` e `PUT` e significam a mesma coisa com qualquer um: a operação é
+idempotente, e qual verbo o cliente HTTP de um servidor de jogo por acaso suporta não
+deve decidir se ele pode informar.
+
+A credencial é vinculada a **um** servidor, então **nenhum payload nomeia um servidor**. Um
+token vazado não pode ser apontado para a ficha de outra pessoa. Uma credencial vinculada a outra coisa dá `400`, e uma cujo servidor foi eliminado dá `404`. Qualquer outro método dá `405` com um cabeçalho `Allow: POST, PUT`. Falhas de autenticação são os vagos `401` e `403` de sempre da API de integração; um corpo tem no máximo 512 KB e campos desconhecidos são ignorados em vez de recusados.
+
+### Estatísticas
+
+<Endpoint method="POST" path="/api/content/server/integration/stats" auth="Integration" scope="SERVER_STATS">
+Um **patch**: campos ausentes ficam como estão, então um plugin pode enviar os dois números
+que mudam a cada tick sem reenviar os que não mudam.
+</Endpoint>
+
+```json
+{
+  "online": true,
+  "curUsers": 18,
+  "maxUsers": 32,
+  "bots": 2,
+  "map": "de_dust2",
+  "gameMode": "competitive",
+  "version": "1.39.5.4",
+  "password": false,
+  "secure": true,
+  "dedicated": true,
+  "os": "LINUX",
+  "vars": { "sv_gravity": "800" },
+  "ts": 1767225600,
+  "nonce": "b6f1c2"
+}
+```
+
+- `map` é resolvido para (ou criado como) uma linha de mapa da aplicação deste servidor, do mesmo jeito que
+  um scan faz, então um mapa autoinformado aparece no navegador de mapas como qualquer outro.
+- `vars` substitui todo o conjunto de regras. `{}` o limpa; omitir o deixa
+  intocado.
+- `online: true` também atualiza `lastOnline`, então um servidor cuja única fonte é o próprio
+  plugin não é tratado como morto pelos filtros "online recentemente".
+- `lastScanned` deliberadamente **não** é tocado. Esse é o cursor da fila de scan:
+  gravá-lo daqui empurraria o próximo scan, e um informante que depois ficasse calado
+  deixaria um servidor que nada estaria verificando.
+
+Um payload que não define nenhum campo informável é um `400`, não um no-op silencioso.
+
+Limites: `curUsers`, `maxUsers` e `bots` são inteiros de 0 a 10.000 (um número acima disso é obviamente mentira e é recusado com `400` em vez de cortado); `map` tem de 1 a 128 caracteres; `gameMode` e `version` no máximo 64; `os` é `WINDOWS`, `LINUX` ou `MAC`; `vars` comporta no máximo 1.000 regras, cada chave com no máximo 128 caracteres e cada valor com no máximo 1.024.
+
+```json
+{ "ok": true, "applied": ["curUsers", "maxUsers"] }
+```
+
+### A lista de jogadores
+
+<Endpoint method="POST" path="/api/content/server/integration/users" auth="Integration" scope="SERVER_USERS">
+A **lista atual inteira**, absoluta em vez de incremental.
+</Endpoint>
+
+```json
+{
+  "users": [
+    { "name": "Player One", "steamId": "76561198000000000", "score": 24, "seconds": 930 },
+    { "name": "Player Two", "score": 11, "seconds": 300 }
+  ],
+  "setCount": true,
+  "ts": 1767225600,
+  "nonce": "9ad3e1"
+}
+```
+
+<Callout type="warning" title="Uma lista vazia significa que o servidor está vazio">
+Quem estiver fora da lista é considerado desconectado. Se não sabe sua lista no
+momento, **não chame este endpoint**: "não sei" e "não há ninguém" são
+respostas diferentes, e confundi-las desconecta um servidor inteiro e o reconecta
+em seguida.
+</Callout>
+
+Ao contrário do scan, **não há janela de tolerância**. Um scan tolera um jogador
+ausente porque o protocolo de consulta o perde num servidor cheio; um plugin que
+enumera a lista real não tem esse modo de falha.
+
+Uma lista comporta no máximo **512** jogadores por envio. Cada um precisa de um `name` (1 a 128 caracteres) e pode ter `steamId` (no máximo 32), `score` (até um milhão para qualquer lado) e `seconds` (segundos inteiros, até um ano). A resposta é `{ "ok": true, "users": 2, "applied": true }`, em que `users` é o número de jogadores registados, e um envio limitado ou cortado a muda como diz a tabela abaixo.
+
+`setCount` também define `curUsers` pelo tamanho da lista. Fica **desligado por predefinição**,
+porque um protocolo que trunca a lista de jogadores subestimaria a contagem a
+cada tick.
+
+`SERVER_USERS` é de propósito um escopo separado de `SERVER_STATS`: uma lista de jogadores
+é dado pessoal de terceiros, e um plugin que informa um *número* de jogadores
+não deveria poder nomeá-los como efeito colateral.
+
+## Orçamentos de linhas
+
+Eles limitam o quanto cada envio deixa para trás, e **todos degradam em vez de
+recusar**: um servidor real e de longa duração acaba ultrapassando alguns, e
+transformar isso em erro quebraria uma instalação funcionando exatamente quando
+ninguém está olhando.
+
+| Limite | Padrão | No teto |
+| --- | --- | --- |
+| Jogadores acompanhados por servidor | 100.000 para servidor reivindicado (definido por papel do dono), 50.000 para um não reivindicado | Jogadores já registados continuam sendo atualizados; nomes **novos** não são registados. A resposta traz `dropped` |
+| Mapas por jogo | 2.000 | Um envio com um mapa desconhecido deixa o servidor no mapa em que já estava; ele **não** é limpo. A resposta traz `mapSkipped: true` |
+| Intervalo entre envios de lista | 5s | Aceito (`200`) e aplicado a nada: `applied: false`, `throttled: true`, `retryAfter`, `users: 0` |
+
+<Callout type="info" title="O intervalo da lista não é limite de taxa">
+Cada envio de lista abre e fecha linhas de sessão, então um informante que alterna sua lista
+a cada 100 ms grava dezenas de milhares de linhas por minuto usando uma fração do
+orçamento de requisições. O orçamento conta requisições; isto limita o que uma
+requisição custa.
+
+**Envie sua lista a cada poucos segundos, não a cada tick.**
+</Callout>
+
+As **vars** do servidor não precisam de teto: são reconciliadas com o conjunto informado a cada
+gravação, então a quantidade é limitada pelo tamanho do payload e não cresce.
+
+<Callout type="danger" title="Informe com honestidade">
+Esses números alimentam rankings públicos. Se concluirmos que uma integração informou
+estatísticas falsas ou infladas, revogaremos a credencial e penalizaremos o item:
+um servidor de jogo é sinalizado, removido da lista de servidores e eliminado das
+estatísticas pelo período que definirmos, até permanentemente.
+Veja os termos de serviço.
+</Callout>
+
+<Related>
+- [API de integração](/learn/api/integration)
+- [Como o scan funciona](/learn/servers/scanning)
+- [Penalidades](/learn/community/penalties)
+</Related>

@@ -1,0 +1,79 @@
+---
+title: "Releasen"
+description: "De volgorde waarin je een addon, een spel en een webshell uitbrengt — de addon taggen, de site het pack laten publiceren, de lock ophogen, CI de shell laten bouwen en taggen, dan het spel taggen — en waarom elke stap vóór de volgende komt."
+navTitle: "Releasen"
+order: 17
+badge: new
+keywords:
+  - "release"
+  - "tag"
+  - "addons.lock"
+  - "lock"
+  - "web shell"
+  - "shell-build"
+  - "gs-ci"
+  - "v1"
+  - "sv_web_build"
+  - "pack"
+source:
+  - dev02:godot/gs-server-deploy/docs/releases.md
+  - dev02:godot/gs-server-deploy/docs/addon-packs.md
+  - dev02:godot/gs-ci/README.md
+  - dev02:CLAUDE.md
+---
+
+Een release in deze familie bestaat uit drie dingen die in de juiste volgorde moeten samenkomen: de **addons** (geversioneerd per tag), de **lock** in `server-deploy` die de tag noemt die elke server installeert, en de **webshell**, de client die een spel in de browser omlijst. Krijg je de volgorde fout, dan is het resultaat een CI-fout of, erger, een speler op een client die niet kan ophalen wat de server draait.
+
+## De volgorden
+
+| Uit te brengen | Volgorde |
+| --- | --- |
+| een addon | de addon taggen → de site publiceert het pack (elk uur, of "Pull now") → `addons.lock` in server-deploy ophogen en pushen → de servers herstarten |
+| een spel | elke benodigde addon taggen → vastzetten in de lock en pushen → wachten op de tag van de webshell-workflow → het spel taggen |
+| een nieuwe shell | niets met de hand: push de lock (of een wijziging in `client/`) en de webshell-workflow exporteert, uploadt, pint en tagt |
+
+- **Push de lock pas als de packs op de origin staan.** Een client die een addonpack niet kan ophalen, doet mee met zijn eigen addons en probeert die server deze sessie niet opnieuw. Controleer met `curl <origin>/<owner>/<repo>/<version>/manifest.json`.
+- **Publiceer content vóór de build die ze nodig heeft.** Een build die zonder zijn packs is gepubliceerd, is een client die geen enkel spel kan mounten.
+- **Elke overgeslagen stap faalt in CI**, niet op de machine van een speler: de CI van server-deploy parset elk script tegen de lock op de vastgezette refs, en de release van een spel weigert een pack dat geen uitgebrachte servertool kan draaien.
+
+## Taggen, en wat CI met de tag doet
+
+Elke repository roept de gedeelde [`ci`](/learn/godot/tooling#ci)-workflows aan, vastgepind op de major-tag. De huidige lijn is **`v1`** (op het moment van schrijven `v1.3.5`), dus `@v1` volgt compatibele fixes zonder dat je elke repository bewerkt.
+
+- Bij elke push draait `validate` de controle in twee stappen uit [Installeren](/learn/godot/installing#de-controle-in-twee-stappen).
+- Op een `v*`-tag voegt `release` het artefact en een `SHA256SUMS`-bestand toe, en bouwt voor een spel het contentpack. Het ondertekent niets: de handtekening wordt door de site gezet wanneer die het pack publiceert.
+- Het pack wordt gepubliceerd als `<site username>/<repository>`, en het eigenaarsdeel is de gebruikersnaam op de site, niet de GitHub-eigenaar.
+
+## `addons.lock`
+
+De lock noemt per addonrepository één releasetag. `setup.sh` kloont op die stand en verplaatst zijn eigen klonen daarheen bij `--update`. Vóór de lock nam elke installatie de nieuwste `main` van elke addon terwijl shells op willekeurige momenten werden geëxporteerd, en een server die voorliep op de shell weigerde de join.
+
+- `tools/addons-lock.sh check` vóór een export: een shell die is geëxporteerd uit een boom die niet op de lock staat, past bij geen enkele vastgezette server.
+- `tools/addons-lock.sh write` zet elke repository vast op zijn nieuwste `v*`-tag (op versievolgorde, niet op datum), of `write v0.1.3` op één tag. Een lock met een gat wordt geweigerd, omdat een ontbrekende regel die addon op `main` zou installeren.
+- Alleen klonen die van `setup.sh` zijn, worden verplaatst. De naastgelegen checkout van een ontwikkelaar wordt nooit op een tag losgekoppeld.
+
+## Wat een nieuwe shell nodig heeft
+
+Een addonrelease bereikt spelers door een herstart van de server. Een **nieuwe shell** is nodig voor een wijziging van de engineversie, van de bootfase, van de eigen `client/`-code van de shell (beheermenu, laadscherm, meldingen, party- en vrienden-UI), van de signon-revisie (een oudere shell wordt geweigerd met "This server needs a different build of the game client"), van bestanden die een addon buiten zijn eigen map zet, of van de pagina waarin de engine draait.
+
+## De shell publiceert zichzelf
+
+Niemand exporteert, uploadt of pint een shell met de hand. Een push naar `main` die een shell-invoer raakt, start de **webshell-workflow**, die:
+
+1. de vingerafdruk van de boom vergelijkt met die van de gepinde shell en stopt als ze overeenkomen;
+2. anders verse addonklonen op de lock opzet en de webbuild exporteert;
+3. die uploadt, `web/shell-build` schrijft, "Pin the web shell" commit, de volgende `v0.1.x` tagt en beide samen pusht;
+4. de releaseworkflow op die tag start.
+
+Servers pakken de nieuwe shell op bij hun volgende start, en de site registreert de build de eerste keer dat er een hem meldt. Een release weigert uit te gaan met een shell die niet de zijne is, en daarom **tag je een lockverhoging niet met de hand**: push hem en breng de tag van de workflow uit.
+
+<Callout type="warning" title="Controleer de uitgerolde bytes, niet de export">
+Een export die nooit is gepubliceerd, ziet er precies uit als een fix die niet werkte, omdat de browser de vorige build draait en de vorige fouten byte voor byte afdrukt. Geloof niets over het gedrag van de client voordat je hebt gecontroleerd wat de pagina werkelijk heeft geladen.
+</Callout>
+
+<Related>
+- [Beheerdershandleiding](/learn/godot/operator-guide)
+- [Tooling: ci](/learn/godot/tooling#ci)
+- [gs-cloud](/learn/godot/addons/gs-cloud)
+- [Bouw je eerste spel](/learn/godot/build-a-game)
+</Related>

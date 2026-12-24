@@ -1,0 +1,281 @@
+---
+title: "队伍"
+description: "五个队伍接口（状态、会话、比赛、创建、结束），以及读取成员名单、得知服务器已被预订和限制它们的行预算。"
+order: 10
+source:
+  - docs/api/integration-api.md
+  - src/app/api/integration/v1/party/reservation
+---
+
+每个队伍路由都以请求体中的字符串 `partyId`（读取时则在路径中）接收队伍，并且每个都会先对照凭据检查该队伍：
+
+| 状态 | `error` | 原因 |
+| --- | --- | --- |
+| `400` | `Invalid party id.` | 该 id 不是队伍 id |
+| `403` | `Party is not on this server.` / `Party does not belong to this app.` | 队伍不在凭据所绑定的条目范围内 |
+| `403` | `An integration scoped to a … cannot report party state.` | 凭据绑定的是另一种条目 |
+| `404` | `Party not found.` | 没有这样的队伍 |
+| `409` | `Party has ended.` | 对已结束的队伍进行上报；请停止发送 |
+
+未通过校验的载荷返回 `400`，带有 `error: "Invalid payload."` 以及列出最多五个失败字段的 `detail`。认证、scope 和速率限制失败是[错误](/learn/api/errors#集成接口的失败信息刻意含糊)中所述的刻意含糊的错误。
+
+### 报告中的玩家
+
+状态、会话和比赛报告以相同方式描述玩家。只有 `name` 是必填的。
+
+| 字段 | 限制 |
+| --- | --- |
+| `name` | 1 到 128 个字符 |
+| `steamId`、`gameId` | 文本，分别最多 32 和 128 个字符 |
+| `score` | 正负一百万以内的整数 |
+| `kills`、`deaths`、`assist` | 0 到一百万的整数 |
+| `seconds` | 0 到一年的整秒数 |
+
+`ts` 是正整数的 Unix 秒数，`nonce` 随之发送，用于[防重放保护](/learn/api/authentication#写入的重放保护)。在**比赛**报告中，每个玩家还可以携带 `place`，范围 1 到 1,024。`mapName` 最多 128 个字符，`gameMode` 最多 64 个；留空表示“我不知道”，已存储的值保持不变。
+
+## 上报状态
+
+<Endpoint method="POST" path="/api/integration/v1/party/state" auth="Integration" scope="PARTY_STATE">
+完整的当前情况。按定时器每 10–30 秒无条件发送一次。
+</Endpoint>
+
+```json
+{
+  "partyId": "4471",
+  "mapName": "de_dust2",
+  "gameMode": "Competitive",
+  "players": [
+    { "name": "Ashley", "steamId": "76561198000000000", "score": 22, "kills": 18, "deaths": 11 },
+    { "name": "Sam", "score": 9 }
+  ],
+  "ts": 1753822800
+}
+```
+
+```json
+{ "ok": true, "matched": 1, "ambiguous": 0, "unmatched": 1 }
+```
+
+`unmatched` 是上报玩家中不属于该队伍成员的人数——通常是正常的，因为服务器上还有其他人。持续偏高的 `matched: 0` 是名称匹配问题的典型特征，同样的数字会写入你的请求日志，因此无需任何埋点即可看到。
+
+每次报告在 `players` 中最多 **256 名玩家**，默认为空列表（空列表会将所有人标记为不在游戏中）。
+
+## 精确的加入和离开时间
+
+<Endpoint method="POST" path="/api/integration/v1/party/session" auth="Integration" scope="PARTY_SESSION">
+一次加入或离开。它是状态报告的补充，而非替代。
+</Endpoint>
+
+```json
+{
+  "partyId": "4471",
+  "event": "leave",
+  "player": { "name": "Ashley", "steamId": "76561198000000000" },
+  "ts": 1753822812
+}
+```
+
+```json
+{ "ok": true, "applied": true }
+```
+
+`applied: false` 表示没有队伍成员与该玩家匹配。这返回 `200` 而不是错误，因为你无法知道哪些玩家是本站成员，重试也无济于事。
+
+状态报告保证名单真实；会话让**时间**精确，而不是按你的上报间隔量化。要得到正确的名单并不需要会话。
+
+## 回合
+
+<Endpoint method="POST" path="/api/integration/v1/party/match" auth="Integration" scope="PARTY_STATE + PARTY_STATS">
+回合开始或结束。
+</Endpoint>
+
+```json
+{
+  "partyId": "4471",
+  "event": "end",
+  "mapName": "de_dust2",
+  "gameMode": "Competitive",
+  "players": [
+    { "name": "Ashley", "score": 31, "kills": 24, "deaths": 14, "place": 1, "seconds": 1820 }
+  ],
+  "ts": 1753824600
+}
+```
+
+```json
+{ "ok": true, "matchId": "913", "recorded": 1 }
+```
+
+`event` 为 `start` 或 `end`，最多接受 256 名玩家。
+
+`event: "start"` 会关闭任何打开的回合并开启新回合。`event: "end"` 关闭当前回合并记录结果。
+
+在**没有打开的回合**时发送 `end` 会开启并立即关闭一个——因此只发送结果的上报方仍能产生可用的历史记录。
+
+`recorded` 统计归属到已匹配成员的结果数量。未匹配玩家的分数会被丢弃，而不是存为无主记录。
+
+## 创建队伍
+
+<Endpoint method="POST" path="/api/integration/v1/party/create" auth="Integration" scope="PARTY_WRITE">
+以凭据的名义创建队伍。
+</Endpoint>
+
+```json
+{ "name": "Ranked queue", "maxUsers": 10, "type": "PUBLIC" }
+```
+
+```json
+{ "ok": true, "partyId": "4472", "url": "/parties/4472-ranked-queue" }
+```
+
+<Callout type="warning" title="队长是凭据的所有者">
+绝不是你指定的某个玩家。集成以创建它的成员身份行事——只有该账户能为其负责，也只有它能撤销它。
+</Callout>
+
+请求体全部可选：`name`（最多 128 个字符）、`maxUsers`（2 到 256，默认 8）、`type`（默认 `PUBLIC`）、`serverId` 和 `categoryId`。响应包含 `partyId` 和 `url`。
+
+`type` 仅限 `PUBLIC` 或 `FRIENDS`。机器创建的密码队伍，其密码只有机器知道；私有队伍则会有无人能管理的邀请名单。
+
+服务器范围的凭据在其自身服务器上创建队伍（返回 `404` 表示该服务器已不存在）。应用范围的凭据可以指定 `serverId`。其他任何类型的凭据都会以 `403` 拒绝。
+
+检查按以下顺序进行：首先，请求体错误返回 `400`；然后，已在主持活跃队伍的所有者返回 `409`（`code` 为 `conflict`，不消耗凭据的每日预算）；再然后，预算用尽返回 `429`（`code` 为 `rate_limited`）。当拒绝说明了等待时间时，`429` 在请求体中携带以秒为单位的 `retryAfter`，并带 `Retry-After` 响应头（凭据自身的预算总是如此；所有者的每日额度以小时计，因此没有）。创建时返回 `409` 或 `429` 表示不要立即重试。
+
+## 结束队伍
+
+<Endpoint method="POST" path="/api/integration/v1/party/end" auth="Integration" scope="PARTY_WRITE">
+结束队伍。
+</Endpoint>
+
+```json
+{ "partyId": "4471" }
+```
+
+响应为 `{ "ok": true, "ended": true, "members": 4, "seconds": 5400 }`，若其他原因已结束了它，`ended` 为 `false`。结束原因为 `SERVER`——**不是** `HOST`。队伍自己的历史应记录实际发生的事，“游戏端关闭了它”与队长点击结束并不相同。
+
+## 读取队伍
+
+<Endpoint method="GET" path="/api/integration/v1/party/{id}" auth="Integration" scope="PARTY_READ">
+队伍及其成员名单。
+</Endpoint>
+
+```json
+{
+  "ok": true,
+  "party": {
+    "id": "4471",
+    "name": "Ranked queue",
+    "type": "PUBLIC",
+    "techType": "THIRD_PARTY_SUPPORTED",
+    "maxUsers": 10,
+    "users": 4,
+    "stage": "PLAYING",
+    "startTime": "2026-07-29T20:00:00.000Z",
+    "endTime": null,
+    "mapName": "de_dust2",
+    "gameMode": "Competitive",
+    "hostId": "clx…",
+    "appId": 3,
+    "serverId": 4821
+  },
+  "members": [
+    {
+      "userId": "clx…",
+      "displayName": "Ashley",
+      "gameName": "Ashley",
+      "role": "HOST",
+      "presence": "CONFIRMED",
+      "score": 22,
+      "kills": 18,
+      "deaths": 11,
+      "assist": 0,
+      "joinedAt": "2026-07-29T20:00:00.000Z"
+    }
+  ]
+}
+```
+
+`stage` 为 `LOBBY`、`SEARCHING`、`READY`（连接并准备的回合）或 `PLAYING`——与[应用 API 的队伍](/learn/api/app/social#队伍对象)报告的字段相同。它是在此结构的其他部分之后添加的，因此忽略未知字段的旧读取方不受影响。
+
+<Callout type="info" title="这是唯一不做匿名处理的地方">
+你的全部工作就是将我们的名单与游戏的玩家列表对账，对你隐藏的成员永远无法匹配——其游戏时长和分数就会悄无声息地永不记录。[预订信息流](#得知服务器已被预订)是另一个例外，原因相同。
+
+网站的*访客*看到的是匿名化名单；成员主动连接的游戏服务器则能看到有谁在场。它返回显示名称和 id，**别无其他**——没有邮箱，没有个人资料。
+</Callout>
+
+## 得知服务器已被预订
+
+<Endpoint method="GET" path="/api/integration/v1/party/reservation" auth="Integration" scope="PARTY_READ">
+此服务器**当前**所处的预订及其对象。仅限服务器范围的凭据。
+</Endpoint>
+
+通过游玩中心预订服务器的队伍（包括私有的锁定预订）只能经由此接口传达给游戏服务器。需要为队伍保留名额的服务器由此得知是*哪个*队伍。[gs-party](/learn/godot/addons/gs-party) 每 30 秒轮询一次。
+
+请求中没有任何地方指定服务器：就是凭据自身的服务器。应用范围的凭据会以 `400` 拒绝，因为预订属于某一个服务器。
+
+```json
+{
+  "ok": true,
+  "reservation": {
+    "id": "88", "partyId": "4471", "serverId": 4821, "status": "ACTIVE", "private": true,
+    "startsAt": "2026-09-23T20:00:00.000Z", "endsAt": "2026-09-23T22:00:00.000Z",
+    "releasedAt": null, "requestedById": "clx…", "note": null
+  },
+  "party": { "id": "4471", "name": "Scrim", "maxUsers": 10, "hostId": "clx…", "endTime": null },
+  "members": [ { "userId": "clx…", "displayName": "Ashley", "role": "HOST" } ]
+}
+```
+
+没有预订时返回 `{ "ok": true, "reservation": null }`。
+
+<Callout type="warning" title="只报告当前生效的预订">
+时间窗口包含当前时刻的 `ACTIVE` 预订。批准用于稍后时间的预订不会提前报告，否则服务器会在队伍时间到来之前就开始拒绝常客。
+</Callout>
+
+`members` 是已加入队伍的成员，**不做匿名处理**，因为服务器的工作就是识别他们。请按 `userId` 匹配（gs-auth 之后 gs-server 会话的 uid 为 `backbone:<userId>`），切勿按 `displayName` 匹配，它只用于服务器自身的消息：按名称匹配会让自称队长的陌生人混进来。
+
+## 查找玩家
+
+<Endpoint method="GET" path="/api/integration/v1/user/lookup" auth="Integration" scope="USER_LOOKUP">
+将游戏内名称解析为成员。
+</Endpoint>
+
+```
+GET /api/integration/v1/user/lookup?partyId=4471&name=Ashley
+```
+
+`partyId` 为必填，另需 `name` 或 `steamId` 中至少一个（否则返回 `400`，提示 `Provide a name or a steamId.`）。无人匹配的玩家返回 `{ "ok": true, "found": false, "ambiguous": false }`。
+
+```json
+{
+  "ok": true,
+  "found": true,
+  "ambiguous": false,
+  "via": "steamId",
+  "user": { "id": "clx…", "displayName": "Ashley" }
+}
+```
+
+刻意做成尽可能狭窄的查询口。它**仅**在你的凭据有权访问的队伍内作答，**仅**针对已自行加入该队伍的成员，只返回 id 和显示名称，别无其他。通用的名称到账户查询对攻击者的价值超过本 API 其他全部内容之和。
+
+`ambiguous: true` 表示可能有多名成员符合该名称，因此我们不会指明是谁。
+
+## 行预算
+
+除特别注明外，以下每一项达到上限时都是**降级而非拒绝**——真实的长期部署迟早会超过其中某些，若将其变为错误，会恰好在无人关注时破坏正常运行的软件。
+
+| 限制 | 默认值 | 达到上限时 |
+| --- | --- | --- |
+| 每个队伍记录的比赛数 | 500 | `match start` 不开启任何内容。响应带 `capped: true`、一条 `note` 和值为 null 的 `matchId` |
+| 每个凭据每天创建的队伍数 | 200 | **`429`**，带以秒为单位的 `retryAfter`——这一项确实是错误，因为你接下来做的一切都针对一个不存在的队伍 |
+| 每个所有者每天创建的队伍数 | 50，按角色 | 拒绝。你的队伍就是所有者的队伍，计入其账户相同的额度；`429` 会说明原因，见上文 |
+
+<Callout type="info" title="为什么要有每日队伍预算">
+“同时只能有一个活跃队伍”的规则已阻止凭据同时持有多个队伍——但 创建 → 结束 → 创建 从不违反它，并且每次都会追加一行。
+</Callout>
+
+<Related>
+- [聊天中继](/learn/api/integration/chat)
+- [集成游戏](/learn/parties/integration)
+- [队伍概念](/learn/parties)
+- [应用 API 上的队伍](/learn/api/app/social)——玩家一侧
+</Related>

@@ -1,0 +1,87 @@
+---
+title: "gs-spawn"
+description: "Où un élément entre dans le monde et pourquoi là : points et zones en 2D et 3D, filtres d'équipe et de classe, conditions qui mettent leur veto, six modes de sélection, aléatoire par requête, vagues de réapparition et protection à l'apparition."
+navTitle: "gs-spawn"
+order: 70
+badge: new
+keywords:
+  - "spawn"
+  - "respawn"
+  - "spawn points"
+  - "spawn protection"
+  - "waves"
+  - "selection"
+  - "deathmatch"
+source:
+  - dev02:godot/gs-spawn/README.md
+---
+
+`gs-spawn` décide où un joueur, un PNJ ou un accessoire entre dans le monde. Il répond à une question et émet un signal ; c'est le jeu qui fait apparaître.
+
+Nécessite `gs-core`. Il ne lance pas de rayons (`can_see_fn` lui est fourni), car ce module n'a pas d'avis sur les couches de collision qui comptent et [gs-physics](/learn/godot/addons/gs-physics) en a déjà un.
+
+## Utilisation
+
+```gdscript
+var spawns := GSSpawnDirector.new()
+spawns.rules = GSSpawnRules.team_deathmatch()
+spawns.tick_rate = 64
+spawns.enemies_fn = func(team): return positions_of_enemies_of(team)
+spawns.can_see_fn = func(a, b): return physics.query().line_of_sight_3d(world, a, b)
+add_child(spawns)
+spawns.refresh()                       # collect the markers in the level
+
+var res := spawns.choose(GSSpawnRequest.make("ada", &"blue", &"rifleman", tick))
+if res.ok:
+    player.global_transform = (res.value as GSSpawnChoice).transform
+
+# Once a tick: expires protection and drains respawn timers.
+for key in spawns.advance(tick):
+    respawn(key)
+```
+
+Des points **et** des zones, en 2D et 3D : une apparition ponctuelle échoue précisément au début d'une manche, avec seize capsules à la même coordonnée.
+
+## Modes de sélection
+
+| | |
+| --- | --- |
+| `random` | Uniforme. Ce que veut un deathmatch : un sélecteur « le plus sûr d'abord » en chacun pour soi envoie tout le monde dans le même coin tranquille, de façon déterministe, et tout le monde l'apprend. |
+| `safest` | Meilleur score : loin des ennemis, hors de vue, pas utilisé récemment, pas occupé. |
+| `furthest` | Le plus loin de l'ennemi le plus proche, et rien d'autre. |
+| `round_robin` | Chacun son tour. Prévisible exprès, pour un tutoriel ou un test. |
+| `nearest_friend` | Près d'un coéquipier vivant. |
+| `first` | Le premier qui passe. Pour un parcours à un seul départ. |
+
+## Les conditions mettent leur veto, les poids argumentent
+
+`GSSpawnCondition.allows()` est un veto et `bonus()` un avis. Une condition qui exprime un veto par une grosse pénalité choisit quand même le site interdit s'il est le seul restant, et c'est ainsi qu'un jeu fait apparaître l'équipe attaquante dans la base des défenseurs pendant la seule manche qui compte.
+
+Quatre sont fournies (`MinimumEnemyDistance`, `OutOfSight`, `NotOccupied`, `MetaEquals`), et `GSSpawnCondition` est la classe à dériver pour une cinquième.
+
+<Callout type="warning" title="Quand tout échoue, quelque chose apparaît quand même, et bruyamment">
+`fall_back_when_nothing_passes` est activé par défaut. Une manche où tous les sites échouent à leurs conditions est une manche où personne n'apparaît, et un joueur face à un écran noir ne peut pas distinguer cela d'un plantage.
+
+Le choix revient avec `fell_back` positionné, une raison jointe, un avertissement journalisé et un signal émis, car une carte dont les conditions ne peuvent jamais être satisfaites est un bug de contenu, invisible sinon.
+</Callout>
+
+## L'aléatoire est par requête, pas par directeur
+
+Un générateur initialisé avec `(seed, tick, key)` à chaque appel, jamais un membre partagé. Un flux unique fait dépendre une apparition du nombre d'*autres* apparitions survenues avant : un serveur qui a traité deux morts pendant ce tick et un client qui en a vu une choisissent des points différents, et le joueur se matérialise à deux endroits.
+
+## Minuteries et vagues de réapparition
+
+`queue_respawn`, `take_due`, `advance`. Mettre quelqu'un deux fois en file conserve l'échéance la plus proche (une élimination créditée deux fois ne doit pas repousser la réapparition), et les clés échues sortent **triées**, car l'ordre des clés d'un dictionnaire n'est pas garanti et deux machines en désaccord là-dessus produisent une désynchronisation sans cause évidente.
+
+`wave_respawn` retient tout le monde jusqu'à la prochaine échéance, la réponse des modes par manches à un filet de joueurs arrivant un par un dans un combat déjà perdu.
+
+<Callout type="info" title="gs-match garde ses propres points d'apparition, et c'est très bien">
+C'est la vision du match : un point par joueur, choisi selon le danger, suffisant pour un deathmatch et sans dépendance. gs-spawn est le plus gros : zones, conditions, vagues, protection, 2D. Utiliser les deux implique de choisir lequel le match interroge.
+</Callout>
+
+<Related>
+- [gs-match](/learn/godot/addons/gs-match) — le sélecteur d'apparition plus petit
+- [gs-team](/learn/godot/addons/gs-team) · [gs-player-class](/learn/godot/addons/gs-player-class) — ce sur quoi un filtre filtre
+- [gs-physics](/learn/godot/addons/gs-physics) — le test de ligne de vue qu'on lui fournit
+- [gs-core](/learn/godot/addons/gs-core#aléatoire-reproductible) — la même règle par requête, en général
+</Related>

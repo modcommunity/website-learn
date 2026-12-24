@@ -1,0 +1,79 @@
+---
+title: "Publicación de versiones"
+description: "El orden para publicar un addon, un juego y un shell web — etiquetar el addon, dejar que el sitio publique el pack, subir el lock, dejar que el CI compile y etiquete el shell y después etiquetar el juego — y por qué cada paso va antes del siguiente."
+navTitle: "Publicación"
+order: 17
+badge: new
+keywords:
+  - "release"
+  - "tag"
+  - "addons.lock"
+  - "lock"
+  - "web shell"
+  - "shell-build"
+  - "gs-ci"
+  - "v1"
+  - "sv_web_build"
+  - "pack"
+source:
+  - dev02:godot/gs-server-deploy/docs/releases.md
+  - dev02:godot/gs-server-deploy/docs/addon-packs.md
+  - dev02:godot/gs-ci/README.md
+  - dev02:CLAUDE.md
+---
+
+Una publicación en esta familia son tres cosas que deben juntarse en el orden correcto: los **addons** (versionados por tag), el **lock** de `server-deploy` que nombra el tag que instala cada servidor, y el **shell web**, el cliente que enmarca un juego en el navegador. Si el orden falla, el resultado es un error de CI o, peor, un jugador en un cliente que no puede descargar lo que ejecuta el servidor.
+
+## Los órdenes
+
+| Qué se publica | Orden |
+| --- | --- |
+| un addon | etiquetar el addon → el sitio publica su pack (cada hora, o «Pull now») → subir `addons.lock` en server-deploy y hacer push → reiniciar los servidores |
+| un juego | etiquetar todos los addons que necesita → fijarlos en el lock y hacer push → esperar al tag del workflow del shell web → etiquetar el juego |
+| un shell nuevo | nada a mano: haz push del lock (o de un cambio en `client/`) y el workflow del shell web exporta, sube, fija y etiqueta |
+
+- **Haz push del lock solo cuando los packs ya estén en el origen.** Un cliente que no puede descargar un pack de addon se une con sus propios addons y no vuelve a intentarlo con ese servidor en esta sesión. Compruébalo con `curl <origin>/<owner>/<repo>/<version>/manifest.json`.
+- **Publica el contenido antes del build que lo necesita.** Un build publicado sin sus packs es un cliente que no puede montar ningún juego.
+- **Cada paso omitido falla en el CI**, no en la máquina de un jugador: el CI de server-deploy analiza todos los scripts contra el lock en las refs fijadas, y la publicación de un juego rechaza un pack que ninguna herramienta de servidor publicada pueda ejecutar.
+
+## Etiquetar, y qué hace el CI con el tag
+
+Todos los repositorios llaman a los workflows compartidos [`ci`](/learn/godot/tooling#ci), fijados al tag principal. La línea actual es **`v1`** (en el momento de escribir esto, `v1.3.5`), así que `@v1` sigue las correcciones compatibles sin que tengas que editar cada repositorio.
+
+- En cada push, `validate` ejecuta la comprobación de dos pasos de [Instalación](/learn/godot/installing#la-comprobación-de-dos-pasos).
+- En un tag `v*`, `release` adjunta el artefacto y un archivo `SHA256SUMS`, y en un juego construye su pack de contenido. No firma nada: la firma la hace el sitio cuando publica el pack.
+- El pack se publica como `<site username>/<repository>`, y el segmento del propietario es el nombre de usuario del sitio, no el propietario en GitHub.
+
+## `addons.lock`
+
+El lock nombra un tag de publicación por repositorio de addon. `setup.sh` clona en él y mueve allí sus propios clones con `--update`. Antes del lock, cada instalación tomaba el `main` más reciente de cada addon mientras los shells se exportaban cuando fuera, y un servidor por delante del shell rechazaba la conexión.
+
+- `tools/addons-lock.sh check` antes de exportar: un shell exportado desde un árbol que no está en el lock no coincide con ningún servidor fijado.
+- `tools/addons-lock.sh write` fija cada repositorio en su tag `v*` más nuevo (por orden de versión, no por fecha), o `write v0.1.3` en un tag concreto. Rechaza un lock con un hueco, porque una entrada que falte instalaría ese addon en `main`.
+- Solo se mueven los clones que pertenecen a `setup.sh`. El checkout hermano de un desarrollador nunca se desacopla a un tag.
+
+## Qué necesita un shell nuevo
+
+La publicación de un addon llega a los jugadores con un reinicio del servidor. Hace falta un **shell nuevo** para un cambio en la versión del motor, en la etapa de arranque, en el código `client/` propio del shell (menú de administración, pantalla de carga, avisos, interfaz de grupo y amigos), en la revisión de signon (un shell antiguo se rechaza con «This server needs a different build of the game client»), en archivos que un addon coloca fuera de su propia carpeta o en la página en la que corre el motor.
+
+## El shell se publica solo
+
+Nadie exporta, sube ni fija un shell a mano. Un push a `main` que toca una entrada del shell inicia el **workflow del shell web**, que:
+
+1. compara la huella del árbol con la registrada para el shell fijado y se detiene si coinciden;
+2. en caso contrario, prepara clones nuevos de los addons según el lock y exporta el build web;
+3. lo sube, escribe `web/shell-build`, hace commit de «Pin the web shell», etiqueta el siguiente `v0.1.x` y hace push de ambos a la vez;
+4. lanza el workflow de publicación sobre ese tag.
+
+Los servidores toman el shell nuevo en su siguiente arranque, y el sitio registra el build la primera vez que uno lo comunica. Una publicación se niega a salir con un shell que no sea el suyo, por eso **no etiquetes a mano una subida del lock**: haz push y publica el tag del workflow.
+
+<Callout type="warning" title="Comprueba los bytes desplegados, no la exportación">
+Una exportación que nunca se publicó es idéntica a una corrección que no funcionó, porque el navegador ejecuta el build anterior e imprime los errores anteriores byte a byte. No creas nada sobre el comportamiento del cliente hasta que hayas comprobado qué cargó realmente la página.
+</Callout>
+
+<Related>
+- [Guía del operador](/learn/godot/operator-guide)
+- [Herramientas: ci](/learn/godot/tooling#ci)
+- [gs-cloud](/learn/godot/addons/gs-cloud)
+- [Crea tu primer juego](/learn/godot/build-a-game)
+</Related>

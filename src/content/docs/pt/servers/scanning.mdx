@@ -1,0 +1,181 @@
+---
+title: "Como funciona a varredura"
+description: "Descoberta, protocolos de consulta, a fila de varredura e seus sete níveis, reparo de portas e os detectores automáticos que marcam uma listagem."
+order: 20
+badge: new
+keywords:
+  - "a2s"
+  - "query port"
+  - "spy"
+  - "uptime"
+  - "offline"
+  - "player count"
+  - "heartbeat"
+  - "ping"
+source:
+  - prisma/models/spy.prisma
+  - prisma/models/spy-scanner.prisma
+  - prisma/models/spy-seed.prisma
+  - prisma/models/spy-protocol-port.prisma
+  - src/types/server/scan_tier.ts
+  - src/lib/server/scan-queue.ts
+---
+
+O scanner (internamente, **Spy**) é o que transforma um endereço numa listagem ao vivo. Ele roda continuamente sobre cerca de dois milhões de servidores, e a frequência com que chega ao seu não é arbitrária.
+
+## Os três processos
+
+Uma implantação do scanner executa três coisas independentes:
+
+<Params>
+  <Param name="Scanners">
+    Retiram servidores da fila de vencidos e os consultam. É a maior parte do trabalho e a origem de tudo na página de um servidor.
+  </Param>
+  <Param name="Seeds">
+    Descoberta. Encontram servidores que ainda não estão no banco de dados. São quatro tipos; veja abaixo.
+  </Param>
+  <Param name="A fila de parties">
+    Uma fila curta e separada para servidores que hospedam uma [party](/learn/parties) de terceiros ativa. Fica separada dos scanners porque não deve competir com eles pela rotação, não cria servidores e por isso não tem relação com as sementes, e é limitada pelo número de parties ativas e não pelo tamanho da frota, o que torna viável um intervalo bem menor.
+  </Param>
+</Params>
+
+## Descoberta: os quatro tipos de semente
+
+| Tipo | Encontra servidores por |
+| --- | --- |
+| `VMS` | Lista de servidores mestres da Valve, pela Steam Web API |
+| `TS3` | Enumeração dos servidores virtuais por trás de uma porta ServerQuery do TeamSpeak 3: um host expõe muitos servidores virtuais em portas de voz sem relação, e só a porta de consulta consegue nomeá-los |
+| `WEB` | Extração de uma lista pública de servidores de uma página web |
+| `SWEEP` | Sondagem de portas vizinhas em endereços que já temos |
+
+O `SWEEP` é o interessante. Todos os outros tipos encontram servidores que **alguém publicou**. Este encontra os que ninguém publicou: servidores de jogo vêm em blocos, então uma máquina que roda um costuma rodar mais nas portas ao lado. Ele só visita endereços que já estão no banco de dados: não há campo de bloco de rede e, de propósito, não há como adicionar um.
+
+### Enriquecimento
+
+O que uma semente produz é uma **alegação**. Uma consulta posterior a substitui pelo que o próprio servidor informa, descartando candidatos que não respondem nada.
+
+Um servidor consultado também pode corrigir sob qual aplicação está arquivado, a partir do diretório do jogo com que sua própria consulta responde: o único identificador que quem o opera não pode mudar casualmente. Essa correção vem **desligada por predefinição**, porque só é correta quando a consulta é a fonte mais confiável: uma listagem extraída que diz "tf2" é uma alegação que vale conferir; o servidor mestre da Valve já respondeu à pergunta.
+
+## Protocolos de consulta
+
+| | |
+| --- | --- |
+| `A2S` | Source / GoldSrc |
+| `MINECRAFT`, `MINECRAFT_SLP` | |
+| `QUAKE3` | |
+| `GAMESPY1`–`GAMESPY4` | |
+| `FROSTBITE` | |
+| `SAMP`, `GTA_NETWORK`, `GTA_RAGE`, `FIVEM` | |
+| `SCUM`, `HYTALE_NITRADO` | |
+| `TEAMSPEAK3`, `DISCORD` | Plataformas de voz |
+| `PALWORLD_REST` | A API REST própria do Palworld |
+
+`PALWORLD_REST` é o diferente: é o único protocolo que precisa de uma **credencial** (a palavra-passe de administrador do servidor), então o scanner as guarda na própria configuração local e ignora qualquer servidor para o qual não tenha uma. Combine-o *com* `A2S` em vez de substituí-lo: o A2S responde em todo servidor Palworld, mas retorna uma lista de jogadores vazia, e a API REST é a única fonte da lista, do máximo real de jogadores e das configurações.
+
+Quais protocolos são tentados, em quais portas, com quais tempos limite e tentativas, é configurado **por aplicação**. Veja [Aplicações](/learn/content/apps#configuração-de-servidores).
+
+## Encontrar a porta de consulta
+
+A porta de *consulta* de um servidor é a única coisa que a descoberta não consegue inferir. O endereço é publicado, a porta do jogo geralmente também, e a de consulta é a que o painel de controlo do host distribuiu; por isso uma porta de consulta registada às vezes está simplesmente errada, apontando para um servidor vizinho ou para nada.
+
+Há bastante em que se basear: cada protocolo tem um punhado de portas em que quase sempre está, porque os jogos trazem um padrão e os painéis alocam em blocos a partir dele. Esse conhecimento é uma tabela que um operador pode editar, então quem notar uma nova empresa de hospedagem alocando servidores de Rust em 28080 pode agir sem uma nova versão do scanner.
+
+Duas passagens de reparo rodam sobre listagens cuja porta parece errada:
+
+<Params>
+  <Param name="A passagem rápida">
+    Tenta as portas prováveis do protocolo. Repara a maioria das linhas.
+  </Param>
+  <Param name="A passagem profunda">
+    Percorre todo o espaço de portas a **uma sondagem a cada trinta segundos**, o único ponto que separa um reparo de uma varredura de portas na máquina de outra pessoa, e que faz uma varredura completa de um endereço levar cerca de 23 dias.
+
+    Nenhuma execução vive tanto, então o progresso pertence à **linha**: cada passagem cobre um trecho, anota onde parou e a próxima continua dali.
+  </Param>
+</Params>
+
+Cada passagem mantém o próprio cursor. São independentes: partilhar um faria um trecho profundo de uma hora contar como verificação rápida (escondendo a linha da passagem que repara a maioria) e cada passagem rápida reiniciar o descanso da profunda, de modo que nenhuma varredura profunda avançaria.
+
+Ambas registam o resultado **mesmo quando não encontraram nada**, o que impede que o mesmo endereço sem esperança seja sondado de novo toda noite.
+
+## A fila de varredura
+
+Cada servidor tem seu **próprio horário de vencimento** e um **nível**. A fila lê "o que venceu, nível mais urgente primeiro".
+
+### Por que não uma única fila plana
+
+O scanner costumava puxar de uma lista ordenada por "varrido há mais tempo". Com dois milhões de linhas, "manter tudo atualizado" vira "varrer a tabela inteira a cada ciclo", o que não é possível; assim, um conjunto de contadores trocava periodicamente todo o filtro para dar a vez a outra fatia da tabela. Um servidor com 200 jogadores e dono reivindicado era varrido exatamente na mesma frequência que um IP morto que nunca havia respondido.
+
+Vencimentos por servidor substituem isso. A carga deixa de ser uma corrida e vira um ajuste.
+
+### Os níveis
+
+Ordenados por urgência. **Essas frequências são padrões e configuráveis pelo operador**; o que é fixo é a *faixa* em que cada classe de servidor cai.
+
+| Nível | Frequência | Contém |
+| :-: | --- | --- |
+| 0 | O quanto antes | Uma nova varredura forçada (reivindicação, moderador, alguém olhando o formulário de adição) e servidores nunca varridos |
+| 1 | ~1 min | O servidor reivindicado de um **supporter** e um servidor com uma **party ativa** |
+| 2 | ~2 min 30 s | Reivindicado e online |
+| 3 | ~3 min 30 s | **Ativo**: com jogadores agora, ou vazio mas normalmente em uso |
+| 4 | ~5 min | Reivindicado e offline; acabou de ficar offline |
+| 5 | ~10 min | Online e vazio; offline há pouco |
+| 6 | ~30 min | Offline há muito tempo |
+| 7 | ~12 h | Servidores **sinalizados** e endereços que nunca responderam |
+
+Ordenar *apenas* por vencimento trataria "seis horas de atraso numa frequência de 24 horas" como mais urgente que "um minuto de atraso numa de dois minutos": sempre que o scanner atrasava, o lixo lento expulsava justamente os servidores que as frequências existem para manter atualizados. A coluna de nível impede isso.
+
+<Callout type="info" title="O nível 3 é estreito de propósito">
+Ele contém exatamente os servidores **no ar e em uso**: aqueles em que um leitor poderia entrar e achar uma partida. Tudo que é apenas *interessante* (uma reivindicação num servidor apagado, um endereço que caiu há um minuto) é nível 4 ou abaixo. Antes eles dividiam essa faixa, e por isso ela não tinha um nome com que alguém pudesse se identificar.
+</Callout>
+
+O nível 0 reúne duas populações de propósito. Uma nova varredura **forçada** é escrita ali diretamente com um vencimento sentinela. Uma linha **nunca varrida** também cai ali, porque "não fazemos ideia do que é este endereço" é a única pergunta que uma varredura responde na hora e para sempre: uma varredura a reclassifica na frequência real, então o nível 0 se esvazia e não volta a encher. Dentro da faixa, a forçada ainda vem antes da varredura inicial.
+
+O custo honesto: uma importação em massa de *N* endereços põe *N* linhas à frente da frota programada até cada uma ser vista uma vez.
+
+### Servidores sinalizados são desacelerados, não eliminados
+
+Um servidor [sinalizado](/learn/community/penalties#marcações-de-servidor) cai para o nível mais lento em vez de ser filtrado. É isso que torna as sinalizações **autocorretivas**: um servidor que corrige o motivo da sinalização é reexaminado com o tempo e dessinalizado automaticamente, sem que ninguém precise notar.
+
+## Detectores automáticos
+
+Três verificações rodam de forma independente, e cada uma é dona de exatamente um subtipo de sinalização:
+
+<Params>
+  <Param name="Filtros de análise">
+    Acionado durante uma varredura normal. Um nome de servidor que corresponde a um padrão de **palavrão**, um endereço dentro de uma faixa de **IP ruim** ou uma rede dentro de um **ASN ruim**.
+
+    Uma lista de **IPs bons** os sobrepõe, e uma tabela de **servidores oficiais** reconhece servidores operados por empresas pelo padrão de nome, faixa de endereços ou ASN.
+  </Param>
+  <Param name="Deteção de duplicados">
+    Fazendas de redirecionamento e proxy: servidores *visíveis* demais partilhando um IPv4.
+  </Param>
+  <Param name="Deteção de jogadores falsos">
+    Uma população que quase não se move em milhares de varreduras. Os limites são configurados por aplicação, já que o que conta como suspeitamente plano difere entre um shooter de 64 vagas e um servidor de sobrevivência persistente.
+  </Param>
+</Params>
+
+Cada detector pode aplicar e retirar **a própria** sinalização e deve deixar as outras em paz. Uma sinalização sem subtipo foi criada por uma pessoa, e nenhuma tarefa automática a toca. A justificativa está em [Penalidades](/learn/community/penalties#marcações-de-servidor).
+
+## Detecção automática
+
+Junto com o estado ao vivo, o scanner descobre:
+
+| O quê | Intervalo de espera |
+| --- | --- |
+| A qual **app** o servidor pertence | Por scanner, padrão de 5 minutos |
+| A qual **categoria** pertence, por padrões de nome / mapa / modo de jogo | Padrão de 5 minutos |
+| Em qual **país** está, por geolocalização de IP | Padrão de 24 horas |
+
+Cada uma pode ser desligada por servidor depois que a definir corretamente à mão (`autoDetectApp`, `autoDetectCat`, `autoDetectCountry`).
+
+A correspondência de categoria usa as regras de padrão da própria categoria; veja [Categorias](/learn/content/categories#padrões-de-detecção-automática).
+
+## O que o scanner não sobrescreve
+
+Um dono pode assumir um campo com uma **substituição de consulta**, e o scanner então deixa de gravá-lo. Veja [Informar suas próprias estatísticas](/learn/servers/reporting).
+
+<Related>
+- [Informar suas próprias estatísticas](/learn/servers/reporting)
+- [Sinalizações e penalidades de servidor](/learn/community/penalties#marcações-de-servidor)
+- [Aplicações: configuração do servidor](/learn/content/apps#configuração-de-servidores)
+</Related>

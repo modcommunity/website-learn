@@ -1,0 +1,90 @@
+---
+title: "Estadísticas en el repositorio, importadas al sitio"
+description: "Un juego mantiene sus definiciones de estadísticas publicadas como un archivo JSON en su repositorio, generado a partir del esquema que el juego construye de verdad, y el propietario del sitio lo importa desde el panel o desde un script de despliegue. Exportar y luego importar deja todo igual."
+navTitle: "JSON del catálogo de estadísticas"
+order: 36
+badge: new
+keywords:
+  - "stat-defs.json"
+  - "import"
+  - "export"
+  - "deployment"
+  - "stat catalog"
+  - "gs-stat-defs"
+  - "defs-import"
+source:
+  - dev02:godot/gs-stats/README.md
+  - dev02:godot/gs-stats/tools/export_site_defs.gd
+  - dev02:godot/gs-server-deploy/deploy/import-stat-defs.sh
+  - website-city/docs/dotstats-defs-json.md
+  - website-city/src/lib/dotstats/site/defs_io.ts
+---
+
+Un juego declara una sola vez lo que cuenta, en un `GSStatsSchema`. El sitio necesita la misma lista, con nombres visibles, unidades y la columna en la que aparece cada estadística, antes de que llegue ningún número. Volver a escribirla en un panel es la forma en que ambas divergen, así que la lista viaja como archivo.
+
+## El archivo
+
+`deployment/stat-defs.json` en el repositorio del juego:
+
+```json
+{
+  "format": "gs-stat-defs",
+  "version": 1,
+  "stats": [
+    { "key": "kills", "name": "Kills", "kind": "COUNTER", "column": "HIDDEN" }
+  ]
+}
+```
+
+Cada entrada lleva la clave, el nombre, la descripción, el tipo (`COUNTER`, `GAUGE`, `BEST` o `LOWEST`), la unidad, el formato, los decimales, la categoría, la columna y, cuando procede, `better`. Una estadística derivada (una proporción, diferencia, suma o valor por minuto sobre dos estadísticas almacenadas) añade su operación, numerador, denominador y escala, y nunca se almacena. Solo se escriben las estadísticas que el juego marca como `publish`, en el orden en que el esquema las declara.
+
+El campo `game`, que nombra el id de aplicación del sitio, es **opcional**. El id cambia entre entornos y el archivo vive en el repositorio, así que omitirlo permite importar un mismo archivo en cualquier aplicación. Si está presente, debe coincidir con la aplicación a la que se envía.
+
+## Generarlo desde el esquema real
+
+El JSON escrito a mano se desvía del código, así que gs-stats incluye un exportador que usan todos los juegos en lugar de una copia por juego. Ejecútalo desde el proyecto del juego con el script y el método que devuelven el esquema del juego:
+
+```bash
+godot --headless --path . --script <gs-stats>/tools/export_site_defs.gd -- \
+    --source res://game/my_progress.gd --method schema --out deployment/stat-defs.json
+```
+
+`--check` no escribe nada y termina con un código distinto de cero cuando el archivo en disco está desactualizado, así que una prueba puede mantener juntos código y archivo. `--game <id>` fija un id de aplicación cuando quieras uno. La misma conversión está disponible en código como `GSStatsSchema.to_site_defs()`.
+
+## Importarlo
+
+<Params>
+  <Param name="El panel">
+    El centro de estadísticas tiene botones para exportar e importar JSON. Una importación primero muestra una vista previa y no escribe nada hasta que confirmas.
+  </Param>
+  <Param name="La API de integración">
+    `POST /api/integration/v1/stats/defs-import` con un token limitado a la aplicación que tenga el permiso de escritura de estadísticas. El cuerpo es `{ doc, overwrite, apply }`, y `apply` es true por defecto. Consulta la [API de integración de estadísticas](/learn/api/integration/stats).
+  </Param>
+  <Param name="server-deploy">
+    `deploy/import-stat-defs.sh` envía el archivo del repositorio a ese endpoint y usa por defecto `deployment/stat-defs.json`.
+  </Param>
+</Params>
+
+## Reglas de fusión
+
+- **Idempotente.** Importar dos veces el mismo archivo no cambia nada; la segunda vista previa muestra todas las estadísticas sin cambios.
+- Un campo del juego presente en el archivo se actualiza. Un campo omitido se queda como está. El orden del array es el orden de clasificación.
+- **Los cambios a mano del propietario del sitio se conservan.** Las ediciones hechas en el panel (nombre, descripción, visibilidad, columna) se guardan aparte de los campos del juego, y una importación nunca sustituye una que esté definida. `overwrite: true` es la opción explícita que sí lo hace, y `null` la borra.
+- **Las claves nunca se eliminan.** Una estadística que el archivo no menciona se mantiene; una clave nueva se añade.
+- Se rechaza de plano: otra versión de formato, un `game` presente que no sea la aplicación de destino, claves duplicadas o mal formadas y más estadísticas que el límite del sitio.
+- La aplicación es una sola transacción y escribe una fila de auditoría.
+
+<Callout type="info" title="Exportar e importar deja todo igual">
+La exportación devuelve la misma forma de documento, con los cambios a mano del propietario en un objeto `custom` aparte. Exportar una aplicación e importar el resultado de vuelta no cambia nada.
+</Callout>
+
+<Callout type="warning" title="Por ahora solo las definiciones de estadísticas tienen este viaje de ida y vuelta">
+Los logros, las clasificaciones, los metadatos de mapas y packs, los metadatos del workshop y las fichas de juego se definen hoy en código o en el panel. Sus llamadas de definición son idempotentes, pero todavía falta un formato de archivo con vista previa y exportación para cada uno.
+</Callout>
+
+<Related>
+- [`gs-stats`](/learn/godot/addons/gs-stats) — declarar y enviar estadísticas
+- [`gs-leaderboard`](/learn/godot/addons/gs-leaderboard) y [`gs-achievements`](/learn/godot/addons/gs-achievements)
+- [Herramientas](/learn/godot/tooling) — la herramienta de servidor de TMC
+- [API de integración de estadísticas](/learn/api/integration/stats)
+</Related>

@@ -1,0 +1,117 @@
+---
+title: "浏览"
+description: "所有内容类型共用一种行格式、完整的筛选条件、游标分页，以及用于填充筛选面板的分面数据。"
+order: 20
+source:
+  - src/types/app-api/contract.ts
+---
+
+<Endpoint method="GET" path="/api/app/v1/browse" auth="Optional">
+浏览任意内容类型。无论哪种类型，响应格式都一样。
+</Endpoint>
+
+令牌是可选的：未登录的应用浏览同样的公开行，令牌用于计算限额（每分钟 300 次，按共享地址设定）和解析 `mine`。没有令牌时 `mine` 无从解析，不做任何过滤。
+
+## 所有类型共用一种行
+
+应用只绘制一种网格，因此每种类型——asset、mod、服务器、地图、文章、社区、合集、用户——都以**相同的摘要格式**返回。只有在服务器端归一化，才能做到一次完成。
+
+服务器额外带有一个实时数据块；其他类型没有。
+
+## 筛选条件
+
+每个筛选条件都是可选的，并且**某类型无法表达的筛选条件会被忽略而不是拒绝**。切换类型后仍可用的筛选面板比返回 `400` 更有价值。
+
+### 通用
+
+| 参数 | |
+| --- | --- |
+| `kind` | 必填：`asset`、`mod`、`server`、`serverMap`、`article`、`community`、`collection` 或 `user` |
+| `search` | 自由文本，最长 128 个字符 |
+| `apps` | 应用 id，最多 50 个 |
+| `categories` | 分类 id，最多 50 个 |
+| `tags` | 标签 id，最多 50 个 |
+| `tagsOr` | **标签默认按“全部满足”组合**；`true` 改为“任一满足” |
+| `communityId` | |
+| `ownerId` | |
+| `nsfw`, `archived` | |
+| `mine` | 当前登录用户自己的条目。由服务器根据令牌解析，优先于显式指定的 `ownerId` |
+| `environment` | `ALL` / `SERVER` / `CLIENT`——适用于 mod 和 asset |
+
+标签默认按“全部满足”组合，因为应用中的标签芯片读起来就是“全部这些”。
+
+### 仅限服务器
+
+| 参数 | |
+| --- | --- |
+| `onlineOnly` | |
+| `mapName` | 按当前地图做子串匹配 |
+| `countries` | 来自 `/facets` 的国家 id，最多 50 个 |
+| `os` | `WINDOWS` / `LINUX` / `MAC` |
+| `password`, `secure`, `isOfficial` | |
+| `hideEmpty`, `hideFull` | |
+| `minUsers`, `maxUsers` | 当前**在线人数** |
+| `minSlots`, `maxSlots` | **容量**——使用不同名称以区分两者 |
+| `wasOnline` | 在不活跃时间窗口内曾被看到在线 |
+| `adultAges` | 仅限其**社区**声明了下列某一最低年龄（`NONE`、`ADULT_18`、`ADULT_21` 等）的服务器，最多 8 个 |
+
+<Callout type="warning" title="`wasOnline` 并不是 `曾经在线过`">
+它表示“在不活跃移除时间窗口内曾被看到在线”。网站自己的字段也带有同样的提示。
+</Callout>
+
+`adultAges` **只做包含筛选，绝不是屏蔽列表**：空数组或不传则不施加任何限制。这里不核实任何人的年龄——只尊重社区对自己的声明。参见[社区](/learn/content/communities)。
+
+### 排序与分页
+
+| 参数 | 默认值 |
+| --- | --- |
+| `sort` | `createdAt`。还支持 `lastEdit`、`name`、`views`、`downloads`、`rating`、`reviews`、`favorites`，服务器另支持 `curUsers`、`maxUsers`、`avgUsers`、`bots`、`map`、`lastOnline`、`lastScanned` |
+| `sortDir` | `desc` |
+| `timeRange` | `all`——还支持 `24h`、`7d`、`30d` |
+| `limit` | 30，范围 1 到 50 |
+| `cursor` | — |
+
+类型不支持的排序会被忽略而不是拒绝；`players` 是 `curUsers` 的旧拼写，仍然接受，因为已安装的应用还在发送它。**仅支持游标分页。** 应用的网格是无限滚动的，从不编页码。
+
+```json
+{
+  "items": [ ],
+  "nextCursor": "…",
+  "total": 1284
+}
+```
+
+到末尾时 `nextCursor` 为 `null`。后端能够低成本得出时才提供 `total`，否则为 `null`——这是便利信息，而非约定。
+
+### 查询字符串中的布尔值
+
+这里的每个布尔标志都是**显式开启**的，任何非肯定值都视为 false。这是有意为之：简单的类型转换会把字符串 `"false"` 读作 `true`，对筛选条件来说正是错误的默认值。
+
+## 分面
+
+<Endpoint method="GET" path="/api/app/v1/facets" auth="Optional">
+侧边栏分面，使应用的筛选项来自真实数据，而不是写死的列表。通过查询参数接收 `kind`（必填），限每分钟 120 次。
+</Endpoint>
+
+返回 `apps`、`categories` 和 `countries`，每项带有该类型的 `count`。没有标签分面。没有关联游戏的类型（社区、合集、用户）不返回应用，只有服务器返回国家，且仅限至少有一台服务器的国家。应用探测某游戏服务器所需的查询配置**不在**这里：它是每台服务器摘要中的 `query` 块（`protocols`、`timeoutMs`、`swapGamePort`、`portOffset`），当游戏未声明协议或所有者隐藏了网络信息时为 `null`。
+
+## 单个条目
+
+<Endpoint method="GET" path="/api/app/v1/content/{kind}/{id}" auth="Optional">
+单个条目的完整页面。限每分钟 300 次。未知类型或无法解析的 id 返回 `404 not_found`。
+</Endpoint>
+
+详情数据内嵌的 `summary` 与**该条目在浏览列表中的行逐字节一致**，因此从网格跳转过来的应用无需调和同一事物的两个版本。
+
+除摘要外，还包含版本、媒体、链接和依赖项。
+
+### 依赖项以精简形式返回
+
+依赖项是名称、id、可供绘制的内容以及**关系类型**，而不是完整摘要。应用将它们渲染为列表，用来回答一个问题（*我还需要什么，会不会有冲突？*），因此返回卡片行会让数据量增至三倍，而该界面根本不显示这些。点击某项会按类型和 id 跳转，并获取真实的行。
+
+之所以传输关系类型，正是因为把所有关系都归并为“依赖项”会把*“这两个不能同时安装”*变成*“把这个也装上”*。参见[依赖项](/learn/content/relations/dependencies)。
+
+<Related>
+- [库](/learn/api/app/library)
+- [内容条目](/learn/content)
+</Related>

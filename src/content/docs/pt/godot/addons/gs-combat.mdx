@@ -1,0 +1,119 @@
+---
+title: "gs-combat"
+description: "Vida, dano e registo de acertos para um shooter em Godot — hitboxes analíticas, dispersão determinística, registo de acertos com compensação de lag e um resolvedor que transforma qualquer tiro em dano sob um único conjunto de regras."
+navTitle: "gs-combat"
+order: 230
+keywords:
+  - "weapons"
+  - "damage"
+  - "health"
+  - "armour"
+  - "hitbox"
+  - "headshot"
+  - "spread"
+  - "recoil"
+  - "hit registration"
+  - "lag compensation"
+  - "friendly fire"
+source:
+  - dev02:godot/gs-combat/README.md
+  - dev02:godot/gs-combat/CLAUDE.md
+  - dev02:godot/gs-combat/docs/design.md
+---
+
+`gs-combat` resolve um tiro em dano: hitboxes analíticas, dispersão determinística e compensação de lag, sob um único conjunto de regras, uma vez. Uma arma decide que um tiro *aconteceu*; isto decide o que ele atingiu.
+
+Requer `gs-core`. **Ele já não sabe o que é uma arma**: o que um jogador segura e usa foi para [`gs-weapon`](/learn/godot/addons/gs-weapon), e um `GSShot` descreve seu próprio dano, alcance e dano em área, então um arco, uma carga arremessada, uma armadilha, uma torreta ou um perigo do ambiente produzem um da mesma forma que um rifle.
+
+```gdscript
+# Once, on the server.
+var combat := GSCombatManager.new()
+combat.trace = GSTracePhysics.for_world(get_world_3d())
+combat.rules = GSDamageRules.strict()
+add_child(combat)
+
+# Per shootable entity.
+hitbox_set.register_with(combat, player_id)
+combat.register_health(player_id, health)
+
+# Per shot. Anything can build one; gs-weapon is what usually does.
+var shot := GSShot.make(&"rifle", player_id, tick, index)
+shot.origin = eye_position
+shot.direction = aim
+shot.damage = 25.0
+shot.max_range = 200.0
+shot.scatter()
+
+if is_server:
+    combat.resolve_shot(shot, client_view_tick)
+```
+
+O que quer que tenha produzido o tiro roda tanto no cliente dono quanto no servidor, e ambos chegam ao mesmo tiro a partir das mesmas entradas, porque a dispersão é um **hash do tiro** e não um sorteio de um fluxo aleatório.
+
+`GSCombatManager.resolve_shot()` traça esses tiros em qualquer peer, mas aplica dano apenas onde `is_authority` está definido. Um cliente que resolvesse os próprios tiros seria um cliente que decide quem morre.
+
+## Três modos de falha em torno dos quais foi construído
+
+**Um tiro que concorda consigo mesmo.** A dispersão de um `RandomNumberGenerator` dá um padrão diferente no cliente que previu o tiro, no servidor que o executou de novo e em cada replay de reconciliação. `GSSpread` é uma função pura de (atirador, tick, tiro, chumbo), então os três concordam.
+
+**Um tiro através de uma parede.** A geometria do mundo e as hitboxes das entidades são traçadas juntas, o acerto no mundo encurta a busca e um empate entre uma hitbox e a superfície de uma parede vai para a parede. Um jogador colado à cobertura não é atingido através dela.
+
+**Um rewind que vaza.** A compensação de lag move todas as hitboxes do nível para o passado. Toda saída de `resolve_shot()` as restaura, **inclusive os caminhos de recusa** — um rewind nunca desfeito deixa o mundo permanentemente no passado, e o sintoma é que os tiros começam a errar silenciosamente para todos.
+
+**Um colega de equipa no caminho.** Um tiro atravessa um colega cujas hitboxes já contêm a boca da arma (um passageiro dentro de um veículo, alguém encostado no atirador), porque senão o tiro o acerta ou é bloqueado na hora. A cvar de servidor `mp_teammate_passthrough` amplia isso: `0` o colega é atingido e bloqueia o tiro, `1` (padrão) o tiro só atravessa quem estiver na boca da arma, `2` os tiros atravessam todos os colegas na linha. Registe-a com `GSCombatManager.bind_cvars`, que mantém `GSDamageRules` sincronizado ao vivo; `cvar_specs()` fornece as mesmas cvars como dados para um host que regista do próprio jeito. Registe-a com o `FLAG_REPLICATED` do gs-server e chame `follow_cvars(source)` no manager de cada cliente, para que o cliente preveja o tiro que o servidor vai resolver. Um jogo em que "quem pode ficar dentro de quem" não é uma questão de equipa atribui `pass_through_fn`.
+
+**Registos ignorados avisam.** `register_hitboxes` e `register_health` com id de entidade 0 (reservado; registe depois que a entidade tiver um id de rede) ou um node nulo antes sumiam em silêncio; agora registam um aviso via `GSLog` e são contados.
+
+## Onde um jogo se conecta
+
+<Params>
+  <Param name="GSShot">
+    Uma coisa que foi disparada, descrevendo seu próprio dano, alcance e dano em área. Normalmente construída por [`gs-weapon`](/learn/godot/addons/gs-weapon), e por qualquer outra coisa que machuque.
+  </Param>
+  <Param name="GSHealth">
+    Vida, armadura, regeneração e proteção de spawn, contadas em ticks para poderem ser repetidas. `cannot_die` machuca sem matar, para o modo buddha de um administrador.
+  </Param>
+  <Param name="GSDamageType">
+    Queda de dano, parcela da armadura, escalas de dano próprio e aliado. Um jogo acrescenta as suas.
+  </Param>
+  <Param name="GSHitGroup">
+    Regiões do corpo nomeadas e seus multiplicadores — uma **tabela, não um enum**, para que um jogo com cauda ou quatro pernas não precise fazer fork de nada.
+  </Param>
+  <Param name="GSDamageRules + GSDamageResolver.adjust" type="Callable">
+    Fogo amigo, dano próprio, grupos de acerto, queda e limitação, aplicados numa ordem, uma vez. `adjust` roda depois de todas as regras exceto a limitação final a `maximum` e `minimum`; é por `team_of` que ele sabe quem está do lado de quem.
+  </Param>
+  <Param name="Subclasse de GSTrace">
+    `_world_ray` **e nada mais** — o percurso das hitboxes, o desempate com a parede e a restauração pertencem à classe base. `GSTracePhysics` para um mundo real, `GSTraceFlat` para um headless, e o facto de ambos existirem é o motivo de o conjunto ter uma suíte de testes offline.
+  </Param>
+  <Param name="GSCombatManager.rewind_fn / restore_fn" type="Callable">
+    Duas atribuições ligam a compensação de lag:
+
+    ```gdscript
+    combat.rewind_fn = func(view_tick: float) -> void:
+        net.history.rewind(net.registry.all(), int(view_tick), net.clock.tick)
+    combat.restore_fn = net.history.restore
+    ```
+
+    Sem definir, os tiros são resolvidos contra o presente — correto para os tiros do próprio host e errado para qualquer atirador com latência.
+  </Param>
+  <Param name="GSHitbox / GSHitboxSet">
+    Cápsulas, caixas e esferas, testadas analiticamente contra um raio em vez de pelo servidor de física.
+  </Param>
+  <Param name="GSCombatNetSync">
+    O que replicar, sem nomear um tipo do `gs-net`.
+  </Param>
+  <Param name="Sinais">
+    `shot_resolved`, `shot_refused`, `damaged`, `damage_applied`, `healed`, `armour_changed`, `died`, `revived`, `entity_killed`. Sinais de disparo, recarga e munição são do [`gs-weapon`](/learn/godot/addons/gs-weapon).
+  </Param>
+</Params>
+
+<Callout type="warning" title="Uma verificação de magnitude máxima passa com uma meia-lua">
+`GSSpread.unit()` já deslocou uma saída de mixer de 63 bits 40 para a direita e mascarou 24 bits, o que deixa 23 — então nunca retornava um valor acima de 0,5. Todo padrão de escopeta era uma meia-lua de um lado da mira e o cone alcançava 1/√2 do ângulo declarado. Aqui era invisível e óbvio no [`gs-2d`](/learn/godot/addons/gs-2d), onde a mesma linha colocava cada chumbo disperso num canto do mundo. Se escrever um teste de dispersão, verifique **quadrantes**, não magnitude.
+</Callout>
+
+<Related>
+- [`gs-weapon`](/learn/godot/addons/gs-weapon) — o que dispara os tiros
+- [`gs-loadout`](/learn/godot/addons/gs-loadout) — o que um jogador traz
+- [`gs-match`](/learn/godot/addons/gs-match) — quanto vale um abate
+- [`gs-net`](/learn/godot/addons/gs-net) — de onde vem `rewind_fn`
+</Related>

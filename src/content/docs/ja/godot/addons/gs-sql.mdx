@@ -1,0 +1,83 @@
+---
+title: "gs-sql"
+description: "データベース機能を持たない Godot のためのデータベース層です。SQLite は直接、PostgreSQL と MySQL は小さな HTTP ゲートウェイ経由で扱い、テーブルはデータとして記述し、マイグレーションはバージョン管理します。ほかのアドオンはこれに依存しません。"
+navTitle: "gs-sql"
+order: 472
+badge: new
+keywords:
+  - "sql"
+  - "sqlite"
+  - "postgresql"
+  - "postgres"
+  - "mysql"
+  - "database"
+  - "migration"
+  - "gateway"
+source:
+  - dev02:godot/gs-sql/README.md
+  - dev02:godot/gs-sql/CLAUDE.md
+---
+
+**概要。** Godot にはデータベースクライアントがありません。エンジンには SQLite、PostgreSQL、MySQL のクラスがないのです。`gs-sql` は、コレクションのほかの部分がクライアントを手に入れるための唯一の層です。
+
+**使いどころ。** サーバーが再起動をまたいで何か（タイマー記録、BAN、ランキング、実績、統計）を保持する必要がある場合や、複数のサーバーで 1 つのデータベースを共有する場合です。`user://` の JSON ファイルで足りるなら必要ありません。
+
+必要なのは `gs-core` だけです。
+
+## 最小の例
+
+```gdscript
+# One SQLite file on this server:
+var made := GSSql.from_config({"driver": "sqlite", "path": "user://game.db"}, self)
+
+# Or a shared MySQL or PostgreSQL database through the gateway:
+var made := GSSql.from_config({
+    "driver": "gateway", "dialect": "mysql",
+    "url": "http://10.0.0.5:8780", "token": "from your config file",
+}, self)
+
+var store := GSTimerStoreSql.new(made.value)   # any addon's SQL store takes the driver
+await store.open()                               # creates or migrates its tables
+timers.store = store
+```
+
+`from_config` は `GSResult` を返すので、まず `made.ok` を確認してください。トークンは設定ファイルに置きましょう。環境変数やコマンドライン引数は、そのマシンのどのプロセスからも読めます。
+
+## 構成要素
+
+| 要素 | 内容 |
+| --- | --- |
+| `GSSqlDriverSqlite` | GDExtension の godot-sqlite を使う SQLite。サーバー 1 台、ファイル 1 つ。 |
+| `GSSqlDriverGateway` | データベースの隣で動く小さな HTTP ゲートウェイ経由の PostgreSQL、MySQL/MariaDB、SQLite。複数のサーバー、1 つのデータベース。 |
+| `tools/sql_gateway.py` | 参照実装のゲートウェイ。Python で約 200 行。 |
+| `GSSqlDialect` | データベースごとに異なる箇所のすべて。列の型、upsert、プレースホルダー、予約語。 |
+| `GSSqlSchema` | 単純なデータとして記述したテーブルを、各データベースに合った SQL に変換します。 |
+| `GSSqlMigrator` | バージョン管理されたスキーマ変更。アセットごとに 1 つのカウンターを持ち、古いテーブルに新しいビルドが必要とする列を追加します。 |
+
+## 何も依存していない
+
+[gs-timer](/learn/godot/addons/gs-timer)、[gs-moderation](/learn/godot/addons/gs-moderation)、[gs-leaderboard](/learn/godot/addons/gs-leaderboard)、[gs-achievements](/learn/godot/addons/gs-achievements)、[gs-stats](/learn/godot/addons/gs-stats) はそれぞれ SQL ストアを持ちますが、どれもこのアドオンのクラス名を書いていません。ドライバーを型なしの変数に保持し、5 つのメソッド（`query`、`execute`、`batch`、`upsert_sql`、`migrate`）を呼ぶだけなので、`gs-sql` がないプロジェクトでも読み込めます。SQL は欲しくなったときに追加するものです。
+
+## PostgreSQL と MySQL が HTTP を経由する理由
+
+どちらのワイヤープロトコルも、GDScript から話すには認証ハンドシェイク、バイナリ形式、コネクションプールを実装する必要があり、中途半端な実装はセキュリティ上の問題になります。ゲートウェイは構成としても安全です。データベースのパスワードは各ゲームサーバーではなくゲートウェイのマシンに置かれ、ゲートウェイはゲームのテーブルしか触れないデータベースユーザーとして接続します。リクエストごとに bearer トークンを要求するので、プライベートアドレスに置くか、前段に TLS を置いてください。
+
+```bash
+pip install "psycopg[binary]" pymysql      # only the one you need
+echo "a long random token" > gateway.token
+python3 tools/sql_gateway.py --dialect mysql --dsn mysql://user:pass@127.0.0.1:3306/game --token-file gateway.token
+```
+
+<Callout type="warning" title="2 つの制限">
+SQLite ドライバーには GDExtension の godot-sqlite が必要ですが、このアドオンには同梱していません。`tools/fetch_sqlite.sh <your project>` が、バージョン固定でチェックサム付きのリリースをインストールします。参照実装のゲートウェイはリクエストを 1 件ずつ処理します。数台のサーバーには十分で、拡張するためではなくコピーして使うためのものです。
+</Callout>
+
+## テスト
+
+`examples/sql_selftest.tscn` はデータベース不要です（方言、プレースホルダー、テーブル定義、upsert、マイグレーション、設定）。`tools/test_live.sh` は実際のテーブル、upsert、トランザクションを SQLite に対して実行し、`GS_SQL_PG_DSN` と `GS_SQL_MYSQL_DSN` が設定されていれば PostgreSQL と MySQL に対しても実行します。
+
+<Related>
+- [gs-timer](/learn/godot/addons/gs-timer) — ストアに保存する記録
+- [gs-moderation](/learn/godot/addons/gs-moderation) — ストアに保存する BAN
+- [gs-log](/learn/godot/addons/gs-log) — SQL テーブルに書き込むログの出力先
+</Related>

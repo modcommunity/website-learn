@@ -1,0 +1,104 @@
+---
+title: "Logros"
+description: "Declarar el catálogo de logros propio de un juego, registrar los desbloqueos de sus jugadores y leer los de un jugador, y por qué nada de esto toca una cuenta del sitio ni los puntos del sitio."
+order: 47
+keywords:
+  - "unlock"
+  - "trophy"
+  - "badge"
+  - "catalogue"
+  - "rules"
+  - "gs-achievements"
+source:
+  - src/app/api/integration/v1/achievements
+  - src/types/integration/achievements.ts
+  - src/lib/integration/achievements.ts
+---
+
+Los logros **propios** de un juego: los que sus servidores declaran e informan. No son los logros de miembro del sitio (los peldaños que consigues por usar el sitio), y aquí nada otorga puntos del sitio. Un jugador es la clave seudónima propia de la credencial (la misma [clave de jugador con ámbito](/learn/api/integration/avatars) que en el resto de esta API) y **nunca se resuelve a una cuenta del sitio**.
+
+El cliente es el reportero del addon [gs-achievements](/learn/godot/addons/gs-achievements), y estas formas son su formato de transmisión. Como en las demás rutas de integración, ningún cuerpo nombra una app ni un servidor: la credencial decide de quién son estos logros.
+
+## Declarar el catálogo
+
+<Endpoint method="POST" path="/api/integration/v1/achievements/define" auth="Integration" scope="ACHIEVEMENTS_WRITE">
+Envía el catálogo completo una vez por arranque. Idempotente: un catálogo sin cambios no escribe nada. También se acepta `PUT`. La credencial debe estar limitada a una app o a uno de sus servidores.
+</Endpoint>
+
+```json
+{
+  "achievements": [
+    {
+      "id": "first_blood",
+      "name": "First blood",
+      "description": "Get a kill.",
+      "points": 10,
+      "require_all": true,
+      "rules": [{ "stat": "kills", "op": "at_least", "value": 1, "merge": "sum" }],
+      "category": "combat",
+      "hidden": false,
+      "secret": false,
+      "series": "",
+      "tier": 0
+    }
+  ]
+}
+```
+
+```json
+{ "ok": true, "created": 1, "updated": 0, "unchanged": 0 }
+```
+
+- El id es `id` (o `key`, el nombre de las rutas de estadísticas; si se envían ambos deben coincidir). Son letras, dígitos, `.`, `_`, `:` o `-`, hasta 64 caracteres.
+- `rules` admite de 1 a 16 condiciones sobre [estadísticas](/learn/api/integration/stats): `op` es `at_least`, `at_most`, `equals` o `not_equals`; `merge` es `sum`, `latest`, `highest` o `lowest`, que son los tipos de estadística `COUNTER`, `GAUGE`, `BEST` y `LOWEST`.
+- `points` va de 0 a 100000 y es 10 por defecto; `name` recurre al id.
+- Topes: **500 logros por petición y por propietario.** Un id repetido en una petición es un `400`. Los que el sitio rechaza por nombre vuelven en `refused`, y el resto se aplica igualmente.
+- Un `app` de nivel superior que envíe el reportero se ignora.
+- `category` y `series` tienen como máximo 64 caracteres, `icon` 128, `description` 500 y `name` 120. `tier` va de 0 a 1000, y `hidden`, `secret` y `require_all` son booleanos (`require_all` es `true` por defecto). El `value` de una regla está dentro de ±1e12, `op` es `at_least` por defecto y `merge` es `sum`.
+- Una credencial no vinculada ni a una app ni a uno de sus servidores da `400`; `define` y `unlock` aceptan `POST` y `PUT`, mientras que la lectura solo admite `GET`.
+
+## Registrar desbloqueos
+
+<Endpoint method="POST" path="/api/integration/v1/achievements/unlock" auth="Integration" scope="ACHIEVEMENTS_WRITE">
+Hasta **cincuenta** filas `{ player, key, unlockedAt }` por petición, con `unlockedAt` en **segundos Unix**.
+</Endpoint>
+
+```json
+{ "unlocks": [{ "player": "…", "key": "first_blood", "unlockedAt": 1735689600 }] }
+```
+
+```json
+{ "ok": true, "unlocked": 1, "already": 0 }
+```
+
+- **Idempotente por jugador y clave.** Un lote reintentado no cambia nada, y un segundo informe de un desbloqueo solo adelanta su hora.
+- El logro debe estar ya declarado. Una clave desconocida se nombra en `refused` y el resto del lote se aplica.
+- `unlockedAt` se acepta entre los años 2000 y 2100, que es lo que rechaza los milisegundos de forma clara. Una hora en el futuro se ajusta a ahora en lugar de rechazarse.
+- Un `player` con forma de id de cuenta (`backbone:…`) se rechaza con `400`, por la misma razón que lo rechazan las valoraciones.
+- Un lote mal formado es un `400`. El reportero lo descarta en lugar de reintentarlo para siempre.
+
+## Leer los desbloqueos de un jugador
+
+<Endpoint method="GET" path="/api/integration/v1/achievements/player" auth="Integration" scope="ACHIEVEMENTS_READ">
+Todos los logros que un jugador tiene bajo el propietario de esta credencial, del más antiguo primero. Recibe `player` en la cadena de consulta.
+</Endpoint>
+
+```json
+{
+  "ok": true,
+  "player": "…",
+  "points": 10,
+  "unlocks": [
+    { "key": "first_blood", "name": "First blood", "description": "Get a kill.",
+      "points": 10, "category": "combat", "icon": "", "unlockedAt": 1735689600 }
+  ]
+}
+```
+
+`points` es la suma de esos desbloqueos, en los puntos propios del juego. Los ámbitos se separan por la misma razón que en cualquier pareja: un HUD que solo lee nunca debe poder registrar.
+
+<Related>
+- [Estadísticas](/learn/api/integration/stats): lo que lee una regla
+- [gs-achievements](/learn/godot/addons/gs-achievements)
+- [API de integración](/learn/api/integration)
+</Related>

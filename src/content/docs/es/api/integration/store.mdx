@@ -1,0 +1,82 @@
+---
+title: "API de la tienda"
+description: "Lo que posee un jugador y lo que está a la venta, leído por un juego o su servidor: derechos firmados, las claves para verificarlos y un flujo de cambios."
+navTitle: "Tienda"
+order: 60
+keywords:
+  - "store"
+  - "entitlements"
+  - "purchases"
+  - "loadout"
+  - "STORE_READ"
+source:
+  - docs/api/store-in-game.md
+---
+
+Un servidor de juego lee lo que posee un jugador; nunca vende nada. Estas rutas necesitan una [credencial de integración](/learn/api/integration) con `STORE_READ`.
+
+**URL base:** `https://api.moddingcommunity.com/api/integration/v1`. `player` es la [clave con ámbito](/learn/api/authentication) que recibió tu credencial, no un id de usuario.
+
+<Callout type="warning" title="No hay ruta de compra para servidores">
+La compra la hace el jugador, en el sitio o con su propio token de juego. Una credencial de integración nunca puede gastar, y no hay previsto ninguna ruta así.
+</Callout>
+
+## Catálogo
+
+<Endpoint method="GET" path="/api/integration/v1/store/items" auth="Integration" scope="STORE_READ">
+`?player=<key>`. Los artículos a la venta ahora, indicando si este jugador posee cada uno, y su saldo de puntos.
+</Endpoint>
+
+Cada artículo tiene `id`, `store` (como `app:3`), `key`, `name`, `kind`, `price`, `currency` y `owned`. `points` es `{enabled, balance, label}`: `balance` es `null` mientras los puntos están desactivados y `0` para un jugador que el sitio no conoce. Una credencial de servidor ve la tienda del juego y la suya; donde el juego exige aprobación de tiendas, un servidor no aprobado solo ve la suya.
+
+## Derechos
+
+<Endpoint method="GET" path="/api/integration/v1/store/entitlements" auth="Integration" scope="STORE_READ">
+`?player=<key>&include=points,loadout`. Lo que posee el jugador, también como token firmado.
+</Endpoint>
+
+La respuesta incluye `items`, los opcionales `points` y `loadout`, y `token`, `ttl`, `alg` (`Ed25519`), `publicKey`, `kid` y `keys`. El token firma también los puntos y el equipamiento. Una palabra `include` desconocida da `400`; un jugador desconocido no posee nada y recibe un `200`.
+
+<Callout type="warning" title="Verifica el token, no solo el JSON">
+Comprueba la firma, que `aud` sea el ámbito de **tu** credencial (consulta [`GET /me`](/learn/api/integration#get-me)), que `sub` sea el jugador por el que preguntaste y que no haya caducado. Dura unos 300 segundos.
+</Callout>
+
+En un juego de Godot, [`GSLoadoutSiteSource`](/learn/godot/addons/gs-store#la-tienda-del-sitio-en-un-juego) hace todo esto.
+
+## Claves de verificación
+
+<Endpoint method="GET" path="/api/integration/v1/store/keys" auth="None">
+`{keys: [{kid, alg, publicKey, current}]}`, primero la clave actual. En caché 300 segundos.
+</Endpoint>
+
+Vuelve a pedirlas cuando un token nombre un `kid` que no tengas.
+
+## Cambios
+
+<Endpoint method="GET" path="/api/integration/v1/store/changes" auth="Integration" scope="STORE_READ">
+`?since=<cursor>` devuelve los jugadores cuyos derechos han cambiado.
+</Endpoint>
+
+La respuesta es `{ok, cursor, reset, more, players}`. Sin `since` solo te entrega un cursor inicial. Consulta cada pocos segundos; si `more` es verdadero, llama de nuevo de inmediato. `reset: true` significa que tu cursor es demasiado antiguo (diez minutos por defecto, un ajuste del sitio) o del futuro: vuelve a leer a todos los jugadores conectados.
+
+## Comprar, en nombre de un jugador
+
+Son rutas de la API de la app, llamadas con la sesión de dispositivo del propio jugador o un token de juego web, nunca con una credencial de integración.
+
+| Ruta | |
+| --- | --- |
+| `GET /api/app/v1/store/front?appId=` o `?serverId=` | El escaparate, la cartera y lo que se posee. Inicio de sesión opcional. |
+| `POST /api/app/v1/store/purchase` | `{itemId, idemKey, price, currency}`. `201` para una compra nueva, `200` para una repetición. |
+| `GET /api/app/v1/store/purchases` | Historial. Solo sesión de dispositivo. |
+| `GET` y `PUT /api/app/v1/store/loadout` | Lo equipado en cada ranura. Los complementos de avatar usan `/api/app/v1/avatar/wearables`. |
+
+`currency` es `POINTS`, `CREDITS` o `APP_POINTS`, y `price` es lo que mostraste al jugador, así que un precio que haya cambiado mientras tanto se rechaza con `409`.
+
+<Callout type="warning" title="Conserva la clave de idempotencia ante un fallo">
+`idemKey` tiene de 8 a 64 caracteres de `A-Za-z0-9_-`. Tras un error de red o un `5xx`, reintenta con la **misma** clave: una nueva puede cobrar al jugador dos veces.
+</Callout>
+
+<Related>
+- [Puntos de app](/learn/api/integration/points)
+- [`gs-store`](/learn/godot/addons/gs-store)
+</Related>

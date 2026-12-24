@@ -1,0 +1,119 @@
+---
+title: "gs-combat"
+description: "Health, schade en hitregistratie voor een Godot-shooter — analytische hitboxen, deterministische spreiding, lag-gecompenseerde hitregistratie en een resolver die elk schot onder één set regels in schade omzet."
+navTitle: "gs-combat"
+order: 230
+keywords:
+  - "weapons"
+  - "damage"
+  - "health"
+  - "armour"
+  - "hitbox"
+  - "headshot"
+  - "spread"
+  - "recoil"
+  - "hit registration"
+  - "lag compensation"
+  - "friendly fire"
+source:
+  - dev02:godot/gs-combat/README.md
+  - dev02:godot/gs-combat/CLAUDE.md
+  - dev02:godot/gs-combat/docs/design.md
+---
+
+`gs-combat` lost een schot op in schade: analytische hitboxen, deterministische spreiding en lagcompensatie, onder één set regels, één keer. Een wapen beslist dat een schot *gebeurd is*; dit beslist wat het raakte.
+
+Vereist `gs-core`. **Het weet niet meer wat een wapen is**: wat een speler vasthoudt en gebruikt is verhuisd naar [`gs-weapon`](/learn/godot/addons/gs-weapon), en een `GSShot` beschrijft zelf zijn schade, bereik en splash, zodat een boog, een geworpen lading, een val, een geschuttoren of een gevaar uit de omgeving er net zo een maakt als een geweer.
+
+```gdscript
+# Once, on the server.
+var combat := GSCombatManager.new()
+combat.trace = GSTracePhysics.for_world(get_world_3d())
+combat.rules = GSDamageRules.strict()
+add_child(combat)
+
+# Per shootable entity.
+hitbox_set.register_with(combat, player_id)
+combat.register_health(player_id, health)
+
+# Per shot. Anything can build one; gs-weapon is what usually does.
+var shot := GSShot.make(&"rifle", player_id, tick, index)
+shot.origin = eye_position
+shot.direction = aim
+shot.damage = 25.0
+shot.max_range = 200.0
+shot.scatter()
+
+if is_server:
+    combat.resolve_shot(shot, client_view_tick)
+```
+
+Wat het schot ook produceerde, draait zowel op de eigenaar-client als op de server, en beide komen uit dezelfde invoer op hetzelfde schot uit, omdat de spreiding een **hash van het schot** is en geen trekking uit een toevalsstroom.
+
+`GSCombatManager.resolve_shot()` traceert die schoten op elke peer, maar past schade alleen toe waar `is_authority` is gezet. Een client die zijn eigen schoten oplost, zou een client zijn die beslist wie er doodgaat.
+
+## Drie faalwijzen waar het omheen is gebouwd
+
+**Een schot dat met zichzelf overeenkomt.** Spreiding uit een `RandomNumberGenerator` geeft een ander patroon op de client die het schot voorspelde, de server die het opnieuw uitvoerde en bij elke reconciliatie-replay. `GSSpread` is een pure functie van (schutter, tick, schot, hagelkorrel), dus alle drie komen overeen.
+
+**Een schot door een muur.** Wereldgeometrie en entity-hitboxen worden samen getraceerd, de treffer op de wereld verkort de zoekactie, en een gelijkspel tussen een hitbox en een muuroppervlak gaat naar de muur. Een speler die tegen dekking aan staat, wordt er niet doorheen geschoten.
+
+**Een rewind die lekt.** Lagcompensatie verplaatst elke hitbox in het level naar het verleden. Elke uitgang van `resolve_shot()` herstelt dat, **ook de weigeringspaden** — een rewind die nooit ongedaan wordt gemaakt, laat de wereld blijvend in het verleden, en het symptoom is dat schoten stilletjes voor iedereen gaan missen.
+
+**Een teamgenoot in de weg.** Een schot gaat door een teamgenoot heen wiens hitboxen de mondingspunt al bevatten (een passagier in een voertuig, iemand die tegen de schutter aan staat), omdat het schot hem anders meteen raakt of geblokkeerd wordt. De server-cvar `mp_teammate_passthrough` verruimt dat: `0` een teamgenoot wordt geraakt en blokkeert het schot, `1` (standaard) een schot gaat alleen door een teamgenoot bij de monding, `2` schoten gaan door elke teamgenoot in de lijn. Registreer hem met `GSCombatManager.bind_cvars`, dat `GSDamageRules` live gelijk houdt; `cvar_specs()` geeft dezelfde cvars als data voor een host die op zijn eigen manier registreert. Registreer hem met `FLAG_REPLICATED` van gs-server en roep `follow_cvars(source)` aan op de manager van elke client, zodat een client het schot voorspelt dat de server zal oplossen. Een game waarin ‘wie in wie mag staan’ geen teamvraag is, wijst `pass_through_fn` toe.
+
+**Genegeerde registraties melden dat.** `register_hitboxes` en `register_health` met entity-id 0 (gereserveerd; registreer nadat de entity een netwerk-id heeft) of een null-node verdwenen vroeger stilletjes; nu loggen ze een waarschuwing via `GSLog` en worden ze geteld.
+
+## Waar een game inhaakt
+
+<Params>
+  <Param name="GSShot">
+    Eén ding dat is afgevuurd, dat zijn eigen schade, bereik en splash beschrijft. Meestal gebouwd door [`gs-weapon`](/learn/godot/addons/gs-weapon), en door alles wat verder pijn doet.
+  </Param>
+  <Param name="GSHealth">
+    Health, pantser, regeneratie en spawnbescherming, geteld in ticks zodat het opnieuw afgespeeld kan worden. `cannot_die` doet pijn zonder te doden, voor de buddha-modus van een beheerder.
+  </Param>
+  <Param name="GSDamageType">
+    Falloff, pantseraandeel, schalen voor eigen en teamschade. Een game voegt zijn eigen toe.
+  </Param>
+  <Param name="GSHitGroup">
+    Benoemde lichaamsdelen en hun vermenigvuldigers — een **tabel, geen enum**, zodat een game met een staart of vier poten niets hoeft te forken.
+  </Param>
+  <Param name="GSDamageRules + GSDamageResolver.adjust" type="Callable">
+    Friendly fire, zelfschade, hitgroepen, falloff en begrenzing, in één volgorde, één keer. `adjust` draait na elke regel behalve de laatste begrenzing op `maximum` en `minimum`; via `team_of` weet het wie aan wiens kant staat.
+  </Param>
+  <Param name="Subklasse van GSTrace">
+    `_world_ray` **en niets anders** — het doorlopen van hitboxen, de gelijkspel met de muur en het herstellen horen bij de basisklasse. `GSTracePhysics` voor een echte wereld, `GSTraceFlat` voor een headless wereld, en dat beide bestaan is waarom het geheel een offline testsuite heeft.
+  </Param>
+  <Param name="GSCombatManager.rewind_fn / restore_fn" type="Callable">
+    Twee toewijzingen zetten lagcompensatie aan:
+
+    ```gdscript
+    combat.rewind_fn = func(view_tick: float) -> void:
+        net.history.rewind(net.registry.all(), int(view_tick), net.clock.tick)
+    combat.restore_fn = net.history.restore
+    ```
+
+    Niet ingesteld worden schoten tegen het heden opgelost — correct voor de eigen schoten van de host en fout voor elke schutter met latentie.
+  </Param>
+  <Param name="GSHitbox / GSHitboxSet">
+    Capsules, boxen en bollen, analytisch tegen een straal getest in plaats van via de physicsserver.
+  </Param>
+  <Param name="GSCombatNetSync">
+    Wat gerepliceerd moet worden, zonder een `gs-net`-type te noemen.
+  </Param>
+  <Param name="Signalen">
+    `shot_resolved`, `shot_refused`, `damaged`, `damage_applied`, `healed`, `armour_changed`, `died`, `revived`, `entity_killed`. Signalen voor vuren, herladen en munitie zijn van [`gs-weapon`](/learn/godot/addons/gs-weapon).
+  </Param>
+</Params>
+
+<Callout type="warning" title="Een controle op de maximale grootte slaagt bij een halve maan">
+`GSSpread.unit()` schoof ooit een 63-bits mixeruitvoer 40 naar rechts en maskeerde 24 bits, wat er 23 overlaat — dus gaf het nooit een waarde boven 0,5 terug. Elk hagelpatroon was een halve maan aan één kant van het richtpunt en de kegel haalde 1/√2 van zijn opgegeven hoek. Hier was het onzichtbaar en in [`gs-2d`](/learn/godot/addons/gs-2d) overduidelijk, waar dezelfde regel elke verspreide korrel in één hoek van de wereld zette. Schrijf je een spreidingstest, controleer dan **kwadranten**, niet de grootte.
+</Callout>
+
+<Related>
+- [`gs-weapon`](/learn/godot/addons/gs-weapon) — wat de schoten afvuurt
+- [`gs-loadout`](/learn/godot/addons/gs-loadout) — wat een speler meebrengt
+- [`gs-match`](/learn/godot/addons/gs-match) — wat een kill waard is
+- [`gs-net`](/learn/godot/addons/gs-net) — waar `rewind_fn` vandaan komt
+</Related>

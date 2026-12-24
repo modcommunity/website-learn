@@ -1,0 +1,93 @@
+---
+title: "gs-procedural-generation"
+description: "ドキュメントに対する決定論的なステップの順序付きパイプラインとしてレベルを生成します。部屋、洞窟、意図的なループを持つ通路、マーカー、そして誰もクリアできないマップを拒否するバリデーターがあります。"
+navTitle: "gs-procedural-generation"
+order: 470
+badge: new
+keywords:
+  - "procedural"
+  - "generation"
+  - "levels"
+  - "rooms"
+  - "caves"
+  - "corridors"
+  - "seed"
+  - "validator"
+  - "flood fill"
+source:
+  - dev02:godot/gs-procedural-generation/README.md
+---
+
+`gs-procedural-generation` はレベルを**ドキュメント**（グリッド、部屋の一覧、接続の一覧、マーカーの一覧）として生成し、組み立てはゲームに任せます。
+
+`gs-core` が必要です。
+
+## シーンツリーではなくドキュメントにする理由
+
+生成しながらノードをインスタンス化するジェネレーターは、2 台のマシン間で比較することも、テストスイートで検証することも、2D と 3D のゲームで共有することも、途中で一時停止することもできません。代わりに `GSProcGenDoc` 上で作業すると、重要な順に次の 4 つが得られます。
+
+- **2 つのピアはハッシュの比較で一致を確認します。** シードと `fingerprint()` であって、マップではありません。
+- **「クリアできるか」は問える質問です。** グリッド上の塗りつぶしです。
+- **ジェネレーターは 1 つ、次元は 2 つ。** 見下ろし型のゲームはグリッドをタイルとして読み、一人称のゲームは押し出します。
+- **複数フレームにわたって生成できます。** 作りかけの世界に誰かが入り込むことはありません。
+
+## 使い方
+
+```gdscript
+var p := GSProcGenPipeline.new()
+p.width = 64
+p.height = 64
+p.add(rooms).add(corridors).add(spawns).add(validate)
+p.seed_source = rng                       # optional; takes the session's seed
+
+var res := p.generate(seed)
+if res.ok:
+    build(res.value as GSProcGenDoc)
+```
+
+あるいはメインスレッドで 1 ステップずつ、フレームに分割して実行します。スレッドのない web テンプレートがほとんどだからです。分割実行とブロッキング実行はまったく同じマップを生成するので、分割は実装の細部にすぎません。
+
+<Details title="例: 分割ランナー">
+
+```gdscript
+runner.pipeline = p
+runner.finished.connect(_build)
+runner.begin(seed)
+```
+
+</Details>
+
+## バリデーター
+
+生成は簡単です。問題は、プレイ不能なラウンドを作り得ない生成です。セルオートマトンの洞窟には*構造上*密閉された空間があります。部屋の配置処理は、以前に掘ったスタート地点を壁でふさぐことがあります。散らばった目標物は、30 シードに 1 回ほど扉のない部屋に落ちます。これらはほかのどんな種類のチェックにも見えません。マップは正しい形式で、数も合い、部屋も適切な大きさなのに、入ったプレイヤーはクリアできません。
+
+```gdscript
+var check := GSProcGenValidate.new()
+check.from_kind = &"spawn"
+check.min_connected_fraction = 0.6     # connected AND not mostly wasted
+check.fill_unreachable = true          # usually better than failing
+```
+
+<Callout type="info" title="失敗時は次のシードではなく、混ぜたシードで再試行する">
+`seed + 1` は他人の世界です。シード 41 の失敗で、本来シード 42 が作るはずだったマップが、黙ってプレイヤーに渡ることになります。
+</Callout>
+
+## 各ステップは専用のストリームから引く
+
+ジェネレーターを共有すると、ステップを 1 つ挿入しただけで以降の乱数がすべてずれ、「がれきを散らす」パスを追加すると部屋の配置が変わります。`GSProcGenRandom` は名前をハッシュして子ストリームを派生させるので、2 つの子が互いに干渉することはありません。
+
+`GSProcGenRandom` は、すべての数値を引く [gs-core](/learn/godot/addons/gs-core#再現可能な乱数) の `GSRandomStream` の上に、このアドオン独自の名前（`stream(name)`、`at(index)`）を載せたものです。`core()` で下のストリームに届きます。以前は独自のミキサーのコピーを持っていました。複数のシードで両者を比較すると同一だったため、ラッパーになってもどのシードのマップも変わりませんでした。再び独自のミキサーを持つべきではありません。呼び出し側が提供するのは**シード**で、`seed_for(name)` メソッドを 1 つ持つダックタイピングの `seed_source` を通じて渡します。
+
+## 全域木は悪いレベルになる
+
+`GSProcGenConnect` は最小全域木（全体がひとつながりになることを保証する最も安い通路）を作り、さらに `extra_loops` 本を追加します。木では任意の 2 部屋間の経路がちょうど 1 つなので、戦闘はすべて通路で起き、撤退は来た道を戻るだけになり、マップは場所ではなく一本道の順路に感じられます。
+
+<Callout type="info" title="`to_ascii()` は見た目以上に価値がある">
+この種のコードにあるジェネレーターのバグはすべて、10 行のテキストには現れ、テキストを出力しないアサーションには現れません。チェックが失敗したらマップを出力してください。
+</Callout>
+
+<Related>
+- [gs-core](/learn/godot/addons/gs-core#再現可能な乱数) — コレクションのシード付きストリーム。`seed_source` になれるものの 1 つ
+- [gs-map](/learn/godot/addons/gs-map) — コンテンツとしてのマップ、手作り側の半分
+- [gs-npc](/learn/godot/addons/gs-npc) — コードで作ったマップ上のナビゲーション
+</Related>

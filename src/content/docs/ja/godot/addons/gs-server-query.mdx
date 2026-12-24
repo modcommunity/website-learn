@@ -1,0 +1,204 @@
+---
+title: gs-server-query
+description: "サーバークエリのサーバー側。チャレンジ付き、セクション分け、条件付きポーリング対応でブラウザからも届く DQP と、A2S の全体を、一つのスナップショットから一つか二つのソケットで応答します。"
+navTitle: gs-server-query
+order: 152
+badge: new
+keywords:
+  - "query"
+  - "A2S"
+  - "DQP"
+  - "server browser"
+  - "challenge"
+  - "amplification"
+  - "tracker"
+  - "WebSocket"
+source:
+  - dev02:godot/gs-server-query/README.md
+---
+
+サーバーは「誰がいて、何を動かしていて、参加する価値があるか」に答えます。トラッカーがすでに話すプロトコルと、ゲームが知っていることを実際に伝えられるプロトコルの両方でです。
+
+`gs-core` と [`gs-server`](/learn/godot/addons/gs-server) が必要です。
+[`gs-stats`](/learn/godot/addons/gs-stats) は任意で、ソース中で名前が出ることはありません。橋渡しはダックタイピングです。
+
+## 5 分で使う
+
+```gdscript
+var host := GSQueryHost.new()
+host.app_url = "your-app-url"   # the app's URL segment on the website
+server.add_child(host)          # finds the server and plugs itself in
+```
+
+これで組み込みはすべてです。gs-server にはフックが一つ、
+`attach_query_host` があり、これがそこを埋めます。ホストを接続していないサーバーは
+クエリポートで何も返さないだけで、**gs-server はこのアドオンの何も名指ししません**。
+だからこそ、デプロイから外すことができます。
+
+## 二つのプロトコル、一つの答え
+
+どちらも同じスナップショットから読むので、サーバーの人数について
+食い違うことはありません。
+
+| | **DQP** (GS のクエリプロトコル) | **A2S** |
+| --- | --- | --- |
+| デフォルト | 有効 | 無効 |
+| トランスポート | UDP、有効にすれば WebSocket も | UDP のみ |
+| 本体 | JSON | 位置で決まる詰めたバイト列 |
+| 拡張 | フィールドを足す | すべてのパーサーが壊れる |
+| チャレンジ | 常に、アドレスに紐付け | 2020 年以降 |
+| ゲーム状態 | まるごと一セクション | `keywords` 内の部分文字列 |
+| 条件付きポーリング | あり (`if_rev`) | なし |
+| ブラウザから到達 | できる | 決してできない |
+| 既存のツール | なし | 20 年分 |
+
+この最後の行が A2S がここにある唯一の理由で、十分な理由です。
+サーバー一覧サイト、チャットボット、稼働監視はどれも A2S を話し、それ以外は
+話しません。だから**A2S はすべてここにあります**。全リクエストと全追加データ
+フィールドで、部分集合ではありません。
+
+## ソケットは一つか二つか
+
+二つのプロトコルは先頭 4 バイトで区別できます (`FF FF FF FF` は
+A2S、`DQP1` は違います)。そのため両方が**一つ**の UDP ポートで応答できます。これが重要なのは、
+トラッカーが試すポートがゲームポートだけだからです。
+
+```gdscript
+config.query_enabled = true
+config.a2s_enabled = true
+config.query_port = 0      # 0 -> the A2S port, so one socket serves both
+config.a2s_port = 0        # 0 -> the game port
+```
+
+別々のポートを与えれば別々にバインドします。同じポートを与えれば
+DQP がバインドし、A2S のデータグラムは A2S に渡します。どちらの構成でも、
+どちらのプロトコルも 1 バイトも変わりません。
+
+<Callout type="warning" title="ゲームポートを共有しない UDP トランスポートはポートを占有する">
+gs-server のデフォルトトランスポート (`GSTransportDual`) の背後では、両プロトコルはトランスポートの UDP ソケットを共有します。`share_udp_port` がそのデマルチプレクサに登録し、二つ目のソケットは何もバインドしません。デマルチプレクサのない UDP トランスポート (素の ENet) や別プロセスだけがまだポートを占有するので、バインドは失敗し、ログにそう出ます。`query_port` を空いているポートに設定してください。ただし、ほとんどのトラッカーはそこを見ません。
+</Callout>
+
+A2S のバージョンフィールドは、分かっていれば実行中のゲームのバージョン (`game_version`) を、なければフレームワークの `version` を返します。以前は、サーバーがどのリリースでもフレームワークの定数を返していました。
+
+## すべてのクエリにチャレンジする理由
+
+UDP の送信元アドレスは簡単に偽造でき、クエリは小さなリクエストが
+大きな応答を生むもの、つまり増幅器そのものの形です。送信元に被害者の
+アドレスを入れた 30 バイトのパケットを送ると、無防備なサーバーは
+被害者に 1 キロバイトを送りつけます。
+
+そこでチャレンジのないリクエストには Cookie だけを返し、その返答は
+**引き起こしたリクエストより小さい**ものです。Cookie は
+`HMAC(secret, address|port|bucket|width)` で、送った先のアドレスとポートに
+紐付くため、偽造者はそれを受け取れず、提示もできません。
+
+**何も保存しません。** チャレンジの表はそれ自体がメモリ枯渇の標的です。
+100 万の偽アドレスから 100 万のチャレンジを要求すれば、サーバーは全部を
+抱えます。こちらは何があっても 32 バイトの秘密を一つ持つだけで、SYN Cookie と
+同じ考え方です。
+
+チャレンジの手前のレート制限にも同じ考え方が当てはまります。こちらは誰も証明していないアドレスしかキーにできません。`GSQueryLimiter` はバケットが再充填されたら破棄し、`max_tracked` を超えると未知のアドレスはすべて一つの共有オーバーフローバケットに入れます。そのため 100 万アドレスからの偽装フラッドでも表は際限なく増えません。単純なアドレスごとのトークンバケットではそれが起こり得ました。
+
+## クエリで要求できるもの
+
+セクションを名前で、好きなだけ指定します。
+
+| | |
+| --- | --- |
+| `info` | 識別情報、人数、アドレス。サーバーブラウザが一覧に使うもの |
+| `players` | プレイヤー一人につき一行。`query_player_detail` で制御 |
+| `rules` | 問い合わせ側が見てよいサーバー変数 |
+| `game` | ゲームが `GSQueryProvider` で提供するもの |
+| `teams` | チーム名簿があるときの陣営と人数 |
+| `rotation` | 今のもの、次のもの、このサーバーがほかに動かすもの |
+| `perf` | ティック、フレーム時間、メモリ、稼働時間 |
+| `build` | エンジン、サーバー、プラットフォームのバージョン |
+| `stats` | 宣言された統計、そのスキーマ、サーバー全体の合計 |
+| `player_stats` | プレイヤーごとの統計。運用者が設定しない限り無効 |
+
+`info.connecting` は A2S に入れる場所がないフィールドで、
+「空のサーバー」と「誰も参加し終えられないサーバー」の違いです。
+
+## ポーリングはほぼ無料
+
+すべての応答は、**意味のある何かが変わったときだけ**変わるリビジョンを持ちます。
+トラッカーは持っているリビジョンを送り、何も動いていなければ
+40 バイトが返ります。
+
+```json
+{"sections": ["info", "players"], "if_rev": 41}
+```
+
+稼働時間と `perf` セクション全体は、リビジョンの元になるハッシュから
+除外されます。再構築のたびに変わるので、ハッシュに含めると
+リビジョンは一度も 1 バイトも節約できなくなります。
+
+## ブラウザから使える
+
+`query_websocket` を有効にすると、同じプロトコルが素の JSON テキストフレームとして
+提供されます。
+
+```js
+const ws = new WebSocket("ws://example.com:27018");
+ws.onopen = () => ws.send(JSON.stringify({ sections: ["info", "players"] }));
+ws.onmessage = e => console.log(JSON.parse(e.data));
+```
+
+Web ページは UDP ソケットを開けないので、どうやっても A2S を話せません。
+そして「リンクをクリックして遊ぶ」には、リンクの出どころとなるサーバー一覧が必要です。
+
+## ゲームの状態を提供する
+
+A2S の質問は固定の四つです。収まらないもの (ラウンド番号、
+チーム別スコア、次のマップ、ロビーの準備完了数) は、昔から
+`r3,t1:8,t2:5` のようにキーワード文字列へこっそり詰めて祈るしかありませんでした。ここでは
+独立したセクションです。
+
+```gdscript
+class FcQuery extends GSQueryProvider:
+    func _provider_name() -> String:
+        return "fc"
+
+    func _contribute(snapshot: GSQuerySnapshot) -> void:
+        snapshot.info["bots"] = match_state.bot_count()
+        snapshot.contribute_game({
+            "phase": match_state.phase_name(),
+            "round": match_state.round_number,
+            "time_left": match_state.seconds_remaining(),
+        })
+
+GSRegistry.get_service(&"gs_query_source").add_provider(FcQuery.new())
+```
+
+**それを証明するのが bot の数です。** サーバー
+フレームワークには知りようがありません (bot はゲームの概念で、サーバーは接続を
+見ません)。そのため A2S の bot バイト、DQP の `info.bots`、backbone への統計
+報告には、プロバイダ経由でしか届きません。
+
+**マップもゲームが伝えます。** `info.map` と A2S のマップフィールドは gs-server の `GSGameManager.reported_map()` です。実行中のゲームが `set_current_map` で報告したマップ、報告がなければゲームの表示名です。マップを報告するとクエリソースの `invalidate()` が呼ばれ、キャッシュしたスナップショットが破棄されて、次の応答は新しいマップで作り直されます。
+
+## 統計 (任意)
+
+`GSQueryStats` は [gs-stats](/learn/godot/addons/gs-stats) を名指しせずに
+橋渡しします。質問は三種類です。このマシンが起動以降にしたこと、全員分を合計した
+公開統計、プレイヤーごとの一行です。
+
+最初の二つはデフォルトで有効で、誰も特定しません。**三つ目は無効で、
+真偽値だけでは有効になりません**。統計上のプレイヤーのキーはゲームが選び、
+それがどれかは何も記録していないため、行を公開するには `player_key_format`
+(またはリゾルバ) も必要です。キー自体は公開しません。行に載るのは、プレイヤー一覧が
+すでに持つ表示名と userid です。
+
+## ワイヤ仕様
+
+`addons/gs_server_query/PROTOCOL.md` があればどの言語でもクライアントを書けます。
+末尾には約 30 行の Python 実装があります。
+[gs-browser](/learn/godot/addons/gs-browser) は Godot プロジェクト向けの
+クライアント側です。
+
+<Related>
+- [gs-server](/learn/godot/addons/gs-server): 接続先
+- [gs-browser](/learn/godot/addons/gs-browser): 問い合わせる側
+- [gs-server-security](/learn/godot/addons/gs-server-security): 公開ポートに必要なもう一つのもの
+- [一覧に掲載する](/learn/servers/listing): サイト自身のブラウザと、その問い合わせ方法
+</Related>

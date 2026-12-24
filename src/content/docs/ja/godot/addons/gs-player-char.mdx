@@ -1,0 +1,184 @@
+---
+title: gs-player-char
+description: "プレイヤーの見た目とアニメーション。五つのシステムが共有する体の寸法、ID だけで検証できるカスタマイズ文書、名前付きマウントを持つ 3D リグ、2D シート、移動ステートマシン、ルックから組み立てるアニメーション付きの人物、そして死者のためのラグドール。"
+navTitle: gs-player-char
+order: 40
+badge: new
+keywords:
+  - "character"
+  - "model"
+  - "sprite"
+  - "animation"
+  - "customisation"
+  - "cosmetics"
+  - "rig"
+  - "mounts"
+  - "eye height"
+  - "locomotion"
+source:
+  - dev02:godot/gs-player-char/README.md
+---
+
+`gs-player-char` が扱うのは、キャラクター定義 (体の寸法と
+カスタマイズ文書)、名前付きマウントを持つ 3D リグ、重ね合わせレイヤーを持つ
+2D スプライトシート、そのどちらも動かせる移動ステートマシン、そしてその上に
+作った二つ、すぐ使えるアニメーション付きの人物と、死んだときのラグドールです。
+
+`gs-core` と `gs-player` が必要です。描画の 2D と 3D は一つのアドオンに入っており、
+カタログがコンテンツを指すまで何も読み込まないので、3D ゲームが 2D 側のために払うのは
+使わないスクリプトが少しだけで、アセットはありません。
+
+## 使い方
+
+一つの定義がすべての体の寸法を持ち、ノードがそれを適用します。
+
+```gdscript
+var ch := GSPlayerChar.new()
+ch.catalogue = GSPlayerCharCatalogue.three_builds()
+player.add_child(ch)
+
+ch.set_char(&"heavy")     # the capsule resizes with the model
+ch.set_crouched(true)     # so does the crouched one
+ch.eye_height()           # asked by the camera, the muzzle and the trace
+```
+
+身長は衝突カプセルを、目の高さはカメラと銃口の位置を、しゃがみの高さは
+何の下をくぐれるかを、半径は何を通り抜けられるかを、ヒットボックスの倍率は
+当てにくさを決めます。多くのプロジェクトでは五つのファイルに散らばる五つの
+数値が、ここでは一つの `GSPlayerCharDef` です。
+
+<Callout type="warning" title="`validate()` は目立った症状のない三つの設定を拒否する">
+しゃがんだほうが立つより高い (しゃがんで入った隙間から出るたびに引っかかる)、目が頭より上にある (隠れている壁の向こうが見える)、そしてそのしゃがみ版です。
+</Callout>
+
+## 中身
+
+| | |
+| --- | --- |
+| `GSPlayerCharDef` / `GSPlayerCharCatalogue` | 体の寸法、スロット、選択肢。三つの体格プリセットが付属。 |
+| `GSPlayerCharLook` | カスタマイズ文書。スロットの選択と色合い。 |
+| `GSPlayerChar` | ノード。定義を体に適用し、ルックを保持する。 |
+| `GSPlayerModelBuilder` / `GSPlayerModelVisual` / `GSPlayerModelCatalogue` | 3D 側。ID から組んだプランをリグに適用する。 |
+| `GSPlayerSpriteVisual` / `GSPlayerSpriteFacing` | 2D 側。一つのグリッド上の重ねレイヤーと向きの解決。 |
+| `GSPlayerAnimDriver` / `GSPlayerAnimState` / `GSPlayerAnimSet` | 移動と、両者が共有するクリップ表。 |
+| `GSPlayerAnimPlayerSink` / `GSPlayerAnimSpriteSink` | アニメーションの判断を適用する先。`AnimationPlayer` かシート。 |
+| `GSHumanoidLook` / `GSHumanoidFigure` / `GSHumanoidClips` | アニメーション付きの人物。一つのリグ上のスキン付き四体をルックで着色。 |
+| `GSPlayerRagdolls` / `GSPlayerDeath` | ラグドールと、サーバーが選ぶ死亡リアクション。 |
+
+## ルックを検証する
+
+```gdscript
+var res := look.validate(def)   # does the slot exist, is the option real,
+                                # are there no more colours than channels
+```
+
+ルックの検証はアートを何も読み込まないので、サーバーは装飾アイテムを
+持たずに確認できます。[gs-user-avatar](/learn/godot/addons/gs-user-avatar)
+と同じ規則です。
+
+`conform()` はもう片方で、分けてあるのは意図的です。
+
+- **`validate` は信頼境界のためのもの。** 不正な文書は拒否します。
+- **`conform` は選択肢が廃止された後に保存済みキャラクターを読み込むためのもの。**
+  そこで拒否するとプレイヤーが自分のキャラクターから締め出されるので、
+  不正なものを落として残りを保ちます。
+
+`fill_defaults()` は不完全なルックを補うので、カスタマイズ画面を一度も開いていない
+プレイヤーでも有効なルックを持ちます。
+
+## 3D で描く
+
+```gdscript
+var plan := GSPlayerModelBuilder.plan(model_def, look)
+GSPlayerModelBuilder.apply(plan, rig, placeholder)
+```
+
+プラン作成はファイルシステムに一切触れません。`missing` は*定義がこのパーツの
+パスを指定していない*という意味で、*ファイルがない*ではありません。専用サーバーは
+ID からプランを作り、コンテンツを何も持たないので、`ResourceLoader.exists` を
+調べるプランはマシンごとに違う答えになります。
+
+`GSPlayerModelVisual` はスロット→シーンの署名を保持するので、色や姿勢の
+変更は人物を組み直さず、すでにあるインスタンスに書き込みます。
+色合いはインスタンスごとのシェーダーパラメーターで、マテリアルの差し替えはしません。
+同じパーツを着た二人が互いの色を変えてはいけないからです。
+
+`GSPlayerModelCatalogue.humanoid()` には九つのマウント名 (`head`、`face`、
+`chest`、`back`、`waist`、`left_hand`、`right_hand`、`left_foot`、`right_foot`) が
+あり、シーンのパスはありません。綴りを揃えておくことで、あるゲーム向けに
+作った武器を別のゲームに取り付けられます。
+
+## 2D で描く
+
+シートはグリッドです。行が状態、向きがその行をずらし、列がフレームです。
+`def.frame_index(row, direction, frame)` が一つを解決し、重ねレイヤーは
+ベースのグリッドで切られるので、一つのインデックスが全レイヤーに使えます。
+
+`GSPlayerSpriteFacing.resolve(angle, count, mirror)` は行のオフセット
+**と反転**を返します。ミラーした 8 方向シートは、描いた 5 行と
+派生した 3 行だからです。
+
+## アニメーションさせる
+
+```gdscript
+GSPlayerAnimDriver           anim_set = GSPlayerAnimSet.locomotion()
+  GSPlayerAnimPlayerSink     3D: drives an AnimationPlayer
+  GSPlayerAnimSpriteSink     2D: calls set_row / set_frame
+```
+
+`GSPlayerAnimState.advance(motion, delta)` は純粋関数です (ノードも時計も
+入力デバイスもなし)。そのためサーバーはクライアントと同じステートマシンを
+動かし、クライアントがしていると言うことを確認できます。
+
+<Callout type="warning" title="遷移に必要なのはより小さいイプシロンではなくヒステリシス">
+`speed > run_speed ? "run" : "walk"` は、スティックを閾値で保っているプレイヤーで
+ちらつきます。各遷移は**二つ**の閾値を取ります。`air_grace` は同じ考えを時間に
+適用したものです。階段の段差で 1 ティックだけ床を離れるので、そのたびにジャンプ
+アニメーションを始めるキャラクターは、ぴくつきながら階段を上ることになります。
+</Callout>
+
+アニメーションイベントは `Timer` ではなくクリップ自身のタイムラインから、
+割合で出るので、`0.25` はリグのクリップでもシートのクリップでも同じ位置です。
+
+## 人物
+
+```gdscript
+var look := GSHumanoidLook.from_site(site_avatar)   # or GSHumanoidLook.stock(hash(player_id))
+var person := GSHumanoidFigure.new()
+world.add_child(person)
+person.build(look.with_side(team_colour, 0.6), 1.8)
+
+# every frame:
+person.set_motion({"on_floor": on_floor, "vertical": velocity.y, "crouched": crouched})
+person.set_hold(GSHumanoidFigure.Hold.GUN)
+person.pose(drawn_position, yaw, ground_speed)
+```
+
+プレイヤー、bot、NPC は、一つのリグ上の四人のアニメーション付き人物にでき、ルック (体と、その肌、髪、上着、下衣) で着色されます。メンバーのサイトアバターはルックになり、チーム色は上着に付き、同じ服装の人は一つのマテリアルを共有します。人物はプレイヤーの動きからクリップを選びます (待機、歩き、走り、しゃがみ、ジャンプ、落下、着地、ダウン時の這い、泳ぎ、登り、座り、運転、死亡)。銃のクリップで銃を持ち、上下を狙うために上半身を曲げ (`aim`)、脚の上でスイング、ひるみ、ジェスチャーを再生します。モーションキー `sit` と `driving` で着席し、運転クリップがなければ `driving` は座りクリップにフォールバックします。帽子やとさかなどは `head_top` マウントに付きます。
+
+物理ティックやネットワークスナップショットで運ばれる体のように、段階的に動く体には二つの設定が重要です。フレームごとの速度がゼロと 2 倍を行き来し、クリップが待機・歩き・走りの間で切り替わるので、`auto_smooth_time` を設定して測定速度を短時間で平均してください。歩く速さがデフォルトに近いゲームは `set_run_speeds(run_speed, run_exit_speed)` を引き上げ、歩きで前かがみの走りクリップが再生されないようにします。
+
+## 誰かが死んだとき
+
+```gdscript
+var yard := GSPlayerRagdolls.new()     # one per world, on a client
+yard.rules.follow_cvars(link)           # sv_ragdoll and friends
+world.add_child(yard)
+
+# the server, on a kill:
+var death := GSPlayerDeath.decide(reactions, headshot, damage, direction, seed, weapon_def)
+
+# every client, on that message:
+yard.spawn(victim_figure, GSPlayerDeath.from_dict(kill_message), victim_velocity)
+```
+
+死んだ人物はラグドールになります。腰、肩、首で結んだ剛体にパーツを載せ、弾の飛んだ方向に押し、やがて落ち着き、固まり、消えていきます。多すぎると最も古いものが場所を譲ります。スキン付きの人物は骨で倒れます。死亡リアクションはデータ (素直な転倒、体を吹き飛ばすヘッドショット、弾道に沿って体を運ぶ強力な武器、顔から突っ伏す、崩れ落ちる) で、**サーバーが選び**、キルと一緒に送るので、どの画面でも同じ倒れ方になります。サーバーはラグドールを硬い一塊にする、物理なしの演出倒れにする、または無効にすることもできます。
+
+ラグドールや人物を描くパックには、それを持つアドオン API レベル (ラグドールは 2、人物は 3、運転は 4) のシェルが必要で、`requires.json` にそう書きます。
+
+<Related>
+- [gs-player](/learn/godot/addons/gs-player) — これが結び付く行
+- [gs-player-class](/learn/godot/addons/gs-player-class) — プレイヤーが何であるか
+- [gs-user-avatar](/learn/godot/addons/gs-user-avatar) — プラットフォーム共通のアバター
+- [gs-cloud](/learn/godot/addons/gs-cloud) — ID が指すコンテンツの出どころ
+</Related>

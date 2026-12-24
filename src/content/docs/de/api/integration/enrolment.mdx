@@ -1,0 +1,89 @@
+---
+title: Server-Registrierung
+description: Wie ein Spielserver beim ersten Start eigene Integrations-Zugangsdaten erhält, indem er nachweist, dass er unter der Adresse läuft, die sein Listeneintrag nennt.
+navTitle: Registrierung
+order: 62
+keywords:
+  - "enrolment"
+  - "enrollment"
+  - "server token"
+  - "tmc_enroll"
+  - "credential"
+source:
+  - dev02:godot/gs-server-deploy/docs/enrollment.md
+---
+
+Die Registrierung gibt einem Server sein [Integrations](/learn/api/integration)-Token, ohne dass
+jemand es von Hand kopiert. Der Server fragt an, die Seite gibt ihm eine Challenge, der
+Server veröffentlicht die Challenge in seinen A2S-Regeln, und die Seite liest sie von
+der Adresse zurück, die sie für den Eintrag **bereits hat**.
+
+## Start
+
+<Endpoint method="POST" path="/api/integration/v1/server/enroll" auth="None">
+`{host?, ports}` mit ein bis vier Ports. 10 pro Minute und Adresse.
+</Endpoint>
+
+Die Antwort ist `{enrollment, challenge, rule, server_id, query_address,
+expires_at}`. `rule` ist `tmc_enroll`, und alles läuft nach zehn Minuten ab.
+`enrollment` ist das Geheimnis; die Challenge ist öffentlich und ohne es nutzlos.
+
+| Status | `code` |
+| --- | --- |
+| `400` | `bad_request`, `no_port` |
+| `403` | `foreign_listing` |
+| `404` | `unknown_server` |
+| `409` | `unclaimed`, `no_address` |
+| `413` | Body über 4096 Bytes |
+| `429` | `rate_limited` |
+
+## Abschließen
+
+Veröffentliche `challenge` als die von `rule` genannte A2S-Regel, dann:
+
+<Endpoint method="POST" path="/api/integration/v1/server/enroll/complete" auth="None">
+`{enrollment}`, die 64 Hex-Zeichen aus dem Start. 30 pro Minute.
+</Endpoint>
+
+Erfolg ist `{token, scopes, server_id}`. `202` mit `{pending: true}` und einem
+`code` von `in_progress`, `challenge_not_seen` oder `no_answer` bedeutet: erneut versuchen.
+Jeder Fehler-Body ist `{error, code}`: `error` ist ein Satz für Menschen und
+`code` der Wert, den du prüfst. `404 unknown_enrollment`, `409 already_completed`, `unclaimed` oder `no_address`
+und `410` (abgelaufen) sind endgültig.
+
+<Callout type="warning" title="Erneutes Registrieren widerruft das letzte Token">
+Es widerruft die vorherigen Zugangsdaten mit dem Namen „Enrolled by the server“. Von
+Hand erstellte Zugangsdaten bleiben unberührt, und ein Token, das du in die Datei des Servers
+geschrieben hast, wird nie ersetzt.
+</Callout>
+
+## Was das Token darf
+
+`SERVER_STATS`, `SERVER_USERS`, `USER_LOOKUP`, `AVATAR_READ`, `PARTY_READ`,
+`PARTY_STATE`, `PARTY_SESSION`, `PARTY_STATS`, `STATS_READ`, `STATS_WRITE`,
+`LEADERBOARD_WRITE`, `RATING_READ`, `RATING_WRITE`, `ACHIEVEMENTS_WRITE`,
+`PROFILE_READ`, `PROFILE_WRITE`, `SAVES_READ`, `SAVES_WRITE`, `STORE_READ`, `CHAT_READ`, `CHAT_WRITE`,
+`POINTS_WRITE`, `MODERATION_READ`, `MODERATION_WRITE` und `MAP_DATA_READ`.
+
+Jede Route beschränkt das Token auf den eigenen Server und dessen Spiel.
+`POINTS_WRITE` bringt nichts ein, solange für das Spiel keine Punkte aktiviert sind und der
+Schlüssel des Servers nicht registriert ist (siehe [App-Punkte](/learn/api/integration/points)). Es gibt kein
+`ACHIEVEMENTS_READ`, `AVATAR_WRITE` oder `LISTING_WRITE`. Das Importieren der Erfolgs- oder
+Bestenlisten-Definitionen eines Spiels braucht Zugangsdaten des Spiels, nicht des Servers.
+
+## Mit dem Godot-Server-Image
+
+`gs-server-deploy` erledigt all das beim Start (`host/tmc_enroll.gd`). Dafür muss A2S
+aktiv sein. Es wartet bis zu 30 Sekunden, macht dann weiter und versucht es im
+Hintergrund weiter; ein spät eintreffendes Token wird sofort für den Listeneintrag und die Anmeldung
+verwendet, für das Lesen von Parties und Avataren erst nach dem nächsten Neustart oder Spielwechsel. Das
+Ergebnis wird in `listing.json` geschrieben, das nur der Benutzer des Servers lesen kann.
+
+Setze `TMC_ENROLL=off`, um es abzuschalten. Es läuft nur bei einem echten Serverstart, nicht bei
+einem Selbsttest.
+
+<Related>
+- [Integrations-API](/learn/api/integration)
+- [Einen Server hosten](/learn/godot/hosting)
+- [Von einem Server melden](/learn/servers/reporting)
+</Related>

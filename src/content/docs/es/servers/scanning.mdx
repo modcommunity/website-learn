@@ -1,0 +1,181 @@
+---
+title: "Cómo funciona el escaneo"
+description: "Descubrimiento, protocolos de consulta, la cola de escaneo y sus siete niveles, reparación de puertos y los detectores automáticos que marcan un listado."
+order: 20
+badge: new
+keywords:
+  - "a2s"
+  - "query port"
+  - "spy"
+  - "uptime"
+  - "offline"
+  - "player count"
+  - "heartbeat"
+  - "ping"
+source:
+  - prisma/models/spy.prisma
+  - prisma/models/spy-scanner.prisma
+  - prisma/models/spy-seed.prisma
+  - prisma/models/spy-protocol-port.prisma
+  - src/types/server/scan_tier.ts
+  - src/lib/server/scan-queue.ts
+---
+
+El escáner (internamente, **Spy**) es lo que convierte una dirección en un listado en vivo. Funciona continuamente sobre unos dos millones de servidores, y la frecuencia con la que llega al tuyo no es arbitraria.
+
+## Los tres procesos
+
+Un despliegue del escáner ejecuta tres cosas independientes:
+
+<Params>
+  <Param name="Escáneres">
+    Sacan servidores de la cola de pendientes y los consultan. Es la mayor parte del trabajo y el origen de todo lo que hay en la página de un servidor.
+  </Param>
+  <Param name="Semillas">
+    Descubrimiento. Encuentran servidores que aún no están en la base de datos. Hay cuatro tipos; véase abajo.
+  </Param>
+  <Param name="La cola de parties">
+    Una cola corta y separada para los servidores que alojan una [party](/learn/parties) de terceros activa. Está separada de los escáneres porque no debe competir con ellos por la rotación, no crea servidores y por tanto no tiene que ver con las semillas, y está limitada por el número de parties activas y no por el tamaño de la flota, lo que permite un intervalo mucho más corto.
+  </Param>
+</Params>
+
+## Descubrimiento: los cuatro tipos de semilla
+
+| Tipo | Encuentra servidores mediante |
+| --- | --- |
+| `VMS` | La lista de servidores maestros de Valve, a través de la Steam Web API |
+| `TS3` | La enumeración de los servidores virtuales tras un puerto ServerQuery de TeamSpeak 3: un host expone muchos servidores virtuales en puertos de voz sin relación, y solo el puerto de consulta puede nombrarlos |
+| `WEB` | La extracción de una lista pública de servidores de una página web |
+| `SWEEP` | El sondeo de puertos vecinos en direcciones que ya tenemos |
+
+`SWEEP` es el interesante. Todos los demás encuentran servidores que **alguien publicó**. Este encuentra los que nadie publicó: los servidores de juego vienen en bloques, así que una máquina que ejecuta uno suele ejecutar más en los puertos contiguos. Solo visita direcciones que ya están en la base de datos: no hay campo de bloque de red y, a propósito, no hay forma de añadirlo.
+
+### Enriquecimiento
+
+Lo que produce una semilla es una **afirmación**. Una consulta posterior la sustituye por lo que el propio servidor informa y descarta los candidatos que no responden.
+
+Un servidor consultado también puede corregir bajo qué app está archivado, a partir del directorio de juego con el que responde su propia consulta: el único identificador que quien lo gestiona no puede cambiar sin más. Esa corrección está **desactivada por defecto**, porque solo es correcta cuando la consulta es la fuente más fiable: un listado extraído que dice «tf2» es una afirmación que merece comprobarse; el servidor maestro de Valve ya respondió a la pregunta.
+
+## Protocolos de consulta
+
+| | |
+| --- | --- |
+| `A2S` | Source / GoldSrc |
+| `MINECRAFT`, `MINECRAFT_SLP` | |
+| `QUAKE3` | |
+| `GAMESPY1`–`GAMESPY4` | |
+| `FROSTBITE` | |
+| `SAMP`, `GTA_NETWORK`, `GTA_RAGE`, `FIVEM` | |
+| `SCUM`, `HYTALE_NITRADO` | |
+| `TEAMSPEAK3`, `DISCORD` | Plataformas de voz |
+| `PALWORLD_REST` | La API REST propia de Palworld |
+
+`PALWORLD_REST` es el raro: es el único protocolo que necesita una **credencial** (la contraseña de administrador del servidor), así que el escáner las guarda en su propia configuración local y omite cualquier servidor del que no tenga ninguna. Combínalo *con* `A2S` en lugar de sustituirlo: A2S responde en todos los servidores de Palworld pero devuelve una lista de jugadores vacía, y la API REST es la única fuente de la lista, del máximo real de jugadores y de los ajustes.
+
+Qué protocolos se prueban, en qué puertos y con qué tiempos de espera y reintentos, se configura **por app**. Véase [Apps](/learn/content/apps#configuración-de-servidores).
+
+## Encontrar el puerto de consulta
+
+El puerto de *consulta* de un servidor es lo único que el descubrimiento no puede deducir. La dirección se publica, el puerto de juego normalmente también, y el de consulta es el que haya asignado el panel de control del host: por eso un puerto de consulta registrado a veces simplemente está mal y apunta a un servidor vecino o a nada.
+
+Hay mucho en lo que basarse: cada protocolo tiene un puñado de puertos en los que casi siempre está, porque los juegos traen uno por defecto y los paneles asignan bloques a partir de él. Ese conocimiento es una tabla que un operador puede editar, de modo que quien note que una nueva empresa de hosting asigna servidores de Rust en 28080 puede actuar sin una nueva versión del escáner.
+
+Sobre los listados cuyo puerto parece erróneo se ejecutan dos pasadas de reparación:
+
+<Params>
+  <Param name="La pasada rápida">
+    Prueba los puertos probables del protocolo. Repara la mayoría de filas.
+  </Param>
+  <Param name="La pasada profunda">
+    Recorre todo el espacio de puertos a **un sondeo cada treinta segundos**, que es lo único que separa una reparación de un escaneo de puertos de la máquina de otro, y que hace que un barrido completo de una dirección dure unos 23 días.
+
+    Ninguna ejecución vive tanto, así que el progreso pertenece a la **fila**: cada pasada cubre un tramo, anota dónde se detuvo y la siguiente continúa desde ahí.
+  </Param>
+</Params>
+
+Cada pasada mantiene su propio cursor. Son independientes, y compartirlo haría que un tramo profundo de una hora contara como una comprobación rápida (ocultando la fila a la pasada que repara la mayoría) y que cada pasada rápida reiniciara el descanso de la profunda, así que ningún barrido profundo avanzaría jamás.
+
+Ambas registran su resultado **incluso cuando no encontraron nada**, lo que evita que la misma dirección sin esperanza se vuelva a sondear cada noche.
+
+## La cola de escaneo
+
+Cada servidor lleva su **propia hora de vencimiento** y un **nivel**. La cola lee «qué está vencido, primero el nivel más urgente».
+
+### Por qué no una sola cola plana
+
+El escáner solía tomar de una lista ordenada por «escaneado hace más tiempo». Con dos millones de filas, eso convierte «mantener todo fresco» en «escanear la tabla entera en cada ciclo», lo cual no es posible; así que un conjunto de contadores cambiaba periódicamente todo el filtro para dar turno a otra porción de la tabla. Un servidor con 200 jugadores y propietario reclamado se escaneaba exactamente al mismo ritmo que una IP muerta que nunca había respondido.
+
+Las horas de vencimiento por servidor lo sustituyen. La carga deja de ser una carrera y pasa a ser un mando.
+
+### Los niveles
+
+Ordenados por urgencia. **Estas cadencias son valores por defecto y las configura el operador**; lo fijo es el *carril* en el que cae cada clase de servidor.
+
+| Nivel | Cadencia | Contiene |
+| :-: | --- | --- |
+| 0 | Cuanto antes | Un reescaneo forzado (una reclamación, un moderador, alguien mirando el formulario de alta) y servidores nunca escaneados |
+| 1 | ~1 min | El servidor reclamado de un **supporter** y un servidor que aloja una **party activa** |
+| 2 | ~2 min 30 s | Reclamado y en línea |
+| 3 | ~3 min 30 s | **Activo**: con jugadores ahora, o vacío pero usado habitualmente |
+| 4 | ~5 min | Reclamado y desconectado; recién desconectado |
+| 5 | ~10 min | En línea y vacío; desconectado pero hace poco |
+| 6 | ~30 min | Desconectado desde hace mucho |
+| 7 | ~12 h | Servidores **marcados** y direcciones que nunca han respondido |
+
+Ordenar *solo* por vencimiento trataría «seis horas de retraso en una cadencia de 24 horas» como más urgente que «un minuto de retraso en una de dos minutos»: cada vez que el escáner se atrasaba, la basura lenta desplazaba precisamente a los servidores que las cadencias existen para mantener frescos. La columna de nivel lo impide.
+
+<Callout type="info" title="El nivel 3 es estrecho a propósito">
+Contiene exactamente los servidores **activos y en uso**: aquellos a los que un lector podría unirse y encontrar partida. Todo lo meramente *interesante* (una reclamación sobre un servidor apagado, una dirección que cayó hace un minuto) es nivel 4 o inferior. Antes compartían este carril, y por eso no tenía un nombre con el que nadie pudiera identificarse.
+</Callout>
+
+El nivel 0 alberga dos poblaciones a propósito. Un reescaneo **forzado** se escribe ahí directamente con un vencimiento centinela. Una fila **nunca escaneada** también cae ahí, porque «no tenemos ni idea de qué es esta dirección» es la única pregunta que un escaneo responde al instante y para siempre: un escaneo la reclasifica en su cadencia real, así que el nivel 0 se vacía y no se rellena. Dentro del carril, un reescaneo forzado sigue yendo antes que el barrido en frío.
+
+El coste real: una importación masiva de *N* direcciones pone *N* filas por delante de la flota programada hasta que cada una se haya mirado una vez.
+
+### Los servidores marcados se ralentizan, no se excluyen
+
+Un servidor [marcado](/learn/community/penalties#marcas-de-servidor) baja al nivel más lento en vez de filtrarse. Eso hace que las marcas sean **autorreparables**: un servidor que arregla lo que le hizo ser marcado se vuelve a examinar con el tiempo y se desmarca automáticamente, sin que nadie tenga que notarlo.
+
+## Detectores automáticos
+
+Tres comprobaciones se ejecutan de forma independiente, y cada una posee exactamente un subtipo de marca:
+
+<Params>
+  <Param name="Filtros de escaneo">
+    Se activa durante un escaneo normal. Un nombre de servidor que coincide con un patrón de **palabrotas**, una dirección dentro de un rango de **IP malas** o una red dentro de un **ASN malo**.
+
+    Una lista de **IP buenas** las anula, y una tabla de **servidores oficiales** reconoce los servidores gestionados por empresas por patrón de nombre, rango de direcciones o ASN.
+  </Param>
+  <Param name="Detección de duplicados">
+    Granjas de redirección y proxy: demasiados servidores *visibles* compartiendo una IPv4.
+  </Param>
+  <Param name="Detección de jugadores falsos">
+    Una población que apenas se mueve en miles de escaneos. Los límites se configuran por app, ya que lo que cuenta como sospechosamente plano difiere entre un shooter de 64 plazas y un servidor de supervivencia persistente.
+  </Param>
+</Params>
+
+Cada detector puede poner y quitar **su propia** marca y debe dejar las demás intactas. Una marca sin subtipo la puso una persona, y ningún trabajo automático la toca jamás. El razonamiento está en [Sanciones](/learn/community/penalties#marcas-de-servidor).
+
+## Autodetección
+
+Junto con el estado en vivo, el escáner determina:
+
+| Qué | Enfriamiento |
+| --- | --- |
+| A qué **app** pertenece el servidor | Por escáner, 5 minutos por defecto |
+| A qué **categoría** pertenece, por patrones de nombre / mapa / modo de juego | 5 minutos por defecto |
+| En qué **país** está, por geolocalización de IP | 24 horas por defecto |
+
+Cada una puede desactivarse por servidor una vez que la hayas fijado bien a mano (`autoDetectApp`, `autoDetectCat`, `autoDetectCountry`).
+
+La coincidencia de categoría usa las reglas de patrones de la propia categoría: véase [Categorías](/learn/content/categories#patrones-de-detección-automática).
+
+## Lo que el escáner no sobrescribe
+
+Un propietario puede hacerse cargo de un campo con una **anulación de consulta**, y el escáner deja entonces de escribirlo. Véase [Informar tus propias estadísticas](/learn/servers/reporting).
+
+<Related>
+- [Informar tus propias estadísticas](/learn/servers/reporting)
+- [Marcas de servidor y sanciones](/learn/community/penalties#marcas-de-servidor)
+- [Apps: configuración del servidor](/learn/content/apps#configuración-de-servidores)
+</Related>

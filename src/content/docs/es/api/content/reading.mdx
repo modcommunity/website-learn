@@ -1,0 +1,179 @@
+---
+title: "Leer sin clave"
+description: "La superficie anónima: qué responde, qué devuelve exactamente, las cuotas y por qué la carga es un resumen y no el registro."
+order: 10
+source:
+  - docs/api/public-content-api.md
+---
+
+`GET /api/content/<type>` y `GET /api/content/<type>/<id>` responden **sin ninguna cabecera `Authorization`**, para elementos completamente públicos.
+
+```bash
+curl "https://api.moddingcommunity.com/api/content/mod/123"
+```
+
+Nada más en esta superficie lo hace: toda escritura, toda relación y toda lectura de un tipo que no es contenido siguen necesitando una clave.
+
+## Tres puertas, y hay que pasar todas
+
+<Params>
+  <Param name="El sitio lo permite">
+    Un único interruptor para todo el sitio (`api.anon.enabled`).
+  </Param>
+  <Param name="El elemento es completamente público">
+    No oculto (un borrador o una retención de moderación), no NSFW y no archivado bajo un padre oculto: la misma regla que aplican los listados del propio sitio.
+  </Param>
+  <Param name="El equipo del elemento no se ha excluido">
+    `apiPublic` en el elemento, activado por defecto y editable desde su formulario de edición. Solo gobierna esta superficie: una clave autenticada de alguien que ya puede ver el elemento no se ve afectada.
+  </Param>
+</Params>
+
+## Qué responde
+
+Los siete elementos de contenido: `asset`, `mod`, `server`, `community`, `article`, `collection`, `group`.
+
+Los tipos de relación — `comment`, `review`, `media`, `release`, `tag`, `favorite`, `filter` — **no** están cubiertos. Un comentario son las palabras de una persona ligadas a una cuenta, y ni él ni un favorito son «información básica sobre un elemento de contenido».
+
+## Qué devuelve
+
+Un **resumen**, no el registro:
+
+```json
+{
+  "data": {
+    "type": "mod",
+    "id": 123,
+    "name": "Better Vehicles",
+    "slug": "better-vehicles",
+    "path": "/example-game/m/better-vehicles",
+    "url": "https://moddingcommunity.com/example-game/m/better-vehicles",
+    "description": "…",
+    "createdAt": "2026-01-04T10:00:00.000Z",
+    "updatedAt": "2026-08-19T22:13:04.000Z",
+    "official": false,
+    "archived": false,
+    "app": { "id": 4, "name": "Example Game", "slug": "example-game" },
+    "categories": [{ "id": 9, "name": "Vehicles", "slug": "vehicles" }],
+    "tags": [{ "id": 812, "name": "vehicles" }],
+    "stats": {
+      "views": 10432,
+      "favorites": 218,
+      "likes": 190,
+      "dislikes": 4,
+      "comments": 61
+    }
+  }
+}
+```
+
+`path` es relativo al sitio. `url` es la misma dirección en forma absoluta y es `null` en un despliegue que no haya configurado su propio origen: este endpoint no tiene otra fuente honesta para ello, ya que las respuestas se cachean con una clave sin origen y el `Host` del primer llamante se serviría si no a todos los siguientes. `path` solo es `null` cuando el elemento realmente no puede ubicarse: un artículo que no pertenece más que a su autor, cuya URL se construye a partir del propietario que esta superficie no publica.
+
+`tags` son las etiquetas del elemento, limitadas a **doce** y nunca una oculta o NSFW. Una etiqueta no tiene slug aparte: `name` es único y es lo que interpolan los enlaces `/blog/tag/<name>` del propio sitio, así que es a la vez rótulo y clave. El campo está **ausente**, en vez de ser un array vacío, cuando el elemento no tiene ninguna.
+
+Un **artículo** lleva además `image`: la URL absoluta en la CDN de su imagen de tarjeta, elegida con la misma cadena de alternativas que recorren las tarjetas del sitio: la tarjeta del artículo, luego su banner, luego el arte de su única categoría, luego el de su app y luego su icono. Las subidas privadas se omiten en vez de publicarse, porque el bucket las rechazaría, así que gana una alternativa. El campo está ausente cuando nada de la cadena se puede servir o el despliegue no tiene CDN configurada. Los demás tipos tienen las mismas cadenas y pueden adoptarlo igual; hoy solo `article` publica una.
+
+### Los servidores llevan un bloque en vivo
+
+Presente solo en `server`, y sus campos de dirección se rellenan **solo cuando ese servidor los publica**: el mismo interruptor `showNetInfo` que difumina la dirección en su página. Si no, todos son `null`.
+
+```json
+"server": {
+  "online": true,
+  "players": 12,
+  "maxPlayers": 64,
+  "bots": 0,
+  "map": "Procedural",
+  "gameMode": "ffa",
+  "version": "1.0",
+  "password": false,
+  "secure": true,
+  "lastOnline": "2026-08-19T22:13:04.000Z",
+  "address": "203.0.113.7",
+  "port": 27015,
+  "connect": "203.0.113.7:27015"
+}
+```
+
+`connect` es la cadena que alguien pega en una consola, construida por el mismo helper que usa el botón de copiar del sitio: IPv6 vuelve entre corchetes (`[2001:db8::1]:27015`), y un servidor que se presenta con nombre de host vuelve con ese nombre.
+
+Se mantiene **junto a** `address` y `port` en vez de sustituirlos: quien monta una URL de conexión quiere las partes, y quien muestra una dirección quiere el rótulo.
+
+### Qué falta a propósito
+
+<Params>
+  <Param name="El propietario">
+    Un miembro tiene tres interruptores de anonimato distintos, y un endpoint que respondiese «quién hizo esto» tendría que rehacerlos todos y se equivocaría alguna vez.
+  </Param>
+  <Param name="Todo lo de una tabla de relación salvo un recuento, una etiqueta o una imagen de tarjeta">
+    Medios, archivos, versiones, la lista de jugadores. Esa es la mitad cara, y para ella sirve una clave. Las etiquetas y la imagen de tarjeta son excepciones porque son lo que necesita quien *representa* el elemento, y ninguna es una carga: una etiqueta es un rótulo público, y la imagen es una URL.
+  </Param>
+  <Param name="Recuentos de interacción en el endpoint LIST">
+    Una página de veinte elementos serían cien consultas de recuento de números que nadie pidió a ese nivel. Obtén un elemento por id para sus `stats`: la lista lo dice en un campo `note` en lugar de dejarte dudando si el elemento no tiene.
+  </Param>
+</Params>
+
+## Listar
+
+`GET /api/content/<type>` admite `?page`, `?limit` (limitado a 20 por defecto) y, para `asset`, `mod`, `server` y `article`, `?appId` y `?official`. El orden es de más nuevo a más antiguo por id.
+
+A propósito **no hay búsqueda, filtro por etiqueta ni `mine`**: la superficie anónima existe para que un integrador vea la forma de la API, no para usarla como buscador.
+
+`?official=1` limita un listado a las publicaciones del propio sitio y `?official=0` a todo lo demás. Existe porque en los artículos ese filtro **es** el blog — la marca es lo que pone una publicación ahí —, y sin él quien quiera el blog tendría que paginar toda la tabla de artículos y filtrar en el cliente, obteniendo una respuesta distinta y menguante cada vez que un miembro publica:
+
+```
+GET /api/content/article?official=1&limit=20
+```
+
+Cualquier cosa que no sea `0`, `false` o `no` se lee como verdadero, y el parámetro se ignora en tipos sin esa marca.
+
+## El listado de servidores
+
+`GET /api/content/server/list` es donde empieza el navegador de servidores de un juego: **solo direcciones**. El navegador pregunta directamente a cada servidor qué ejecuta y cuánta gente tiene; lo único que no puede saber de un servidor es que existe.
+
+```
+GET /api/content/server/list?app=hungario&page=1&limit=200
+```
+
+```json
+{
+  "data": [
+    { "id": 703, "host": "203.0.113.7", "port": 6060, "queryPort": null, "protocols": ["A2S"], "app": { "id": 70, "url": "hungario" } }
+  ],
+  "pagination": { "page": 1, "limit": 200, "total": 1, "totalPages": 1 }
+}
+```
+
+<Params>
+  <Param name="host">
+    La dirección que usa el botón de conectar del sitio: el nombre de host si el equipo eligió uno; si no, la IP.
+  </Param>
+  <Param name="queryPort">
+    Solo se fija cuando las consultas van a un puerto distinto de `port`. `null` significa preguntar en `port`.
+  </Param>
+  <Param name="protocols">
+    Los protocolos de consulta del juego, una pista para clientes que hablan varios.
+  </Param>
+  <Param name="appId / app">
+    Opcional. `?appId=` o `?app=<url slug>` limita a un juego, coincidiendo con el juego bajo el que está archivado un servidor o con uno que también ejecuta. Ambos juntos deben nombrar el mismo juego. Un juego que no existe o está oculto es `404 unknown_app`, nunca una lista vacía; uno mal formado es `400 invalid_app`.
+  </Param>
+  <Param name="limit">
+    Por defecto y como tope `api.anon.serverListMax` (200), mayor que la página anónima general porque una fila son dos puertos y una dirección. De más nuevo a más antiguo por id.
+  </Param>
+</Params>
+
+Un servidor aparece solo cuando cumple todo lo que exige el resumen anónimo, no está retirado del listado, no tiene ninguna sanción vigente, se ha visto en línea dentro de la ventana de eliminación y publica su dirección. La regla de la ventana en línea evita que una dirección escrita a mano que nunca respondió se entregue al navegador de todos los jugadores. Una fila no lleva propietario, nombre, lista de jugadores ni recuentos.
+
+Es la superficie anónima: el mismo interruptor `api.anon.enabled`, la misma cuota y cabeceras por dirección, la misma caché de respuestas. Una petición con clave obtiene la misma respuesta y cuenta contra la misma cuota. Solo `GET` y `OPTIONS`. Es un segmento estático, así que gana a `/api/content/server/<id>`; los ids de elemento son numéricos, de modo que nunca hubo un servidor accesible como `list`.
+
+## Cuotas
+
+Por dirección de origen, en dos ventanas, y en ambas debe quedar presupuesto. Consulta [Límites de peticiones](/learn/api/rate-limits#lecturas-anónimas) para las cifras, las cabeceras y qué pasa cuando el propio contador no está disponible.
+
+## CORS
+
+`access-control-allow-origin: *`, y `OPTIONS` se responde. La superficie no lleva credenciales ni pone cookies, así que una página de otro sitio que la llame desde un navegador es el uso previsto.
+
+<Related>
+- [Elementos](/learn/api/content/items): la superficie autenticada
+- [El modelo de contenido: exposición en la API](/learn/content/model#exposición-en-la-api)
+</Related>

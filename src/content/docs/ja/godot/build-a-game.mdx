@@ -1,0 +1,163 @@
+---
+title: "最初のゲームを作る"
+description: "GameSpice 上でゲームを作りたい開発者向けの道筋。テンプレートをコピーしてリネームし、アドオンをリンクし、game.sh でオフラインとローカルサーバーの両方で実行してテストする方法と、すべての行が頼る gs-core の 5 つの考え方。"
+navTitle: "ゲームを作る"
+order: 6
+badge: new
+keywords:
+  - "template"
+  - "gs-game-template"
+  - "game.sh"
+  - "third party"
+  - "tutorial"
+  - "coin grab"
+  - "rename"
+  - "GSResult"
+  - "GSNodeRef"
+  - "GSRegistry"
+  - "GSConfig"
+  - "GSLog"
+  - "achievements"
+  - "leaderboards"
+source:
+  - dev02:godot/gs-game-template/README.md
+  - dev02:godot/gs-game-template/CLAUDE.md
+  - dev02:godot/game-fatal-contact/game.sh
+  - dev02:godot/gs-game/docs/client-migration.md
+  - dev02:godot/gs-core/README.md
+  - dev02:CLAUDE.md
+---
+
+[GameSpiceをはじめる](/learn/godot/getting-started)は、コレクションを手元のマシンに入れてゲームを動かすところまでです。このページはその次の一歩、つまりサーバーを運営する人なら誰でもインストールでき、クライアントを持つ人なら誰でも、あなたのゲーム以外に何もダウンロードせずに遊べるゲームを**作る**ための話です。
+
+## 1. テンプレートから始める
+
+[`game-template`](https://github.com/gamespice-platform/game-template) は、小さくて完結したネットワークゲーム **Coin Grab** です。プラットフォームが望む形で書かれています。サーバーが権威を持ち、クライアントで予測し、署名されたパックとして配信され、同じシーンからオフラインでも遊べます。GitHub で **Use this template** を押すか、クローンしてから、一度だけリネームします。
+
+```bash
+git clone --depth 1 https://github.com/gamespice-platform/game-template crate-rush
+cd crate-rush && rm -rf .git && git init -b main
+tools/rename.sh cr crate-rush
+```
+
+プレフィックス（`cr`）は、サーバーにインストールされた他のゲームとあなたのファイルを区別するものです。配信されるゲームには **`class_name` がない**からです。スクリプトは、すべての `tpl_` ファイルと `Tpl` の名前、そしてテンプレートのリポジトリへのすべての言及を、あなたのものにリネームします。リポジトリの正確な名前を使ってください。
+
+<Callout type="warning" title="ゲームに class_name を置かず、素の res:// パスを使わない">
+ゲームは実行時にバージョンに依存するパスにマウントされるため、グローバルなクラス名を宣言できず、自分のファイルのパスはラップする必要があります（テンプレートでは `TplPaths.rebase()`）。テンプレートのパックスイートはどちらも拒否し、CI がそれを実行します。
+</Callout>
+
+## 2. アドオンをリンクする
+
+アドオンはリポジトリにコピーされません。`addons.lock` に、各アドオンがビルド対象にするリリースタグが並び、1 つのスクリプトがそのタグをクローンしてリンクします。
+
+```bash
+git clone https://github.com/gamespice-platform/ci ../ci
+../ci/scripts/resolve-deps.sh .
+godot --headless --path . --import
+```
+
+アドオンが `class_name` を追加するたびに、インポートを再実行してください。プロジェクトごとにクラスキャッシュがあり、古いキャッシュは壊れたアドオンのように見えます（`Identifier "GSX" not declared`）。
+
+別のアドオンを使うには、`.gitignore` に `/addons/<name>` の行を追加し、その行からロックを書き直して、もう一度リンクします。
+
+```bash
+echo /addons/gs_party >> .gitignore
+tools/sync-lock.sh              # or: tools/sync-lock.sh path/to/server-deploy
+../ci/scripts/resolve-deps.sh .
+godot --headless --path . --import
+```
+
+`.gitignore` の行だけでは何も起きません。スクリプトが読むのはロックだからです。`sync-lock.sh` は、`server-deploy` のチェックアウトが見つかればサーバーがインストールするタグを、なければ最新のリリースタグを使います。アドオンのページが最新タグではなく `main` を使うように指示している場合は、後で `addons.lock` の ref に `main` を書いてください。
+
+ファミリー全体を扱うなら、[`bootstrap`](https://github.com/gamespice-platform/bootstrap) がすべてのリポジトリに対してこれらを一度に行います。
+
+## 3. 実行、ホスト、テストする
+
+テンプレートは `tools/check.sh` で自分自身を検査します（インポート、全スクリプトの解析、全スイート、リネーム）。**リファレンスゲーム**にはさらに `./game.sh` があり、一日中行う作業それぞれに 1 つの動詞が用意されています。どのゲームにも同じスクリプトがあるので、覚えておく価値があります。
+
+| コマンド | 内容 |
+| --- | --- |
+| `./game.sh` または `./game.sh play` | ウィンドウでオフラインプレイする。`--` 以降の引数はゲームに渡る。 |
+| `./game.sh online` | ローカルサーバーとブラウザクライアントを起動し、リンクを表示する。`./game.sh online down` で停止する。 |
+| `./game.sh server` | 専用サーバーのみ。`server check` は起動してゲームを読み込み、停止し、成功すれば 0 で終了する。 |
+| `./game.sh test` | 全スクリプトを解析してから、各スイートをタイムアウト付きで実行し、それぞれの stderr を読む。`test NAME...` はそのスイートだけを実行する。 |
+| `./game.sh shot` | スクリーンショットを `screenshots/` に保存する。 |
+| `./game.sh soak [MAP] [MIN]` | しばらくの間ボットをヘッドレスで走らせて結果を判定する（[ボットのソークテスト](/learn/godot/soak-testing)）。 |
+| `./game.sh suites` | スイートを一覧表示する。 |
+
+オプションはコマンドの**前**に置きます。`./game.sh --no-parse test` であって、`test --no-parse` ではありません。`online` と `server` は、リポジトリの隣の [`server-deploy`](/learn/godot/tooling#tmc-のサーバーツール) を使い、先にゲームのパックを再ビルドするので、遊ぶのは今ディスクにある内容です。
+
+<Callout type="info" title="目でも確認する">
+どんなアサーションも画面や動きには届きません。表示や UI の変更は、必ずフレームをレンダリングして目で確認してください。そのために `shot` があります。
+</Callout>
+
+テンプレートの README は同じ手順を手作業でたどります。ローカルサーバーへのパックの公開や、2 つのクライアントからの参加も含まれます。`online` が何をしてくれているのか知りたいときに読んでください。
+
+## 4. すべての行の下にある 5 つの考え方
+
+これらは [gs-core](/learn/godot/addons/gs-core) の規約で、ファミリーの他の部分が前提にしています。理由を添えた詳しい版は[規約](/learn/godot/conventions)にあります。
+
+- **オートロードを使わない。** オートロードはすべての利用側でグローバル名を占有し、2 回インスタンス化できないため、1 つのプロセスにサーバーとクライアントを置けなくなります。ノードは自分で配置し、サービスは `GSRegistry` で探します。
+- **失敗しうるものには `GSResult`。** `null` も組も返しません。`ok` を確認し、`error.code` を `GSError.CODE_*` 定数と比べて分岐し（メッセージでは分岐しない）、`wrap()` で文脈を足します。
+- **シーンパスではなく `GSNodeRef`。** ホストノードを必要とするコンポーネントは `GSNodeRef`（相対、絶対、グループ、レジストリ、ある型の直近の祖先、なければ作成）をエクスポートするので、どこに置いても動きます。
+- **設定には `GSConfig`。** `@export` プロパティを宣言すれば、どこでも同じ順に重ねられます。エクスポートされた既定値、次に JSON ファイル、次に環境変数、次にコマンドラインです。環境変数と argv からの秘密情報は拒否されます。
+- **ログには `GSLog`。レベルに約束がある。** TRACE はフレーム単位の詳細、DEBUG は判断、INFO は管理者が残したいもの、WARN は回復できるが誰かが見るべきもの、ERROR は失敗した操作、FATAL はプロセスが続行できない状態です。`print` はプログラムの出力であって、ログではありません。
+
+```gdscript
+const CHANNEL := "crate"
+
+func join(uid: String) -> GSResult:
+    var seat := _free_seat()
+    if seat < 0:
+        return GSResult.fail(GSError.CODE_CONFLICT, "server is full")
+    GSLog.info(CHANNEL, "seated", {"uid": uid, "seat": seat})
+    return GSResult.success(seat)
+
+# a caller
+var res := join(uid)
+if not res.ok:
+    GSLog.warn(CHANNEL, "join refused: %s" % res.error)
+    return
+```
+
+`class_name` はグローバルなので、アドオンではすべてに `GS` が付きます。ゲームのプレフィックスも同じ役割を果たします。
+
+## 5. クライアントは `GSGameClient` から始まる
+
+どのゲームクライアントも、`_ready` の最初に [`gs-game`](/learn/godot/addons/gs-game) の `GSGameClient` を追加します。これはすべてのゲームが繰り返すプラットフォーム層です。読み込みカバー、設定と Escape のメニュー、コンソール、ボード用の Tab、マップメニュー用の M、そしてカバー表示中やメニューを開いている間の入力保留です。独自の保留はそのゲートに追加します（`gate.hold(&"map", "Loading the map")`、その後 `gate.release(&"map")`）。テンプレートの `game/tpl_client.gd` がコピー元になる移行済みのクライアントで、gs-game の `docs/client-migration.md` に手順と、移行後にゲームが削除するものが書かれています。
+
+## 6. プラットフォーム上でプレイヤーが得られるもの
+
+テンプレートはすでにプレイヤーをサインインさせ、サイトの認証情報を持つサーバー上ではプレイ内容を保存します（[サーバー登録](/learn/api/integration/enrolment)を参照）。オフラインや認証情報のないサーバーでは、ゲームは同じように遊べ、何も送信されません。
+
+| 機能 | 得られるもの | 変更する場所 |
+| --- | --- | --- |
+| サインイン | プレイヤーのサイトアカウントが、あなたのサーバー上でのその人です。ゲストも参加できます。 | `game/tpl_module.gd` の `_make_identity` |
+| アバター | サーバーが読み取ります。ゲームに独自のものがなければ汎用スキーマを使います。Coin Grab は円盤を描くので、キャラクターのあるゲームはアバターを描きます。 | [`GSPlatformIdentity`](/learn/godot/addons/gs-platform) |
+| [統計](/learn/api/integration/stats) | `tpl.coins` と `tpl.best_score` を保存してサイトに送ります。 | `game/tpl_progress.gd` |
+| [実績](/learn/api/integration/achievements) | `tpl.first_coin` と `tpl.hoarder` を全員に告知します。 | `game/tpl_progress.gd` |
+| [リーダーボード](/learn/api/integration/leaderboards) | `tpl_coins` をサイトに公開します。 | `game/tpl_progress.gd` の `boards` |
+| [ストア](/learn/api/integration/store) | サーバー上で、Esc メニューのゲーム内ストアページ。 | `GSGameClient` の `use_store_page` |
+| エモート | サインイン中のプレイヤーのサイトエモートが、円盤の上に名前で表示されます。サーバーが必要なのでソロでは使えません。 | `game/tpl_view.gd` の `gesture` |
+| [アプリポイント](/learn/api/integration/points) | 実績を獲得すると `tpl_achievement` が報告されます。サーバーに `app_id` とキーがある場合です（`user://app_points.json` または `GS_POINTS_*`）。 | `game/tpl_module.gd` の `_on_earned` |
+
+サーバーで `stats_report 0` を指定すると、統計、実績、ボードはローカルに留まります。ID はあなたのプレフィックスに変え、アプリ用に残すものはサイトで宣言してください。
+
+[クラウドセーブ](/learn/godot/addons/gs-save)はテンプレートに含まれません。使うには、モジュールで `_cloud_save_slot()` と `_cloud_save_loaded()` をオーバーライドします。
+
+<Callout type="info" title="古いアドオンタグ">
+既定で有効な送信、既定のストアページ、アプリポイントには、現行の `gs-game`、`gs-platform`、`gs-stats` が必要です。古いタグのサーバーでは、それらなしでゲームが動きます。
+</Callout>
+
+## 7. 出荷する
+
+`v*` タグをプッシュすると [ci](/learn/godot/tooling#ci) がゲームをパッケージ化します。サイトが署名して `<your site username>/<repository>` として公開し、サーバーはその名前でインストールします。アドオン、ロック、シェルにまたがるタグの順序は[リリース](/learn/godot/releasing)にあります。
+
+<Related>
+- [GameSpiceをはじめる](/learn/godot/getting-started)
+- [規約](/learn/godot/conventions)
+- [拡張ポイント](/learn/godot/extending)
+- [リファレンスゲーム](/learn/godot/games)
+- [ボットのソークテスト](/learn/godot/soak-testing)
+- [リリース](/learn/godot/releasing)
+</Related>

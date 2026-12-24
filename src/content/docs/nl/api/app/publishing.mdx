@@ -1,0 +1,135 @@
+---
+title: "Packs publiceren"
+description: "De publicatie in drie stappen die een tool uitvoert om een pack met game-inhoud op de site te zetten — een versie claimen, uploaden en melden of het gelukt is."
+navTitle: "Packs publiceren"
+order: 55
+badge: new
+keywords:
+  - "upload"
+  - "publish"
+  - "pack"
+  - "content id"
+  - "namespace"
+  - "version"
+  - "CLI"
+  - "gs-cloud"
+  - "quota"
+source:
+  - src/app/api/app/v1/packs
+  - src/lib/uploads/publish.ts
+  - src/lib/uploads/policy.ts
+  - src/lib/content/pack-id.ts
+---
+
+<Endpoint method="POST" path="/api/app/v1/packs" auth="Device or CLI token">
+Het endpoint van de publicatietool. Drie acties op één route.
+</Endpoint>
+
+De route is begrensd tot 60 per minuut, en `claim` heeft een eigen, duurzame limiet van 10 per minuut (`429 rate_limited`). De body is `{ "action": "claim" | "complete" | "fail", … }`, en elk antwoord is de gebruikelijke `{ ok, data }`-envelop.
+
+<Callout type="warning" title="Achter een schakelaar die uit staat bij levering">
+Publiceren hangt af van de instelling `uploads.packsEnabled` en antwoordt met **`503`** tot een beheerder het aanzet. De site schrijft de bytes echt weg (een worker-job bouwt het ondertekende pack uit de bestanden van de release), maar een claim neemt een versienummer blijvend in beslag, dus een beheerder zet het pas aan als de games-bucket en de ondertekeningssleutel zijn geconfigureerd en een proefpublicatie slaagt. Tot dan blijft de [pagina Game uploads](#je-packs-beheren) tonen wat er al staat.
+
+Bewust `503` in plaats van `404`: het endpoint bestaat, en een publicatietool hoort ‘nog niet’ te zeggen in plaats van ‘zo’n opdracht bestaat niet’.
+</Callout>
+
+## Drie acties, omdat een publicatie niet één aanvraag is
+
+`claim` neemt de versie, daarna uploadt de tool, en daarna sluit `complete` of `fail` het af. Samen zijn ze één transactie, uitgesmeerd over hoe lang een upload ook duurt, en de middelste stap is de trage — een archief uitpakken, elk bestand hashen, een manifest ondertekenen. Het versienummer moet **van ons** zijn voordat dat begint.
+
+<Params>
+  <Param name="claim">
+    Neemt `version` (tot 64 tekens), `fileCount`, `byteSize` en ofwel `repoName` (tot 64) ofwel een `assetId` om onder de naam van die asset te publiceren, en optioneel een `releaseId`. Geeft `{ id, contentId }` terug: de rij-id en de opgeloste content-id. De rij wordt als **in behandeling** aangemaakt en houdt de versie vanaf dat moment vast.
+  </Param>
+  <Param name="complete">
+    Neemt de rij-`id`, de definitieve `fileCount` en `byteSize`, een optionele `manifestSha` en een optionele stuklijst `contains` (maximaal 200 items; elke sleutel tot 200 tekens en elke waarde tot 64). Markeert het pack als gereed en antwoordt `{ id, status: "READY" }`.
+  </Param>
+  <Param name="fail">
+    Neemt de rij-`id` en een `error`-tekst. Sluit de claim af als mislukt (`error` is 1 tot 500 tekens) en antwoordt `{ id, status: "FAILED" }` — en de versie blijft verbruikt.
+  </Param>
+</Params>
+
+<Callout type="info" title="Een tool die halverwege de upload sterft, laat een rij in behandeling achter">
+Dat is de juiste uitkomst, geen lek. Het alternatief is dat versienummer aan de volgende poging geven terwijl de eerste er nog in uploadt — twee publicaties die hetzelfde werk doen, waarvan er één het weggooit, en de verliezer heeft de opslag al verbruikt.
+</Callout>
+
+## Wat een content-id is
+
+`<owner>/<repo>`, en het is een **padonderdeel in de client van de speler**: een pack wordt gekoppeld op `res://<mount_root>/<content_id>/<version>/`, en het manifest wordt opgehaald van `{base}/{content_id}/manifest.json`.
+
+Elk segment is maximaal 64 tekens van kleine letters, cijfers, `-` en `_` — en moet **gelijk zijn aan zijn eigen slug**, wat `_foo`, `foo_`, `a__b` en `__x__` uitsluit. Die doorstaan een eenvoudige tekensettest en worden vervolgens geweigerd door elke client die ze probeert te koppelen.
+
+<Callout type="info" title="Waarom het scheidingsteken een slash is en nooit een platgeslagen naam">
+`_` en `-` zijn zowel in een eigenaar als in een naam toegestaan, dus `alice_bob` is dubbelzinnig: het is `alice_bob` + `x` en ook `alice` + `bob_x`. Dat is niet alleen slordig, het is een beveiligingsfout — [gs-cloud](/learn/godot/addons/gs-cloud) beperkt de ondertekeningssleutel van een uitgever met een glob over de id, dus een sleutel met bereik `alice_*` zou mogen tekenen voor het lid dat `alice_bob` heet. Een `/` kan in geen van beide helften voorkomen, dus `alice/*` is exact.
+</Callout>
+
+Het eigenaarsegment `tmc` is gereserveerd voor eigen inhoud, en alleen medewerkers mogen erin publiceren.
+
+## De controles, in de volgorde waarin ze worden gesteld
+
+Vorm, dan eigendom, dan botsing, dan quotum. Iemand vertellen dat hij geen ruimte meer heeft voor een versienummer dat al bezet was, laat hem iets verwijderen wat niet hoefde.
+
+De weigering is de `code` in kleine letters op de foutenvelop (`version_taken`), met de status hieronder. `claim` en `complete` stellen dezelfde vragen.
+
+| Weigering | Status | Betekenis |
+| --- | :-: | --- |
+| `BAD_ID` | 400 | De id of de versie kan geen padonderdeel zijn. |
+| `NOT_YOUR_NAMESPACE` | 403 | Die `<owner>/<repo>` is van iemand anders. |
+| `VERSION_TAKEN` | 409 | Precies die versie is al gepubliceerd. |
+| `RETIRED` | 409 | Die id is achtergelaten na een hernoeming; de weigering noemt de nieuwe. |
+| `MOVING` | 409 | Een hernoeming van dat pack loopt nog; probeer het opnieuw als die klaar is. |
+| `RACE` | 409 | Een andere claim voor dezelfde versie was eerder. |
+| `TOO_MANY_FILES` | 413 | Boven `uploads.maxFilesPerVersion` voor jouw rol. |
+| `TOO_MANY_VERSIONS` | 413 | Boven `uploads.maxVersions` voor die content-id. |
+| `OUT_OF_SPACE` | 413 | Boven `uploads.maxBytesPerUser` voor jouw rol. |
+
+Rond de controles: `unavailable` (503) zolang publiceren uit staat, `bad_request` (400) als `repoName` noch `assetId` is opgegeven of de asset geen bruikbare naam heeft, `not_found` (404) voor een asset of publicatie die niet van jou is, `conflict` (409) als een andere asset van jou al onder die naam publiceert of als `complete` of `fail` een publicatie noemt die niet meer in behandeling is, en `under_review` (409) als de asset of release wordt vastgehouden voor beoordeling, wat bij `complete` ook een publicatie in behandeling laat mislukken.
+
+<Callout type="warning" title="Een versie wordt nooit opnieuw gepubliceerd">
+Niet ‘zou niet moeten’ — **kan niet**. Godot heeft geen API om een resource pack los te koppelen, dus elke versie krijgt een eigen pad en er wordt nooit iets vervangen. Een nummer hergebruiken zou betekenen dat op machines die de eerste al hebben gecachet twee verschillende sets bytes op één koppelpad antwoorden.
+</Callout>
+
+Twee details over de quota die je moet weten. `maxVersions` telt rijen in **elke toestand behalve verwijderd**, ook mislukte — een mislukte rij houdt haar versienummer nog vast, en haar niet tellen zou iemand door te falen versies laten aanmaken. `maxBytesPerUser` telt alleen **gereed**-rijen: een rij in behandeling heeft nog niets opgeslagen en een mislukte zal dat nooit doen, dus beide aanrekenen zou bytes factureren die niemand vasthoudt.
+
+Dezelfde limieten worden bij `complete` **opnieuw** gevraagd, omdat de getallen bij een claim een belofte zijn en die bij een complete zijn wat er werkelijk aankwam.
+
+## Je packs beheren
+
+**Account en dan Game uploads** toont één kaart per pack (content-id): de totale grootte en de drie nieuwste versies, met ‘View all’ voor de rest. De lijst is gepagineerd, met de nieuwste activiteit eerst. Dezelfde lijst verschijnt op het tabblad Releases van een asset en in het Content-paneel van een game, beperkt tot dat item.
+
+<Params>
+  <Param name="Verwijderen">
+    Eén versie, of alle versies van een pack. Alleen de eigenaar van de naamruimte en medewerkers mogen verwijderen: het zijn hun versienummers die verbruikt zijn, en toestemming om de asset te bewerken is geen toestemming om te verwijderen.
+  </Param>
+  <Param name="Hernoemen">
+    Wijzigt de id van het pack en bouwt elke versie opnieuw onder de nieuwe. Wie de asset mag bewerken, mag het pack hernoemen; een pack zonder asset (gepubliceerd via de CLI) kan alleen door de eigenaar worden hernoemd. Wat er verandert, hangt af van waar de naam vandaan komt: de reponaam van de asset, een naamoverschrijving per archief voor een mappack, of, voor een CLI-pack, alleen de id zelf.
+  </Param>
+</Params>
+
+<Callout type="warning" title="Een verwijderde versie houdt haar nummer">
+Verwijderen haalt de bestanden weg, niet de versie: de rij blijft als grafsteen staan, zodat `id@version` nooit aan andere bytes wordt gegeven. Dat nummer opnieuw publiceren wordt geweigerd met `VERSION_TAKEN`. Verwijderde versies tellen niet meer mee voor je opslag, `maxVersions` en het aantal packs, en een release-synchronisatie publiceert er niet achter je rug een opnieuw.
+</Callout>
+
+Het verwijderen zelf gaat in een wachtrij: de aanvraag markeert alleen de rijen en een worker verwijdert de bestanden daarna en wijst de `latest.json` van het pack opnieuw aan (of verwijdert die als er geen versie over is). Verwijderen en hernoemen worden geweigerd zolang een versie nog in behandeling is of een hernoeming van de packs van dezelfde asset loopt, omdat elk bestanden zou schrijven die de ander net heeft verwijderd.
+
+Een hernoeming verwijdert de bestanden van de oude id niet, en de oude id wordt buiten gebruik gesteld: de CLI die daarnaartoe publiceert, wordt geweigerd met `RETIRED` met vermelding van de nieuwe. Servers blijven de nieuwste versie van de oude id installeren tot ze naar de nieuwe naam worden verwezen.
+
+## Compressie
+
+Bestanden in een pack worden op inhoud geadresseerd en een jaar gecachet, en de comprimeerbare (modellen, JSON, scènes, scripts en resources) worden gzip-gecodeerd opgeslagen en geleverd met `Content-Encoding: gzip`. Je hoeft hier niets voor te doen en de client ziet dezelfde bytes. Browserbuilds van games worden op dezelfde manier met brotli behandeld.
+
+## Inloggegevens
+
+**CLI-inloggegevens**, uitgegeven via dezelfde apparaatautorisatie die de desktop-app gebruikt: het lid keurt benoemde inloggegevens goed in een echte browser en trekt ze in op dezelfde Account-pagina. `allowCli` is opt-in voor de hele app-API, en dit is de route die ervoor kiest.
+
+Gewone **apparaat**-inloggegevens worden ook geaccepteerd — zo bereikt het uploadformulier van de site dezelfde code. Er is bewust geen tweede publicatiepad: de naamruimtecontrole en alle quota staan op één plek, en een tweede ingang die ze oversloeg, zou beide vrijblijvend maken.
+
+<Callout type="info" title="Publiceren onder een asset">
+Geef `assetId` mee in plaats van `repoName` en het pack wordt onder de naam van die asset gepubliceerd — maar de asset moet **van jou** zijn. Zonder die controle zou een asset-id genoeg zijn om in de naamruimte van een ander te publiceren. Als de asset nog geen reponaam heeft, claimt de eerste publicatie er een die ervan is afgeleid en legt die vast; dat claimen voorkomt dat twee van je assets hun versies onder één koppelpad door elkaar halen.
+</Callout>
+
+<Related>
+- [gs-cloud](/learn/godot/addons/gs-cloud) — de client die koppelt wat hier wordt gepubliceerd
+- [Releases en bestanden](/learn/content/relations/releases) — inclusief het spiegelen van de releases van een repository
+- [App-authenticatie](/learn/api/app/auth) — de apparaatautorisatie die de inloggegevens uitgeeft
+</Related>

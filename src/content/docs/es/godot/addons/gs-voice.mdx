@@ -1,0 +1,100 @@
+---
+title: gs-voice
+description: "Chat de voz para Godot: captura de micrófono con pulsar para hablar o activación por voz, un códec intercambiable, un búfer de jitter por hablante y enrutamiento en el servidor a todos, a un equipo o a un radio."
+navTitle: gs-voice
+order: 200
+keywords:
+  - "voice"
+  - "voice chat"
+  - "VoIP"
+  - "microphone"
+  - "push to talk"
+  - "opus"
+  - "codec"
+  - "jitter buffer"
+  - "proximity chat"
+  - "mute"
+source:
+  - dev02:godot/gs-voice/README.md
+  - dev02:godot/gs-voice/CLAUDE.md
+  - dev02:godot/gs-voice/docs/design.md
+---
+
+`gs-voice` es chat de voz: captura, un códec intercambiable, un búfer de jitter por hablante y enrutamiento decidido en el servidor.
+
+Requiere `gs-core`. Funciona con [`gs-moderation`](/learn/godot/addons/gs-moderation) y [`gs-server`](/learn/godot/addons/gs-server) sin importar ninguno.
+
+| | |
+| --- | --- |
+| **Captura** | Pulsar para hablar, o activación por voz con histéresis y cola para que no se corten las palabras. |
+| **Códecs** | `pcm16` (exacto) y `adpcm` (la cuarta parte del ancho de banda). Registra el tuyo y nada más cambia. |
+| **Red** | Una cabecera de doce bytes con el id de peer del hablante de 32 bits completos, secuencia, longitud de trama, canal y códec. Cada campo se comprueba contra sus límites, porque un paquete de voz llega antes de que su emisor haya hecho nada de fiar. |
+| **Reproducción** | Un búfer de jitter por hablante que reordena, descarta duplicados, limita su propio crecimiento y atenúa una trama perdida en lugar de cortar al silencio. |
+| **Enrutamiento** | Todos, equipo, proximidad o un filtro que escribas tú. Se decide en el servidor. |
+| **Silenciado** | El silencio de un moderador se aplica en el servidor. La lista de silenciados propia de un jugador se aplica en su máquina. Son funciones distintas y eso importa. |
+
+## Tres cosas que conviene saber antes
+
+**Nada abre un micrófono por sí solo.** Ni al estar listo, ni porque una opción de configuración fuera true en un valor exportado. `start_capture()` es una llamada explícita que haces después de que el jugador haya aceptado, y devuelve un fallo que puedes mostrar en pantalla.
+
+**Los dispositivos están detrás de una interfaz, y por eso existe una batería de pruebas.** `GSVoiceSource` y `GSVoiceSink` tienen una implementación real y una de búfer, así que la batería escribe muestras por un extremo y lee audio por el otro sin ningún dispositivo de audio en el proceso: la puerta, el códec, el paquete, el enrutador y el búfer de jitter ejecutan el mismo código que ejecuta un jugador.
+
+**Ambos extremos deben acordar el formato.** Frecuencia de muestreo, longitud de trama y códec. `GSVoiceConfig.format_fingerprint()` es un único número que intercambiar en el handshake, porque una discrepancia no es un error: es ruido, o voz a la velocidad equivocada.
+
+## El interruptor del servidor y el canal del juego
+
+`sv_voice_enable` desactiva la voz en el enrutador, que entonces no retransmite nada (en silencio, y contabilizado), y `sv_voice_mode` impone un canal sobre el del juego. Regístralos con `GSVoiceRouter.bind_cvars(add, FLAG_REPLICATED)` en el enrutador autoritativo; los clientes llaman a `GSVoiceManager.follow_cvars(link)` y solo ocultan su tecla, porque quien lo hace cumplir es el servidor. Si el shell aún no ha publicado su enlace, `follow_cvars(null)` lo espera.
+
+**Cada paquete se retransmite por el `default_channel` del enrutador, nunca por el que escribió el cliente.** Ese campo llegó a no leerse nunca, así que todo juego que elegía voz de equipo o de proximidad retransmitía a todos. `honour_packet_channel` vuelve a optar por el campo del paquete.
+
+## Proximidad, mordaza y silencio
+
+La voz de proximidad es una ganancia que el servidor calcula por oyente y que viaja en el byte de flags del paquete (la versión sigue siendo 2); un paquete más allá del radio no se envía en absoluto, y el enrutador restablece cualquier bit de ganancia que un cliente haya escrito. Los cvars son `sv_voice_proximity_range`, `_min`, `_falloff`, `_occlusion`, `_occlusion_gain`, `_team_bypass` y `_global_bypass`. La oclusión permanece desactivada hasta que el juego asigna `occlusion_fn` y activa el cvar. `GSVoiceProximity` contiene las curvas de atenuación y un oclusor por raycast.
+
+`GSVoiceLookMute` permite a un jugador mirar a un hablante: un toque en `voice_gag` lo amordaza, un doble toque en `voice_mute` lo silencia. Ambos se pueden reasignar y son **locales a la máquina de ese jugador**, separados de `local_mutes` para que un `sm` del chat y un silencio por mirada no se deshagan entre sí. El servidor solo dice si están permitidos: `sv_voice_gag_allowed`, `sv_voice_mute_allowed` y `sv_voice_gag_default`.
+
+## El micrófono se abre en la primera pulsación
+
+`GSVoiceManager.update_talk(held)` abre el micrófono en la primera pulsación de la tecla de hablar (`TALK_ACTION`, `gs_voice_talk`, V por defecto). Esa pulsación es el consentimiento del jugador, y es el gesto de usuario que un navegador exige antes de conceder un micrófono. Una compilación con voz en navegador necesita `audio/driver/enable_input` activado en el proyecto, y para un juego entregado lo que cuenta es el ajuste del shell del cliente. La reproducción posicional necesita `speaker_position_fn`; sin ella las voces son planas en lugar de quedarse en el origen.
+
+## Dónde se conecta un juego
+
+| Para cambiar | Dónde |
+| --- | --- |
+| Adónde van los bytes | `GSVoiceManager.send_fn`, `GSVoiceRouter.send_fn` |
+| De dónde viene el audio | Subclase de `GSVoiceSource` |
+| Adónde va el audio | Subclase de `GSVoiceSink`, o `GSVoiceManager.sink_factory` |
+| El códec | Subclase de `GSVoiceCodec` más `GSVoiceCodec.register` |
+| Quién oye a quién | `GSVoiceRouter.team_fn` / `position_fn` / `listener_filter` |
+| Si un oyente dentro del radio puede oír de verdad (una pared, una puerta cerrada) | `GSVoiceRouter.can_hear_fn(listener, speaker, listener_at, speaker_at)`, que solo se pregunta para oyentes que ya están dentro del radio |
+| Quién puede ser oído en absoluto | Cualquier cosa con `is_voice_muted(peer)` registrada como `gs_mute_source` |
+| Sensación y ancho de banda | `GSVoiceConfig` |
+
+<Params>
+  <Param name="Subclase de GSVoiceCodec">
+    `id()`, `encode()`, `decode()`, `bytes_for()`, `is_stateful()`, `reset()`, `duplicate_codec()`. Después `GSVoiceCodec.register(...)`. **Este es el punto de unión donde encaja una GDExtension de Opus**: Godot no expone ningún codificador Opus a GDScript, y los dos códecs incluidos son lo que el lenguaje puede hacer.
+  </Param>
+  <Param name="Subclase de GSVoiceSource / GSVoiceSink">
+    `start`, `stop`, `has_frame` / `can_accept`, `read_frame` / `write_frame`, `is_running`, `describe`.
+  </Param>
+  <Param name="Señales">
+    `talking_changed`, `speaker_changed`, `frame_sent`, `speech_relayed`, `speech_refused`, `capture_failed`. Eso más `input_level()` es lo que necesita un HUD de voz; dibujarlo es cosa de tu juego o de [`gs-ui`](/learn/godot/addons/gs-ui).
+  </Param>
+</Params>
+
+## Lo que deliberadamente no está
+
+- **Opus.** La interfaz de códec existe para que se pueda insertar una GDExtension.
+- **Cancelación de eco y supresión de ruido.** Ambas son procesamiento de señal de verdad y deben ir en una GDExtension. Pulsar para hablar es la razón por la que esto se puede usar sin ellas.
+- **Una interfaz de voz.**
+- **Un transporte.** `send_fn` recibe bytes, igual que en [`gs-net`](/learn/godot/addons/gs-net).
+- **Prueba de que el micrófono funciona.** La capa de dispositivo necesita un dispositivo de audio, así que la batería headless no puede cubrirla y lo dice en lugar de dejar que lo descubras.
+
+<Callout type="warning" title="`AudioServer` informa de una tarjeta de sonido que funciona cuando no hay ninguna">
+En una ejecución headless, `get_mix_rate()` es 44100, `get_input_device_list()` es `["Default"]` y `get_output_latency()` es 0.0. Solo `get_driver_name()` dice `"Dummy"`. Una comprobación de capacidad basada en cualquiera de los otros pasa en una máquina sin audio alguno, y el síntoma es una captura que devuelve silencio para siempre sin que nada informe de un problema.
+</Callout>
+
+<Related>
+- [`gs-moderation`](/learn/godot/addons/gs-moderation): el silencio que sobrevive a una reconexión
+- [`gs-server`](/learn/godot/addons/gs-server)
+</Related>

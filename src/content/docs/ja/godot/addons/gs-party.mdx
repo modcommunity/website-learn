@@ -1,0 +1,116 @@
+---
+title: "gs-party"
+description: "TMC ウェブサイトのパーティー機能を両端から扱います。準備ラウンドに従ってサーバーへ向かうプレイヤー側クライアント、ゲームサーバーの追跡、そして予約を本当に守る予約済みサーバーです。"
+navTitle: "gs-party"
+order: 194
+badge: new
+keywords:
+  - "party"
+  - "parties"
+  - "group"
+  - "ready round"
+  - "ready check"
+  - "join together"
+  - "reservation"
+  - "booking"
+  - "private server"
+  - "seat hold"
+source:
+  - dev02:godot/gs-party/README.md
+  - dev02:godot/gs-party/CLAUDE.md
+  - dev02:godot/gs-party/docs/design.md
+  - dev02:godot/gs-party/docs/history.md
+  - dev02:godot/gs-party/docs/backbone-contract.md
+  - ../website-city/docs/api/app-social.md
+  - ../website-city/docs/api/integration-api.md
+---
+
+ウェブサイトには招待、準備ラウンド、オーナー条件付きの予約を備えた完全な[パーティー機能](/learn/parties)がありますが、このアドオンまでどの `gs-*` アドオンも一切扱っていませんでした。`gs-party` はその両半分、**プレイヤー**のクライアントと、**ゲームサーバー**の追跡・予約の適用です。
+
+`gs-core` が必要です。gs-auth のクライアントと gs-server の入場確認はダックタイピングで利用し、名指ししません。
+
+```gdscript
+var party := GSPartyClient.new()
+var app := GSPartyBackendApp.new()
+app.client = auth          # gs-auth's GSAuthClient: it holds the token and refreshes it
+party.backend = app
+party.user_id = auth.identity().uid.trim_prefix("backbone:")
+party.connect_fn = func(url: String, _info: Dictionary) -> GSResult:
+    return await game.connect_to(url)
+add_child(party)
+
+party.member_joined.connect(func(m): hud.toast("%s joined" % m.display_name))
+```
+
+## パーティーはウェブサイトのもの
+
+すべてのクライアントとサーバーは**スナップショット**を持ち、直近のポーリング時点までしか新しくありません。ここではスナップショットを編集して何かを決めることはありません。変更はすべて `GSPartyBackend` に依頼し、答えは新しいスナップショットです。ゲームはどちらか分からないまま 2 つのバックエンドの一方を持ちます。
+
+| | |
+| --- | --- |
+| `GSPartyBackendApp` | ウェブサイト本体。サインイン中のプレイヤーとして[アプリのパーティールート](/learn/api/app/social)を使う。 |
+| `GSPartyBackendLocal` | ウェブサイトのルールを `GSPartyLocalHub` 上でプロセス内実行する。LAN、オフラインビルド、テストスイート向け。 |
+
+拒否は、どちらのバックエンドでも `GSError.detail` に**ウェブサイト自身の i18n キー**（`party.join.deny.full`、`party.reserve.deny.window`）を持ちます。キーは推測ではなくサイトのロケールファイルで確認しました。最初の草稿は、サイトが `needInvite` と呼ぶ箇所を `party.join.deny.private` と推測していました。サイトは 9 言語に翻訳し、[gs-locale](/learn/godot/addons/gs-locale) はプレイヤーの言語で表示できます。
+
+## 構成要素
+
+<Params>
+  <Param name="GSPartyClient">
+    プレイヤー側ノードです。パーティーをポーリングし（ロビーでは 22.5 秒、準備ラウンド中は 1.5 秒。サイトは何もプッシュしません）、サイトの 150 秒の失効に対して 45 秒ごとにハートビートを送り、各スナップショットの差分を `joined_party`、`left_party`、`member_joined`、`member_left`、`role_changed`、`stage_changed`、`ready_changed` にします。準備ラウンドが始まると `connect_requested` を発行し、`connect_fn` を呼び、到着を報告します。操作は `create`、`join`、`leave`、`kick`、`invite`、`start`、`set_ready`、`reserve` です。
+  </Param>
+  <Param name="GSPartyServer">
+    ゲームサーバー側ノードで、サイトが以前から提供している[統合ルート](/learn/api/integration/parties)を使います。`claim(uid, party_id)` は何かを追跡する前にプレイヤーがそのパーティーの名簿にいるか確認するので、所属していないパーティーを申告しても何も起きません。15 秒ごとに完全な名簿、正確な参加と退出、順位付きのラウンド結果を送ります。`party_of(uid)` と `groups(uids)` は、パーティーを分けないようにするチームバランサー向けです。
+  </Param>
+  <Param name="GSPartyReservations">
+    予約のサーバー側です。ウェブサイトから（`use_backbone(client)`、30 秒ごとに `GET /party/reservation` をポーリング）、ローカルハブから（`use_hub`）、またはオーナーがコンソールから（`book`）予約を知り、[gs-server](/learn/godot/addons/gs-server) が参加のたびに尋ねる入場の問いに答えます。
+  </Param>
+  <Param name="GSPartyReservePolicy">
+    オーナーの予約条件で、サイトの `ServerReservationOffer` を 1 行ずつ移植したものです。時刻は UTC（時間帯は深夜をまたげます）、最大時間は拒否せず切り詰め、空のときのみ、クールダウン、公開か非公開か。
+  </Param>
+</Params>
+
+## 予約済みサーバーは約束を守る
+
+以前は**非公開**予約はウェブサイト上の約束にすぎず、ゲームサーバーには何も伝わらないため、アドレスを知る誰もが入れました。今は次のとおりです。
+
+- **非公開**予約はパーティーだけを入れ、`bypass_fn` が通す人（通常は管理者）以外は入れません。
+- **公開**予約はサーバーを開けたままにしますが、**まだ到着していないメンバー全員の席を** `seat_hold_sec`（既定 3 分）の間**確保します**。そうしないと、サーバーを予約した 8 人の友達が、マップ読み込み中に接続した誰かに席を奪われます。
+- メンバーは `backbone:<userId>` で識別し、**表示名では決して識別しません**。そうしないと見知らぬ人がホストを名乗って入れます。予約ルートがメンバーを匿名化せずに送るのはこのためです。
+
+## 一緒にサーバーに参加する
+
+パーティーの**準備ラウンド**が移動の仕組みです。ホストがサーバーを選び、全員に接続先が伝えられ、全員の準備ができるか、しきい値を満たしてカウントダウンが終わるとラウンドが始まります。`connect_requested` は**ラウンドごとに 1 回**発火します。ロビーに戻るとリセットされ、同じサーバーでの 2 回目のラウンドにも改めて従います。[パーティーの参加の仕方](/learn/parties/joining)を参照してください。
+
+パーティーチャットは [gs-chat](/learn/godot/addons/gs-chat) のグループチャンネルです。`GSChatChannel.group(&"party", "Party")` を使い、ルーターの `group_fn` が `GSPartyServer.party_of(uid)` を返します。gs-party は UI を描かず、チャットや音声の中継もしません。
+
+<Callout type="warning" title="予約は誰の BAN も置き換えない">
+`GSPartyReservations` は `gs_ban_source` として登録します。これは [gs-moderation](/learn/godot/addons/gs-moderation) と gs-server-security がすでに共有する接点です。**登録前に以前の保持者を取得し**、そこにも問い合わせるので、BAN されたメンバーは予約サーバーでも BAN のままです。終了時には接点を返します。登録後に取得するとノードが自分自身を見つけ、入場のたびにスタックが尽きるまで再帰します。
+</Callout>
+
+<Callout type="warning" title="障害時も予約は維持">
+`sync()` が失敗しても予約は有効のままです。そうしないと、サイトが不調になるたびに非公開サーバーが開いてしまいます。
+</Callout>
+
+<Callout type="warning" title="接続アドレスはスナップショットにない">
+パーティーのスナップショット（`party/mine`、`party/{id}`）にはアドレスがなく、参加済みメンバー向けの `GET party/{id}/ready` だけが持ちます。スナップショットだけからアドレスを読むクライアントは、実サイトの準備ラウンドに一度も従いませんでした。`GSPartyClient.refresh()` は今では、`READY` のスナップショットにアドレスがなければ ready ビューを尋ねます。
+</Callout>
+
+<Callout type="info" title="キックがキックと分かる理由">
+プレイヤーがどのパーティーにも属さなくなると `party/mine` は `null` を返し、理由は分かりません。そこで `refresh()` は以前のパーティーを 1 回取得し、自分の行（`KICKED`、`BANNED`、`LEFT`）を読みます。サイトはまさにこのために、応答に呼び出し元の行を残しています。
+</Callout>
+
+<Callout type="info" title="パーティー ID は文字列">
+パーティー ID は 10 進の**文字列**です。JSON は 2^53 を超える数値を丸め、丸めた ID は他人のパーティーを指します。
+</Callout>
+
+両半分が使うウェブサイトのルートはサイトの main ブランチにマージ済みです。特定のサイトがデプロイ済みかは運営者が知ることです。ルートのないサイトに対しては、アプリバックエンドは各呼び出しを、その旨を述べるメッセージで失敗させます。
+
+<Related>
+- [パーティー](/learn/parties)
+- [ゲームへの組み込み](/learn/parties/integration)
+- [統合 API：パーティー](/learn/api/integration/parties)
+- [アプリ API：フレンド、プレゼンス、パーティー](/learn/api/app/social)
+- [`gs-friends`](/learn/godot/addons/gs-friends)
+- [`gs-matchmaking`](/learn/godot/addons/gs-matchmaking)
+</Related>

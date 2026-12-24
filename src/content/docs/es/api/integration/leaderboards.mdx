@@ -1,0 +1,185 @@
+---
+title: "Clasificaciones"
+description: "Declarar las tablas propias del juego, registrar entradas en ellas y leer una página para un HUD en el cliente, y por qué una tabla es una clave y un ámbito en vez de un conjunto fijo de columnas."
+order: 30
+keywords:
+  - "ranking"
+  - "highscore"
+  - "high score"
+  - "scoreboard"
+  - "records"
+  - "timer"
+  - "surf"
+  - "bhop"
+source:
+  - docs/api/integration-api.md
+  - src/app/api/integration/v1/leaderboard
+---
+
+Aquí una clasificación es **la del propio juego**, no la nuestra: la declaras, registras sus entradas y nosotros la guardamos y la ordenamos. Los récords de mapa de un cronómetro de surf, los mejores fraggers de un deathmatch, los tiempos por vuelta de un juego de carreras.
+
+Nada en ningún cuerpo nombra una app o un servidor. **El token decide qué tablas son**: una credencial con ámbito distinto de una app o uno de sus servidores se rechaza, porque «clasificaciones de un artículo» no existe y una superficie más amplia es una superficie más amplia.
+
+Declarar y registrar aceptan `POST` y `PUT` por igual; leer es solo `GET`, y un verbo equivocado es un `405` con cabecera `Allow`. Una credencial no ligada a una app ni a uno de sus servidores es un `400`, y una cuya app o servidor se haya borrado es un `404`.
+
+## Declarar una tabla
+
+<Endpoint method="POST" path="/api/integration/v1/leaderboard/define" auth="Integration" scope="LEADERBOARD_WRITE">
+Declarar las tablas del juego. Idempotente: envía la tabla entera al arrancar y solo se mueven las que cambien.
+</Endpoint>
+
+```json
+{
+  "boards": [
+    {
+      "key": "fastest",
+      "scope": { "map": "surf_beginner", "track": "0", "style": "normal" },
+      "name": "Fastest time",
+      "kind": "TIME",
+      "decimals": 3,
+      "unit": ""
+    }
+  ],
+  "ts": 1735689600,
+  "nonce": "…"
+}
+```
+
+```json
+{ "ok": true, "created": 1, "updated": 0 }
+```
+
+`boards` contiene de 1 a 25 entradas. Por tabla, `key` y cada nombre y valor de ámbito son identificadores de 64 caracteres como máximo (letras, dígitos, punto, guion bajo, dos puntos, guion, empezando por letra o dígito), `name` de 1 a 120 caracteres, `description` 500 como máximo, `decimals` de 0 a 6 (por defecto 3), `unit` 16 caracteres como máximo, `kind` es `TIME` por defecto y `visible` `true`. Una tabla que la llamada rechace aparece como texto en `refused` y el resto se aplica igualmente; `refused` se omite cuando está vacío.
+
+### Una tabla es una clave **y** un ámbito
+
+El ámbito es un **mapa**, no un conjunto fijo de columnas. Un cronómetro de surf distingue por mapa, pista y estilo; un deathmatch por mapa y modo; un juego 2D por nada. Unas columnas fijas harían que cada consumidor cargase un campo `track` que la mayoría deja a cero, y que un juego con una cuarta dimensión no tuviera dónde ponerla.
+
+Como máximo **ocho dimensiones**, todas identificadores.
+
+<Callout type="warning" title="El ámbito se canonicaliza en el servidor y se ordena">
+El orden de las claves de un objeto JSON no es un contrato, así que `{map, style}` y `{style, map}` serían si no dos tablas con la mitad de las entradas cada una, sin nada en ningún sitio que lo diga.
+
+También significa que quien llama no puede direccionar una tabla falsificando su clave.
+</Callout>
+
+### `kind` solo trata del orden
+
+Hay cuatro, porque el orden es lo único que cambia:
+
+| Tipo | Orden |
+| --- | --- |
+| `TIME` | Menor es mejor |
+| `PENALTY` | Menor es mejor |
+| `SCORE` | Mayor es mejor |
+| `POINTS` | Mayor es mejor |
+
+### Topes
+
+**25 tablas por petición, 2000 por propietario.** Pasado el segundo, `define` rechaza y lo dice en `refused[]` en lugar de crecer.
+
+Ese tope existe por un fallo concreto: un informador que distingue una tabla por *id de jugador* crea una tabla por jugador, y cada petición individual que lo hace parece perfectamente razonable.
+
+## Registrar entradas
+
+<Endpoint method="POST" path="/api/integration/v1/leaderboard/submit" auth="Integration" scope="LEADERBOARD_WRITE">
+Registrar hasta cincuenta entradas: veinte jugadores que terminan una ronda serían si no veinte POST a un mismo endpoint.
+</Endpoint>
+
+```json
+{
+  "entries": [
+    {
+      "board": "fastest",
+      "scope": { "map": "surf_beginner", "track": "0", "style": "normal" },
+      "player": "srv-scoped-pseudonym",
+      "name": "Christian",
+      "value": 42.517,
+      "setAt": 1735689600,
+      "meta": { "splits": { "1": 12.4 }, "jumps": 212, "sync": 0.91 }
+    }
+  ],
+  "overwrite": false,
+  "ts": 1735689600,
+  "nonce": "…"
+}
+```
+
+```json
+{ "ok": true, "accepted": 3, "improved": 1, "unchanged": 2 }
+```
+
+Por entrada, `player` es la clave propia del servidor (hasta 64 caracteres de letras, dígitos, punto, guion bajo, dos puntos y guion), `name` de 1 a 64 caracteres, `value` un número finito de magnitud no mayor que 10^12, y `setAt` una hora opcional en segundos Unix. Una entrada que no puede registrarse (una tabla no declarada, un valor que no tiene sentido para el tipo de la tabla) aparece en `refused` y el resto del lote se aplica igualmente.
+
+**Solo se escribe una mejora**, salvo que se ponga `overwrite`. «Conservar lo mejor» es lo que significa una clasificación, y un informador que enviase cada intento reemplazaría el récord con el fallo más reciente. `overwrite` es para una tabla cuyo valor es un total acumulado — puntos, tiempo de juego —, donde la cifra más nueva *es* la correcta.
+
+Un resultado que no supera la mejor marca del jugador se **acepta y se cuenta en `unchanged`**, no se rechaza. La mayoría de resultados son peores que la mejor marca, y un informador que los envía se comporta correctamente.
+
+<Callout type="warning" title="La tabla ya debe existir">
+Una entrada de una desconocida se rechaza en vez de crearla. Una tabla nacida de un envío no tiene nombre, ni orden, ni unidades: se muestra como una lista de números sin etiqueta, ordenada al revés, y nadie puede saber si es cosa del juego o nuestra.
+</Callout>
+
+`meta` está limitado a **2 KB una vez serializado**, porque el tamaño de un objeto anidado no es su número de claves. Omitirlo deja lo que hubiera; enviar un `null` explícito lo borra.
+
+Una tabla guarda **10 000 entradas** y poda la **peor**, no la más antigua: una clasificación es un ranking, y podar por antigüedad acaba borrando el propio récord.
+
+<Callout type="info" title="Una tabla TIME rechaza un valor negativo">
+Ordena de menor a mayor, así que −1 queda por encima de cualquier carrera real y nunca puede superarse: un envío mal formado ocupa la cima de la tabla para siempre.
+
+Las tablas `SCORE` y `PENALTY` guardan legítimamente valores negativos, y por eso esto depende de la tabla y no del campo.
+</Callout>
+
+## `player` nunca es una cuenta del sitio
+
+Es lo que el servidor que informa use para decir «este jugador en este servidor». El núcleo de play entrega a un servidor un **id seudónimo por ámbito** precisamente para que los operadores no puedan correlacionar a sus jugadores entre servidores, y una clasificación que guardase un id global desharía eso en cada juego que la adopte. Consulta [Avatares](/learn/api/integration/avatars#la-clave-del-jugador) para ver cómo se deriva esa clave.
+
+A propósito **no hay ningún campo para vincular una puntuación con una cuenta del sitio**. Un servidor que afirma «este jugador es ese miembro» puede poner el nombre de cualquiera en la puntuación de cualquiera; la única forma sólida es que el *jugador* demuestre el vínculo. Hasta que eso funcione de principio a fin, estas tablas son seudónimas y un nombre visible es un nombre visible.
+
+## Leer una tabla
+
+<Endpoint method="GET" path="/api/integration/v1/leaderboard/board" auth="Integration" scope="LEADERBOARD_READ">
+Una página de una tabla propia de la credencial, para un HUD en el cliente.
+</Endpoint>
+
+```
+GET /api/integration/v1/leaderboard/board
+      ?board=fastest
+      &scope=map%3Dsurf_beginner%3Bstyle%3Dnormal%3Btrack%3D0
+      &offset=0&limit=25
+      &player=srv-scoped-pseudonym
+```
+
+`scope` es la cadena canónica `k=v;k=v`, porque una cadena de consulta no puede llevar un objeto, y aun así se reordena en el servidor, de modo que quien escriba los segmentos en otro orden llega igualmente a la tabla que quería.
+
+`board` es obligatorio, `scope` es por defecto la tabla sin dimensiones, `offset` de 0 a 100 000 (por defecto 0) y `limit` de 1 a 100 (por defecto 25). `player` es opcional y, cuando tiene una entrada, rellena `self`; si no, `self` es `null`. Una tabla nunca declarada es un `404` con `No such leaderboard.`
+
+```json
+{
+  "ok": true,
+  "board": {
+    "key": "fastest",
+    "scope": "map=surf_beginner;style=normal;track=0",
+    "name": "Fastest time",
+    "kind": "TIME",
+    "decimals": 3,
+    "unit": "",
+    "entries": 412
+  },
+  "rows": [
+    { "rank": 1, "player": "…", "name": "…", "value": 38.204, "setAt": 1735689600, "meta": null }
+  ],
+  "self": { "rank": 37, "player": "…", "name": "…", "value": 42.517, "setAt": 1735689600, "meta": {} }
+}
+```
+
+**Los puestos se derivan del orden, no se guardan.** Un puesto guardado queda mal en cuanto otro puntúa, y mantenerlo correcto exige reescribir cada fila en cada envío. `self.rank` es el recuento de entradas *estrictamente* mejores más uno, así que un empate se comparte en vez de bajar a alguien.
+
+<Callout type="warning" title="Informa con honestidad">
+Todo lo registrado aquí va a clasificaciones públicas, así que un informador que mienta está manipulando la plataforma. El mismo límite de confianza, y las mismas consecuencias, que [informar de las estadísticas propias de un servidor](/learn/servers/reporting).
+</Callout>
+
+<Related>
+- [Estadísticas](/learn/api/integration/stats): una estadística es el hecho; una tabla es una vista de él
+- [API de integración](/learn/api/integration)
+- [Límites de peticiones](/learn/api/rate-limits#integraciones)
+</Related>

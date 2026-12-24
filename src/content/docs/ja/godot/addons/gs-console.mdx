@@ -1,0 +1,86 @@
+---
+title: "gs-console"
+description: "プレイヤー用コンソール。物理キー、1 行、履歴、補完、上限付きスクロールバックを持ち、コマンドシステムではなくコマンドソースを使うので、サーバーのコンソールはダックタイピングでソースになります。"
+navTitle: "gs-console"
+order: 440
+badge: new
+keywords:
+  - "console"
+  - "developer console"
+  - "commands"
+  - "rcon"
+  - "scrollback"
+  - "completion"
+  - "keybind"
+source:
+  - dev02:godot/gs-console/README.md
+---
+
+`gs-console` はプレイヤーがキーで開くコンソールです。行編集、履歴、補完、スクロールバック、描画を担い、コマンドシステムでは**ありません**。[gs-server](/learn/godot/addons/gs-server) には既に（コマンド、cvar、権限、エイリアス、設定実行、引数補完）があり、2 つ目は同じものの複製になり、gs-server のものを名指しすればハード依存になります。
+
+`gs-core` が必要です。ダックタイピングで橋渡しする gs-server と、gs-ui は不要です。
+
+## 行はソースが実行する
+
+ソースは順に問われ、最初に名前を引き受けたものが処理します。そのためローカルの `quit` は専用サーバーではなくクライアントを終了します。
+
+| | |
+| --- | --- |
+| `GSConsoleLocal` | プレイヤーの機械に属するもの：音量、バインド、スクリーンショット、`quit`。プロセスにサーバーがなくても動く。 |
+| `GSConsoleBridge` | `execute` を持つものを何でもラップし（`complete` があれば使う）、アドオンが型名を書かずにサーバーのコンソールをソースにする。 |
+| `GSConsoleRemote` | 行を回線に載せる `send_fn`。RCON やチャットコマンド用。 |
+
+`GSConsoleKit` は `GSConsoleLocal` に用意済みのコマンド群を載せます。API レベル 3 からはプレイヤー自身のブロックリスト `sm` を含みます。`sm` は参加者を一覧し、`sm <number|name|#userid>` はそのプレイヤーのチャットと音声をこのクライアントだけでミュート／解除します。チャット欄の `!sm` と同じリストで、ビルドに [gs-chat](/learn/godot/addons/gs-chat) がない場合 `GSConsoleKit.add_self_mute(local)` は何も追加せず false を返します。
+
+## 使い方
+
+```gdscript
+var console := GSConsoleController.new()
+add_child(console)
+console.setup()
+
+var local := GSConsoleLocal.new()
+local.add_command(&"quit", "Quit", func(_a): get_tree().quit())
+local.bind_setting(&"sensitivity", settings)      # duck-typed; one copy of the value
+console.add_source(local)
+console.add_source(GSConsoleBridge.wrap(server.console))   # when there is a server
+
+var panel := GSConsolePanel.new()
+panel.controller = console
+canvas_layer.add_child(panel)
+```
+
+そしてコンソールを持つどのゲームも忘れる 1 行：
+
+```gdscript
+if panel.has_keyboard_focus():
+    return      # otherwise typing `noclip` walks the player forward
+```
+
+## 自明でない 3 つの点
+
+<Params>
+  <Param name="キーは文字ではなく位置で割り当てられる">
+    コンソールキーは Escape の下のキーで、英国配列では `` ` ``、ドイツ配列では `^`、フランス配列では `²` を出します。文字でバインドすると欧州の大部分でコンソールを開けず、手がかりは何も起きないことだけです。`open_physical_key` は物理キーコードで、`open_action` が先に評価されるのでリバインドできます。
+  </Param>
+  <Param name="スクロールバックはリングバッファー">
+    上限のないコンソールバッファは、もっともらしい名前のメモリリークです。tick ごとに 1 行ログを出す専用サーバーは半日で埋め、プロセスが膨らむ理由を調べるために開くのがコンソールです。
+  </Param>
+  <Param name="コンソールに入力したパスワードは公開されたも同然">
+    それはスクロールバック、次の上矢印で画面に戻る履歴、サーバーが起動しない理由を尋ねて投稿されるスクリーンショットに残ります。`GSConsoleLine.redact` はコマンド名を残し、残りを**固定**数のアスタリスクに置き換えます。パスワードの長さも情報だからです。`;` で区切られた各文を、先頭の語または転送プレフィックスの次の語で調べるので、`say hi; rcon_password x` や `rcon rcon_password x` も検出します（パスワードに触れるだけのチャットはそのまま）。履歴には秘密を除いた行が残ります。
+  </Param>
+</Params>
+
+## コントローラーは何も描かない
+
+`GSConsoleController` は `Control` を持たない `Node` で、`GSConsolePanel` はその内容を描く `Control` です。これによりヘッドレスのスイートが可能になります。
+
+<Callout type="warning" title="パネルはあえて gs-ui を使わない">
+コンソールは UI が壊れたときにも動かなければなりません。用途の半分は画面スタックが詰まる理由やマウスモードの誤りを調べることで、デバッグ対象の上に作ったコンソールは必要な瞬間に壊れています。
+</Callout>
+
+<Related>
+- [gs-server](/learn/godot/addons/gs-server) — 橋渡し先のコマンドシステム
+- [gs-settings](/learn/godot/addons/gs-settings) — `bind_setting` がバインドする対象
+- [gs-ui](/learn/godot/addons/gs-ui) — あえて使っていないもの
+</Related>

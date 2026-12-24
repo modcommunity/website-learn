@@ -1,0 +1,186 @@
+---
+title: 身份验证
+description: 三种令牌命名空间、bearer 与签名断言的区别，以及如何在从不发送密钥的情况下对请求签名。
+order: 10
+keywords:
+  - "api key"
+  - "token"
+  - "bearer"
+  - "hmac"
+  - "signature"
+  - "oauth"
+  - "secret"
+  - "credentials"
+source:
+  - docs/api/public-content-api.md
+  - docs/api/integration-api.md
+---
+
+## 三种命名空间
+
+| 前缀 | 接口 | 代表 |
+| --- | --- | --- |
+| `tmc_` | [公开内容 API](/learn/api/content) | 用脚本管理自己内容的会员 |
+| `tmci_` | [集成 API](/learn/api/integration) | 就某一个条目上报的程序 |
+| — | [App API](/learn/api/app) | 代表会员行事的官方客户端 |
+
+这些前缀是**有意**区分的，使凭据永远无法出示给错误的接口：发送到集成 API 的内容密钥
+会在任何查找之前就因前缀被拒绝。
+
+## 创建内容密钥
+
+进入 **Dashboard → API keys**（`/dashboard/api-keys`），填写表单并点击 **Create key**。
+
+![Create a new key 表单](/learn/img/api/api-key-form.webp)
+
+| 字段 | 填写内容 |
+| --- | --- |
+| **Name** | 用于区分各个密钥的标签 |
+| **Authentication** | Bearer 令牌或签名断言，两者见下文 |
+| **Scope** | **User (all my content)** 或 **Single content item** |
+| **Rate limit (per hour)** | 初始为 3000 |
+| **Read**、**Write**、**Delete** | 密钥可做的操作。初始只勾选 Read |
+| **Expiration** | 可选 |
+| **IP whitelist** | 可选，每行一个地址或用逗号分隔。留空表示允许任何地址 |
+
+你的密钥列在表单下方，每个都带有 **Regenerate** 和 **Delete**，审计日志会记录发出的请求。
+密钥无权执行的请求返回 `403`，已吊销的密钥返回 `401`。
+
+![Your keys 中用量计数下方的一个已吊销密钥](/learn/img/api/api-key-list.webp)
+
+内容密钥在集成 API 上无效，会返回 `401`。
+
+## Bearer 令牌
+
+默认方式，现有的每个密钥都使用它。
+
+```
+Authorization: Bearer tmc_xxxxxxxxxxxxxxxxxxxxxxxx
+```
+
+内容 API 也接受不带 `Bearer ` 前缀的裸令牌。集成 API 另外接受
+`X-TMC-Integration: <token>`，供无法设置 `Authorization` 的 HTTP 客户端使用。
+
+**令牌仅在创建时显示一次。** 系统只保存它的 SHA-256，因此丢失的令牌只能更换，无法找回。
+
+## 签名断言（Ed25519）
+
+更强的方式，内容密钥和集成都可使用。以 **JWT 模式创建的凭据从不发送任何机密**：
+私钥由你持有，我们只存储公钥部分，因此即使我们的整个数据库泄露，也无法获得任何权限。
+
+每个请求改为携带一个短时有效的签名断言：
+
+```
+header   { "alg": "EdDSA", "typ": "JWT", "kid": "<your key id>" }
+payload  { "iss": "<your key id>", "iat": <unix>, "exp": <unix>, "jti": "<random>" }
+
+Authorization: Bearer <base64url header>.<base64url payload>.<base64url signature>
+```
+
+以下每条规则都会强制执行：
+
+<Params>
+  <Param name="alg" required>
+    **只接受 `EdDSA` 算法。** 这一点不可协商，令牌无权选择 —— `alg: none` 和任何算法混淆
+    攻击都会在加载密钥之前被拒绝。
+  </Param>
+  <Param name="iss" required>
+    必须等于 `kid`，且 `kid` 必须是凭据上显示的密钥 id。内容密钥的前缀为 `tmcak_`，
+    集成为 `tmck_`，它**不是**机密。
+  </Param>
+  <Param name="iat" type="unix seconds" required>
+    与我们的时钟相差不超过 300 秒。
+  </Param>
+  <Param name="exp" type="unix seconds" required>
+    无论令牌如何声明，`exp - iat` 都不得超过 **300 秒**。该模式的意义在于，被截获的请求
+    很快就会失效。
+  </Param>
+  <Param name="jti" required>
+    每个请求唯一，并在时间窗口内被记住，因此被截获的断言在窗口内也无法重放。重复使用
+    返回 `400`。
+  </Param>
+</Params>
+
+### 签名示例
+
+```js
+import { createPrivateKey, randomBytes, sign } from 'node:crypto'
+
+const b64u = (v) => Buffer.from(JSON.stringify(v)).toString('base64url')
+const now = Math.floor(Date.now() / 1000)
+
+const head = b64u({ alg: 'EdDSA', typ: 'JWT', kid: KEY_ID })
+const body = b64u({
+    iss: KEY_ID,
+    iat: now,
+    exp: now + 60,
+    jti: randomBytes(16).toString('hex'),
+})
+const sig = sign(
+    null,
+    Buffer.from(`${head}.${body}`),
+    createPrivateKey(PRIVATE_KEY_PEM)
+).toString('base64url')
+
+const assertion = `${head}.${body}.${sig}`
+```
+
+私钥（PKCS#8 PEM）仅在创建时显示一次，无法找回。一旦丢失，你需要重新生成密钥，
+这会产生新的密钥对和新的密钥 id。
+
+### 模式固定
+
+你发送的是哪种形式，取决于它的**语法**，而不是任何声明：bearer 机密是前缀加十六进制；
+断言是三段 base64url。
+
+凭据只能在它自己的模式下使用。对 JWT 密钥出示 bearer 机密，或对 bearer 密钥出示断言，
+都会返回 `401`。切换模式需要创建新凭据，因为机密内容不同。
+
+身份验证之后的一切对两者完全相同：相同的权限、相同的作用域绑定、相同的速率限制。
+
+## 凭据能做什么
+
+### 内容密钥
+
+| 设置 | 控制 |
+| --- | --- |
+| `canRead` | `GET` |
+| `canWrite` | `POST`、`PUT`、`PATCH` |
+| `canDelete` | `DELETE` |
+
+除此之外，**密钥永远不能超出其所有者在界面中可做的事**。每次写入都经过与编辑表单相同的
+访问检查：你必须是条目的所有者、拥有其写入授权，或是工作人员。
+
+还可能有两项限制：
+
+- **Scope。** `CONTENT` 作用域的密钥固定到一个条目，只对该条目的类型和 id 生效。
+- **IP whitelist。** 来自其他地址的请求会被拒绝。白名单为空表示允许所有地址。
+
+### 集成
+
+一个集成绑定到**恰好一个内容条目**和一组 [scope](/learn/api/integration#scopes)。
+服务器作用域的凭据只能操作该服务器上的组队；应用作用域的只能操作该应用的组队。
+
+scope 列表**为空**的集成可以通过身份验证但什么也读不到，这是一种不交出任何访问权限的
+实用连通性检查。
+
+## 写入的重放保护
+
+集成的写入端点接受两个可选字段：
+
+```json
+{ "ts": 1753822800, "nonce": "a1b2c3" }
+```
+
+- **`ts`** —— Unix **秒**，不是毫秒。与我们的时钟相差须在五分钟以内。
+- **`nonce`** —— 任意字符串，每个请求唯一。在时间窗口内被记住。
+
+nonce 是可选的，使最简单的上报程序也能工作，但能生成 nonce 的插件应当使用它。
+只有时间戳而没有 nonce，会给攻击者五分钟的重放窗口；只有 nonce 而没有时间戳，
+则意味着要永远记住每一个 nonce。
+
+<Related>
+- [速率限制](/learn/api/rate-limits)
+- [错误](/learn/api/errors)
+- [管理你的凭据](/learn/account/credentials)
+</Related>

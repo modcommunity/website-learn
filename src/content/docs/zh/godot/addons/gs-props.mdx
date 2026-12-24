@@ -1,0 +1,141 @@
+---
+title: gs-props
+description: "一层沙盒功能：可生成道具的目录、按玩家划分的预算和撤销栈、能抓取并冻结的物理枪，以及能弹飞物体的重力枪。"
+navTitle: gs-props
+order: 380
+keywords:
+  - "sandbox"
+  - "props"
+  - "spawn menu"
+  - "physics gun"
+  - "gravity gun"
+  - "gmod"
+  - "undo"
+  - "budget"
+  - "cleanup"
+source:
+  - dev02:godot/gs-props/README.md
+  - dev02:godot/gs-props/CLAUDE.md
+  - dev02:godot/gs-props/docs/spawning.md
+---
+
+可生成的道具、让服务器活下去的各项限制，以及移动道具的工具。
+
+需要 `gs-core`。
+
+## 服务器权威，不做预测
+
+刚体物理在不同机器间无法复现——求解器的迭代顺序和每个浮点数的最后几位都不同——因此预测出的道具会不断被修正。**每个道具都归服务器所有；客户端按指示绘制；工具只发送意图。**
+
+```gdscript
+var spawner := GSPropSpawner.new()
+spawner.authoritative = true                  # on the server only
+spawner.catalogue = GSPropCatalogue.load_json("res://props.json").value
+spawner.limits = GSPropLimits.new()
+spawner.world_ref = GSNodeRef.of_path(^"../World")
+add_child(spawner)
+
+spawner.refused.connect(func(player, prop, reason): tell(player, reason))
+
+spawner.advance(delta)
+spawner.spawn(&"crate", player_id, aim_point, Basis.IDENTITY)
+```
+
+```json
+{
+  "format": 1,
+  "props": [
+    {"id": "crate", "name": "Crate", "category": "props",
+     "scene": "res://props/crate.tscn", "mass": 20},
+    {"id": "safe", "category": "props",
+     "scene": "res://props/safe.tscn", "mass": 900, "cost": 8},
+    {"id": "pillar", "category": "scenery",
+     "scene": "res://props/pillar.tscn", "can_grab": false}
+  ]
+}
+```
+
+## 工具
+
+```gdscript
+var gun := GSPhysGun.new()
+gun.spawner = spawner
+gun.wielder = player_id
+
+gun.grab(space_state, eye_position, aim_direction, view_basis)
+gun.hold(eye_position, aim_direction, view_basis, delta)   # every physics tick
+gun.push(scroll_amount, delta)
+gun.release()
+gun.freeze_held()
+```
+
+```gdscript
+var grav := GSGravGun.new()
+grav.pull(space_state, eye_position, aim_direction)
+grav.carry(eye_position, aim_direction, delta)
+grav.punt(space_state, eye_position, aim_direction)
+```
+
+物理枪用**弹簧**抓取，而不是直接设置变换：给刚体设置变换会与求解器对抗，造出一个不停抖动、撞开一切的道具。
+
+## 打破道具，以及站在道具上
+
+`GSPropDamage` 保存道具的生命值，不对任何人造成伤害。数值放在 `GSPropDef` 上（`max_health` 和 `break_impact_speed`），因此无需加载场景即可检查定义；状态以实例 id 为键，所以可破坏的道具仍是一个根节点为 `RigidBody3D` 的普通场景。`break_impact_speed` 是速度而不是伤害，因为箱子必须经得住人走着撞上去，却不该经得住一辆公交车。`max_health = 0` 表示不可摧毁，因为在该字段出现之前写的道具都解码为零。当某物爆炸时，它描述爆炸并推开其他道具；对人的影响则由 [gs-combat](/learn/godot/addons/gs-combat) 负责。信号：`damaged`、`broken`、`exploded`。
+
+`GSPropCarry` 让箱子成为物体而不是布景：角色运动器扫掠一个形状并滑动，没有它，箱子就和地板一样坚硬、纹丝不动。`stand()` 把玩家的重量压到脚下的道具上，`ride()` 让玩家随它移动——包括角速度，否则站在旋转箱子上的玩家会漂向中心——`push()` 则推动它。它读取运动器的 `ground_id`，这是一个本地句柄，刻意不属于模拟的一部分。
+
+## 从模型文件夹生成道具
+
+`GSPropFolder.load_into()` 无需任何代码即可把一个装有 `.glb` 和 `.gltf` 文件的文件夹变成目录道具：扫描目录中出现的模型就是道具，子文件夹是其分类，`props.json` 或模型旁的 JSON 附属文件（以及 `.png` 缩略图）说明其余信息，如名称、分类或署名。`GSPropModel` 把模型文件用作刚体的外观、碰撞壳和质量。碰撞体贴合模型形状，因此道具不是套在包围盒上的方块。`GSPropCatalogue.follow_content()` 在单人模式中列出玩家订阅的 Workshop 道具；在线时不显示任何内容，且游戏自身的 id 优先。
+
+## 玩具
+
+玩具是由地图用数据摆放的联网物理玩具和可交互物：球、跷跷板、旋转木马、蹦床、钟。`GSPropToyBox` 持有它们。服务器负责模拟，客户端绘制服务器发来的内容。
+
+- **射击与爆炸。**`shot(collider, point, direction, damage)` 把即时命中射击的伤害变成推力，返回玩具的索引（不是玩具时返回 -1）。`shot_along(origin, direction, reach, damage, wall_mask)` 供自身射线永远碰不到玩具的游戏使用，因为玩具的占地从不进入物理空间。`blast(at, radius, speed)` 无论玩具多重都以相同速度抛出，被击中的钟会响。
+- **携带。**旋转木马通过 `GSPropCarry.toys` 带着站在上面的人绕轴转动。
+- **Cvar。**`sv_toys` 关闭玩具，`sv_toys_awake` 限制同时模拟的数量，`sv_toys_push` 设定走上去撞击时的推力。`GSPropToyCatalogue.merge_json()` 添加或重新调校玩具。
+
+## 游戏在哪里接入
+
+<Params>
+  <Param name="GSPropCatalogue / GSPropDef">
+    可生成的内容。id、名称、分类、场景、质量、成本、`can_grab`、生命值，以及一个
+    `meta` 字典。分发下来的道具带有 `content_id`，`ensure_content()` 会获取目录
+    道具所在的包。
+  </Param>
+  <Param name="GSPropDef.meta.script" type="a PATH">
+    带代码的道具。**是路径，不是 `class_name`**——挂载的 `.pck` 无法注册
+    `class_name` 全局名，因此路径是分发道具唯一可行的形式。参见
+    [game-playlot](/learn/godot/games#game-playlot)。
+  </Param>
+  <Param name="GSPropLimits">
+    每名玩家的数量、冻结数量、生成冷却、撤销深度、总量上限以及抓取质量限制。
+    每一项都在防范沙盒服务器的一种特定死法。
+  </Param>
+  <Param name="GSPropTool 子类">
+    `effective_reach`、`target`、`may_act_on`。新的沙盒工具或一件武器。自带的有
+    `GSPhysGun` 和 `GSGravGun`。
+  </Param>
+  <Param name="信号">
+    生成器上的 `spawned`、`removed`、`refused`；`GSPhysGun` 上的 `grabbed`、
+    `released`、`freeze_changed`。
+  </Param>
+</Params>
+
+<Callout type="warning" title="所有权与撤销是两个列表">
+当它们合为一个时，按撤销深度裁剪列表不仅删掉历史，还会把道具从所有者的
+*账上*移除——于是玩家最多有 `undo_depth` 个道具计入预算，超出部分可以免费无限
+持有，而 `clear_player` 会把其余道具留在世界里。
+</Callout>
+
+<Callout type="warning" title="`GSPropDef.mass` 必须传到刚体上">
+目录写着 900 kg，场景却保存为 20 kg，结果就是一个物理枪以太重为由拒绝抓取、重力枪
+却像沙滩球一样扔出去的道具。只要游戏用一个场景分发十几个道具（这正是省事的做法），
+问题立刻显现。
+</Callout>
+
+<Related>
+- [`gs-player-controller`](/learn/godot/addons/gs-player-controller)
+- [game-playlot](/learn/godot/games#game-playlot)
+</Related>

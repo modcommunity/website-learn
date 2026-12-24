@@ -1,0 +1,203 @@
+---
+title: Autenticación de la app
+description: El flujo de dispositivo (cómo un cliente sin credenciales obtiene un token preguntando a una persona), además de PKCE, rotación y revocación.
+order: 10
+source:
+  - src/app/api/app/v1/auth
+  - src/types/app-api/contract.ts
+---
+
+La app inicia sesión con un **flujo de dispositivo**: abre un inicio de sesión,
+muestra un código al usuario y consulta periódicamente hasta que este lo aprueba
+en un navegador.
+
+## 1. Abrir un inicio de sesión
+
+<Endpoint method="POST" path="/api/app/v1/auth/device">
+Sin autenticación por necesidad: en este punto la app no tiene credenciales.
+</Endpoint>
+
+```json
+{
+  "client": { "name": "GameSpice", "platform": "windows", "version": "1.4.0" },
+  "codeChallenge": "<PKCE S256 challenge, base64url>"
+}
+```
+
+```json
+{
+  "deviceCode": "…",
+  "userCode": "…",
+  "verificationUri": "https://moddingcommunity.com/login/device",
+  "verificationUriComplete": "https://moddingcommunity.com/login/device?code=…",
+  "expiresIn": 600,
+  "interval": 5
+}
+```
+
+La información del cliente es **autodeclarada y no fiable**: es una etiqueta para la pantalla de aprobación, nada más. `codeChallenge` tiene entre 43 y 128 caracteres. `expiresIn` está en segundos e `interval` es el intervalo entre consultas que la app debe respetar.
+
+`verificationUriComplete` es lo que la app abre realmente; `verificationUri` es
+adonde va el usuario cuando hay que teclear el código.
+
+Lo que limita este endpoint es su límite de peticiones (10 por minuto, contado de
+forma **duradera** porque es la puerta de entrada) y la propia vida de 10 minutos
+de la concesión: una avalancha de inicios crea una avalancha de filas que caducan
+solas y que nadie puede aprobar.
+
+## 2. Consultar
+
+<Endpoint method="POST" path="/api/app/v1/auth/token">
+Devuelve el par de credenciales exactamente una vez, en la primera llamada tras la aprobación.
+</Endpoint>
+
+```json
+{ "deviceCode": "…", "codeVerifier": "<PKCE verifier>" }
+```
+
+Cualquier otro resultado es un sobre de error cuyo `code` usa la app para decidir qué hacer:
+
+| `code` | Estado | Significa |
+| --- | :-: | --- |
+| `authorization_pending` | **202** | Esperando a la persona. No es un fallo |
+| `slow_down` | **202** | Se consulta demasiado rápido |
+| `access_denied` | 400 | El dispositivo no fue aprobado |
+| `expired_token` | 400 | El intento caducó. Empieza de nuevo |
+
+`expired_token` es deliberadamente la respuesta a **varias** cosas distintas: un código de dispositivo desconocido o caducado, una concesión ya reclamada, demasiadas consultas contra una concesión y un verificador PKCE incorrecto. Un verificador incorrecto nunca es un error del usuario (el verificador nunca sale de la app que lo creó), así que significa que otra persona tiene el código de dispositivo, y la concesión se elimina en lugar de dejarla para que la adivinen. `deviceCode` tiene entre 8 y 128 caracteres y `codeVerifier` entre 43 y 128. Una consulta que pierde la carrera por reclamar una concesión recibe `slow_down`.
+
+<Callout type="info" title="Pending y slow-down son 202, no 4xx">
+Esperar a una persona no es un error del cliente. Nombrarlos como códigos evita
+que la app tenga que adivinar a partir de un código de estado.
+</Callout>
+
+En caso de éxito:
+
+```json
+{
+  "accessToken": "…",
+  "refreshToken": "…",
+  "expiresIn": 3600,
+  "user": { "id": "…", "name": "…", "username": "…", "avatar": "…", "role": "…" }
+}
+```
+
+### Dos reglas que hacen segura la consulta
+
+<Params>
+  <Param name="La concesión se consume de forma atómica">
+    El canje es una actualización condicional de *approved* a *claimed*; solo la
+    actualización que realmente cambió una fila emite un token. Por tanto, dos
+    consultas simultáneas no pueden tener éxito las dos. No es una carrera
+    teórica, porque la app consulta con un temporizador **y** al despertar por un
+    enlace profundo.
+  </Param>
+  <Param name="PKCE se comprueba antes de emitir nada">
+    Un código de dispositivo por sí solo es inerte, así que uno leído de una
+    pantalla o extraído de un registro no sirve de nada.
+  </Param>
+</Params>
+
+## 3. Renovar
+
+<Endpoint method="POST" path="/api/app/v1/auth/refresh">
+Rotar el par de credenciales.
+</Endpoint>
+
+Sin autenticación en el sentido bearer: **el token de renovación es la credencial**, y exigir además un token de acceso vigente haría imposible renovar en la única situación para la que existe. El límite es de 30 por minuto, duradero.
+
+```json
+{ "refreshToken": "…" }
+```
+
+La respuesta tiene la misma forma que una consulta con éxito: `accessToken`, `refreshToken`, `expiresIn` y `user`. La rotación retira el token de renovación anterior. Los fallos son `401`: `invalid_grant` para un token desconocido, caducado o revocado (y para una cuenta que ya no existe), y `token_reuse` para uno retirado que vuelve. La ruta acepta llamadas de origen cruzado, porque una sesión de juego rota su propio par desde su propio origen.
+
+<Callout type="warning" title="La reutilización cierra la sesión en todos los dispositivos">
+Un token de renovación retirado que vuelve se notifica con su propio código,
+porque significa algo concreto: se revoca todo el linaje y se cierra la sesión en
+todos los dispositivos. La app lo muestra como un aviso de seguridad y no como un
+genérico "inicia sesión".
+</Callout>
+
+## 4. Revocar
+
+<Endpoint method="POST" path="/api/app/v1/auth/revoke" auth="Token">
+Cerrar la sesión de este dispositivo.
+</Endpoint>
+
+Revoca **todo el linaje** y no solo el par presentado, así que un cierre de sesión es definitivo: un token de renovación que la app aún guarde en su llavero no puede resucitar la sesión después de que el usuario pidiera terminarla. El cuerpo se ignora (envía `{}`), la respuesta es `{ "revoked": true }` y el límite es de 20 por minuto.
+
+Una sesión de juego también puede llamarlo: el linaje es el que presentó quien llama, así que un cargador que recoge al terminar cierra su propia sesión y nunca cierra la del miembro en sus dispositivos.
+
+## El traspaso al reproductor web
+
+<Endpoint method="POST" path="/api/app/v1/auth/handoff">
+Convertir un código de traspaso del reproductor web en una sesión de juego. Sin
+autenticación en el sentido bearer: **el código es la credencial.**
+</Endpoint>
+
+Este es el endpoint que acaba con el "vuelve a iniciar sesión dentro del canvas".
+Un miembro que ya ha iniciado sesión en el sitio pulsa Play, el descriptor de
+arranque lleva un código de un solo uso y el cargador del juego lo envía aquí
+para obtener una credencial para el jugador al que va a sentar.
+
+```json
+{ "code": "…", "client": { "name": "…", "platform": "web", "version": "1" } }
+```
+
+`client` es opcional y no fiable, una etiqueta para la lista de dispositivos del miembro; por defecto es "Web game player" en la plataforma `web`. La respuesta tiene la forma de éxito de la consulta más `appId` y `serverId`, devueltos para que un cargador que sirve varios juegos desde un mismo paquete pueda comprobar que recibió lo que pidió. Un código desconocido, caducado, ya gastado o cuya cuenta ha desaparecido da un único `400 invalid_grant`, de modo que la ruta no sirve para probar si un código fue real alguna vez. La ruta acepta llamadas de origen cruzado, ya que el juego se ejecuta en su propio origen.
+
+Lo que la limita es lo que el código *es*: un uso, sesenta segundos, un miembro,
+una app. A eso se suma un límite de peticiones duradero, porque emite
+credenciales y una caída de la caché no debe convertirlo en ilimitado.
+
+<Callout type="warning" title="Lo que emite, deliberadamente, no es un token de dispositivo">
+Quien lo canjea es un cargador que subió el operador de la app y que se ejecuta
+en nuestro origen: código que no hemos revisado. Por eso el par que se devuelve
+aquí es una credencial de **juego**, ligada a la app para la que se emitió el
+código, y **todas las rutas la rechazan salvo que la hayan aceptado
+explícitamente**.
+
+Las instalaciones, suscripciones, reseñas y el perfil de un miembro quedan todos
+al otro lado de esa línea. Lo que un token de juego sí puede hacer es saber quién
+está jugando, leer el avatar de ese jugador (no puede publicar uno) y enviar sus
+[estadísticas](/learn/api/integration/stats#cifras-autodeclaradas).
+</Callout>
+
+Una sesión de juego está ligada a una app, así que una `app` del cuerpo con la que
+no coincida **se rechaza en lugar de obedecerse**.
+
+## Identidad
+
+<Endpoint method="GET" path="/api/app/v1/me" auth="Token">
+La identidad más los ajustes que se sincronizan. Una sesión de juego puede llamar a este; así es como un cargador sabe quién está jugando.
+</Endpoint>
+
+```json
+{ "user": { "id": "…", "name": "…", "username": "…", "avatar": "…", "role": "…" }, "settings": { }, "serverTime": 1790000000 }
+```
+
+`serverTime` es el reloj del servidor en segundos enteros, para que la app pueda detectar un dispositivo muy desajustado. El límite es de 120 por minuto.
+
+<Endpoint method="PATCH" path="/api/app/v1/me" auth="Token">
+Escribir los ajustes sincronizados.
+</Endpoint>
+
+El cuerpo es un objeto parcial de `settings`, de modo que dos dispositivos que editan opciones distintas no se sobrescriben, y la respuesta es el objeto de ajustes completo. Una sesión de juego se rechaza. El límite es de 30 por minuto, duradero.
+
+`settings` contiene `timezone` y `locale` (cadenas cortas), `emailNotifications` y `pushNotifications`, y un booleano por cada tema de notificación: `notifySystem`, `notifyComments`, `notifyReviews`, `notifyReleases`, `notifyMentions`, `notifyModeration`, `notifyCredits`, `notifyFriends`, `notifyFollowers`, `notifyMessages`, `notifyStatus`, `notifyParties` y `notifyGroups`.
+
+La app llama a esto en cada arranque. Así se descubre también un **token de acceso
+caducado**: un `token_expired` aquí provoca una renovación y un reintento antes de
+mostrar al usuario un estado de sesión cerrada.
+
+Los ajustes que incluye son deliberadamente un subconjunto de los de tu cuenta:
+los que solo significan algo en un navegador, o para los que la app no tiene
+interfaz, se convertirían en campos muertos que la app tendría aun así que
+devolver correctamente. Todo lo que contiene es un booleano simple o una cadena
+corta, así que una actualización es un objeto parcial exactamente con esa forma.
+
+<Related>
+- [Claves e integraciones](/learn/account/credentials)
+- [Seguridad y sesiones](/learn/account/security)
+</Related>

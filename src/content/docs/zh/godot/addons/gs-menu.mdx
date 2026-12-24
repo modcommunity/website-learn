@@ -1,0 +1,129 @@
+---
+title: gs-menu
+description: "以数据形式实现的 Escape 菜单：基于 gs-settings 值、没有“应用”按钮的页面侧边栏，所有游戏共享的标准设置、按键表、帮助界面、主题、HUD 布局编辑器、连接叠加层和 Tab 计分板。"
+navTitle: gs-menu
+order: 432
+badge: new
+keywords:
+  - "menu"
+  - "escape menu"
+  - "pause menu"
+  - "settings screen"
+  - "key bindings"
+  - "rebind"
+  - "scoreboard"
+  - "tab"
+  - "theme"
+  - "help"
+  - "net_stat"
+source:
+  - dev02:godot/gs-menu/README.md
+  - dev02:godot/gs-menu/CLAUDE.md
+---
+**这是什么。** 每个 GameSpice 游戏按 Escape 打开的菜单：页面侧边栏（常规、画面、音频、控制、高级，以及游戏添加的页面）、继续按钮、帮助和离开。每个开关、滑块和下拉框都是某个 [gs-settings](/learn/godot/addons/gs-settings) 值的视图，因此显示已保存的内容，修改时写回。没有“应用”按钮，从控制台修改的值会在下次打开菜单时显示出来。
+
+**何时使用。** 你希望游戏拥有设置、可改绑的按键、帮助界面和计分板，外观和行为与其他 GameSpice 游戏一致，又不想复制代码。它是从某个游戏的菜单中抽出来的，让所有游戏共用一套。如果只需要一个由配置生成的设置面板，[gs-ui](/learn/godot/addons/gs-ui) 更小。
+
+需要 `gs-core`、[gs-ui](/learn/godot/addons/gs-ui) 和 [gs-settings](/learn/godot/addons/gs-settings)。打开该插件的项目会运行一个带菜单的小型演示世界：Escape、H、P 和 M 都可用。
+
+## 你能得到什么
+
+- **标准设置**：音量、窗口模式、垂直同步、帧率上限、渲染缩放、视野、特效质量、灵敏度、鼠标反转、镜头抖动、屏幕闪光、主题、HUD 大小、帧率计数器和聊天框。它们以固定的键和作用域声明一次，因此把游戏迁移到这个菜单时，每个玩家的选择都会保留。
+- **一个应用器**（`GSMenuApplier`），把每项设置推送到它控制的对象（引擎、音频总线、相机、采样器），加载时一次，之后每次变更时再执行。
+- **按键**：`GSMenuBindings` 是一张动作表。它为每个按键声明一项设置，写入 InputMap，在“控制”页面每行绘制一个按钮，并在帮助界面列出。绑定已被使用的按键会交换两者，Escape 永远不能绑定。同一动作的第二个按键是额外的一行（`add_extra`），绝不是第二次 `add`——那会替换原行。鼠标滚轮在没有可切换物品的游戏中是 `add_wheel_jump()`，在有武器的游戏中是 `add_wheel_weapons(prev, next)`；`add_movement()` 两者都不包含。
+- **按 H 打开帮助**：游戏的目标和模式、当前绑定的每个按键、服务器的聊天命令，以及在浏览器中浏览器如何处理 Ctrl+W 之类的组合键。
+- **主题**：内置七种（Midnight、Ember、Violet、Classic、Arcade、Paper、High contrast）；主题是菜单和 HUD 的配色，可以用 JSON 编写。Midnight 的 HUD 是深色的，也是默认主题；Arcade 是明亮的那个。在构建 HUD 的地方调用 `menu.follow_hud(root, accent)`，游戏的 HUD 就会跟随主题：菜单立即并在每次变更时重新设置该根节点的样式，在任何主题中保留你的强调色，并应用玩家的 `hud_scale` 设置（0.7 到 1.4）。在已发布的游戏中请通过 `has_method` 调用，因为旧版外壳没有它。
+- **选择器**（编号列表，每页七项）、**HUD 布局编辑器**（拖动部件，按屏幕比例保存）和 **net_stat** 连接叠加层，显示帧率、ping、抖动、丢包和带宽。它的级别从数字到按通道的到达图表，最高级别还有发送情况、按部分拆分的实际帧时间、渲染器计数、卡顿以及服务器自身的帧和预测开销。
+- **服务器规则**：连接期间，服务器可以隐藏某些行、缩小主题范围、限制视野等设置的上限。它永远无法修改或读取玩家保存的值，离开后一切复原。
+- **记住的配装**：玩家在配装菜单中的选择保存在其本机，当 [gs-settings](/learn/godot/addons/gs-settings#账号同步) 同步时随账户带走。
+- **计分板**：按住 Tab 查看服务器名称、地图和人数上限，并排的队伍，每名玩家一行（名字、分数、时间、ping），以及游戏添加的列。它从不占用鼠标，也不会妨碍你移动。
+
+## 最小示例
+
+```gdscript
+# The keys your game reads.
+var keys := GSMenuBindings.new()
+keys.add_movement()                                       # WASD, Space, Ctrl
+keys.add(&"mygame_flashlight", &"bind_flashlight", "Flashlight", "F", "View")
+keys.add_help()                                           # H opens help; rebindable like any key
+
+# The settings: the stock ones, your own, and your config over both.
+var config := GSMenuConfig.new()
+config.load_layered("res://menu.json")
+var schema := GSSettingsSchema.new()
+GSMenuStock.declare(schema)
+schema.add(GSSettingsDef.boolean(&"show_speed", true, &"hud"))
+keys.add_to_schema(schema)
+config.apply_to_schema(schema)
+
+var settings := GSMenuStock.manager(schema, "user://my_game_settings", &"my_game")
+add_child(settings)
+settings.setup()
+
+# What applies them.
+var applier := GSMenuApplier.new()
+applier.settings = settings
+applier.bindings = keys
+add_child(applier)
+applier.bind_camera(camera)          # field of view
+applier.on(&"show_speed", func(on, _why): hud.speed.visible = on)
+applier.setup()
+
+# The menu.
+var menu := GSMenu.new()
+menu.settings = settings
+menu.bindings = keys
+menu.config = config
+add_child(menu)
+menu.setup()
+menu.help.about = "First to twenty frags wins."
+menu.leave_on_its_own = true                              # Leave disconnects, or quits a solo game
+
+menu.overlays_changed.connect(func(open): sampler.suspended = open)   # stop game input while it is open
+```
+
+`applier.bind_audio(audio)` 和 `applier.bind_look(sampler.tunables)` 对音量和鼠标灵敏度做同样的事。
+
+## 添加你自己的页面
+
+```gdscript
+var page := GSMenuPage.make(&"gameplay", "Gameplay", "Your view and the HUD.")
+page.section("HUD").add(GSMenuRow.toggle(&"show_speed", "Speed", "Under the clock."))
+page.section("View").add(GSMenuRow.live_toggle("Flashlight", "",
+    func(): return light.on, func(on): light.on = on))
+menu.add_page(page, &"video")       # before Video
+```
+
+一行可以是 `toggle`、`slider`、`select`（针对某项设置）、`live_toggle`、`live_select`、`live_slider`（针对游戏自己持有、不保存的状态）、`button`、`note` 和 `custom`（任何你构建的 Control）之一。设置行从设置中取得范围和选项。你的模式中没有的设置，其行不会绘制，因此只声明了部分标准设置的游戏也能用标准页面。标准页面上的任何内容都可以用 `menu.page(&"general").take_row(...)` 和 `menu.find_row(...)` 移动、改写或隐藏。
+
+## 无需代码的配置
+
+`GSMenuConfig` 和所有 GameSpice 配置一样分层（检查器默认值，然后是 JSON 文件、环境变量、命令行），因此开发者可以用一个文件给菜单打上品牌、隐藏行、缩小主题范围，或修改某项设置的默认值和范围：
+
+```json
+{
+  "brand_mark": "air", "brand_name": "drift",
+  "theme": "ember", "themes_allowed": ["ember", "paper", "contrast"],
+  "rows_hidden": ["render_scale"],
+  "settings": { "field_of_view": {"default": 90, "min": 75, "max": 120} }
+}
+```
+
+修改后的默认值会影响从未运行过游戏的玩家；已有值的玩家保留原值。插件的 README 列出了所有键。
+
+## 计分板与服务器
+
+计分板挂在你指定的动作上（`menu.scoreboard_action`，在按键表中绑定到 Tab）。在线时，[gs-server](/learn/godot/addons/gs-server) 只在有玩家按住计分板时发送名单，你的服务器通过 `server.scoreboard_fields` 和 `server.scoreboard_extra` 添加自己的列和队伍。离线时，把 `menu.scoreboard.source` 设为一个返回相同字典的函数。服务器用 `menu.apply_server_rules({...})` 把允许的内容交给菜单，用 `menu.release_server_rules()` 收回。
+
+`menu.toast(...)` 显示一行短消息，`menu.toast_top` 设置它位于顶边以下多少像素，这样 HUD 在顶部绘制横条（比分、时钟）的游戏可以把它放在下面。
+
+<Callout type="info" title="Escape 另有用途的游戏">
+车库或大厅设置 `menu.open_on_escape = false`，用别的方式打开菜单；Escape 仍然可以关闭它。在浏览器中 Escape 会释放鼠标，菜单仍会打开，紧随其后到达的 Escape 会被忽略，以免菜单一闪即关。
+</Callout>
+
+<Related>
+- [gs-settings](/learn/godot/addons/gs-settings) — 每一行所呈现的值
+- [gs-ui](/learn/godot/addons/gs-ui) — 菜单所绘制的界面和 HUD
+- [gs-server](/learn/godot/addons/gs-server) — 计分板显示的玩家名单
+- [参考游戏](/learn/godot/games) — 每个游戏都在使用
+</Related>

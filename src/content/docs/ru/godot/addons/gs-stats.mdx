@@ -1,0 +1,97 @@
+---
+title: "gs-stats"
+description: "Статистика по игрокам, которую игра объявляет один раз (счётчики, текущие значения, лучшие и наименьшие), передаётся в бэкенд TMC объединёнными дельтами через интеграцию приложения или сервера."
+navTitle: "gs-stats"
+order: 400
+keywords:
+  - "statistics"
+  - "stats"
+  - "counters"
+  - "kills"
+  - "deaths"
+  - "telemetry"
+  - "deltas"
+  - "merge"
+source:
+  - dev02:godot/gs-stats/README.md
+  - dev02:godot/gs-stats/CLAUDE.md
+  - dev02:godot/gs-stats/docs/design.md
+---
+
+Таблица лидеров — это одно число на игрока, отсортированное. Большая часть того, что считает игра, не такова: убийства, смерти, прыжки, метры, сыгранные секунды, максимальная скорость, уровень. Это много накапливаемых чисел на каждого игрока.
+
+Требуется `gs-core`. `gs-auth` необязателен и никогда не импортируется.
+
+**Единственное, о чём должны договориться все стороны, — как новое показание объединяется со старым.** Поэтому статистика объявляет *вид* (прибавить, заменить, оставить большее, оставить меньшее), и это правило одинаково применяют игра при подсчёте, отправщик при объединении и сайт при сохранении.
+
+```gdscript
+var schema := GSStatsSchema.new()
+schema.define(&"kills").publish = true
+schema.define(&"top_speed", GSStatsDef.Kind.BEST, "Top speed").publish = true
+schema.define(&"level", GSStatsDef.Kind.GAUGE)          # kept, never reported
+
+var tracker := GSStatsTracker.new()
+tracker.schema = schema
+tracker.report_to_backbone = true
+tracker.reporter.client = backbone      # gs-auth's GSBackboneClient
+add_child(tracker)
+
+tracker.begin(player_key, display_name) # the SCOPED key, never the account id
+tracker.record(player_key, &"kills")
+tracker.record(player_key, &"top_speed", 41.2)
+tracker.end(player_key)
+```
+
+Каждые 30 секунд и ещё раз при завершении трекер отправляет по каждому игроку дельту с прошлого отчёта. **По сети передаётся именно дельта**, поэтому два сервера могут отчитываться об одном игроке, не перезаписывая друг друга.
+
+## Другой интерфейс
+
+Клиент самого игрока отправляет свои цифры с токеном игрока, и никаких интеграционных учётных данных рядом нет:
+
+```gdscript
+var mine := GSStatsClient.new()
+mine.schema = schema
+mine.client = auth_client        # gs-auth's GSAuthClient
+add_child(mine)
+
+mine.record(&"launches")
+var held := await mine.fetch_mine()
+```
+
+И то и другое попадает в **одни и те же строки**, потому что клиент отправляет под ключом участника для собственной области приложения. Всё соревновательное держите на сервере; этот интерфейс — для личного дневника.
+
+## Где подключается игра
+
+<Params>
+  <Param name="GSStatsSchema / GSStatsDef">
+    Объявите каждую статистику один раз: id, `Kind` (`COUNTER`, `GAUGE`, `BEST`, `LOWEST`), отображаемое имя и `publish`. Статистика с выключенным `publish` хранится локально и не отправляется.
+  </Param>
+  <Param name="GSStatsTracker">
+    Серверный интерфейс. `begin`, `record`, `end` и отправщик, нацеленный на `GSBackboneClient`.
+  </Param>
+  <Param name="GSStatsClient">
+    Интерфейс игрока на `GSAuthClient`.
+  </Param>
+  <Param name="GSStatsValues">
+    Накопленный набор и объединение, которое определяет `GSStatsDef.merge`.
+  </Param>
+  <Param name="Сигналы">
+    `recorded`, `refused`, `reported`.
+  </Param>
+</Params>
+
+У сервера перед выходом есть неотправленные дельты. Игра на [gs-game](/learn/godot/addons/gs-game) отправляет их, когда сервер завершается штатно; принудительное завершение процесса это пропускает. Хост, который размещает собственный `GSStatsBoards`, перед выходом дожидается его `drain()` через `await`.
+
+<Callout type="warning" title="Идентификатор аккаунта в качестве ключа игрока отклоняется">
+Ещё до того, как покинет сервер. Ключ должен быть производным для области; см. [`gs-user`](/learn/godot/addons/gs-user#проблема-идентичности-и-её-решение).
+</Callout>
+
+<Callout type="info" title="Правило объединения продублировано намеренно">
+`GSStatsDef.merge` в дополнении и объединение на сайте намеренно одна и та же функция: правило, живущее только в игре, сайт не может применить к пакету, а любое расхождение между ними даёт неверное число без единой ошибки. Обе стороны проверяют её тестами напрямую.
+</Callout>
+
+<Related>
+- [`gs-leaderboard`](/learn/godot/addons/gs-leaderboard): статистика — это факт, а таблица — его представление
+- [JSON каталога статистики](/learn/godot/stats-deployment): держите публикуемую статистику в репозитории и импортируйте на сайт
+- [Integration API](/learn/api/integration/stats)
+</Related>

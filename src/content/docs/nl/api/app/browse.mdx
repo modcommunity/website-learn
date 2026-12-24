@@ -1,0 +1,117 @@
+---
+title: "Bladeren"
+description: "Eén rijvorm voor elke soort content, de volledige filterset, cursorpaginering en de facetten die een filterpaneel vullen."
+order: 20
+source:
+  - src/types/app-api/contract.ts
+---
+
+<Endpoint method="GET" path="/api/app/v1/browse" auth="Optional">
+Blader door elke soort content. Eén antwoordvorm, welke soort ook.
+</Endpoint>
+
+Een token is optioneel: een uitgelogde app bladert door dezelfde openbare rijen, en het token dient om de limiet te tellen (300 per minuut, berekend op een gedeeld adres) en om `mine` op te lossen. `mine` zonder token heeft niets om naar te verwijzen en filtert niets.
+
+## Eén rij voor elke soort
+
+De app tekent één raster, dus elke soort (asset, mod, server, map, artikel, community, collectie, gebruiker) komt terug in **dezelfde samenvattingsvorm**. Aan de serverkant normaliseren is de enige plek waar dat één keer kan.
+
+Een server draagt daarnaast een live-blok mee; andere soorten niet.
+
+## Filters
+
+Elk filter is optioneel, en **filters die een soort niet kan uitdrukken worden genegeerd in plaats van geweigerd**. Een filterpaneel dat een wissel van soort overleeft is meer waard dan een `400`.
+
+### Overal
+
+| Parameter | |
+| --- | --- |
+| `kind` | Verplicht: `asset`, `mod`, `server`, `serverMap`, `article`, `community`, `collection` of `user` |
+| `search` | Vrije tekst, tot 128 tekens |
+| `apps` | App-id's, hoogstens 50 |
+| `categories` | Categorie-id's, hoogstens 50 |
+| `tags` | Tag-id's, hoogstens 50 |
+| `tagsOr` | **Standaard EN over tags**; `true` schakelt naar ÉÉN VAN |
+| `communityId` | |
+| `ownerId` | |
+| `nsfw`, `archived` | |
+| `mine` | De eigen items van de ingelogde gebruiker. Aan de serverkant uit het token bepaald, en het wint van een expliciete `ownerId` |
+| `environment` | `ALL` / `SERVER` / `CLIENT`: mods en assets |
+
+Tags worden standaard met EN gecombineerd omdat de chips in de app lezen als "al deze".
+
+### Alleen servers
+
+| Parameter | |
+| --- | --- |
+| `onlineOnly` | |
+| `mapName` | Deelstring-overeenkomst op de huidige map |
+| `countries` | Land-id's, uit `/facets`, hoogstens 50 |
+| `os` | `WINDOWS` / `LINUX` / `MAC` |
+| `password`, `secure`, `isOfficial` | |
+| `hideEmpty`, `hideFull` | |
+| `minUsers`, `maxUsers` | Huidige **bezetting** |
+| `minSlots`, `maxSlots` | **Capaciteit**, anders genoemd om de twee uit elkaar te houden |
+| `wasOnline` | Online gezien binnen het inactiviteitsvenster |
+| `adultAges` | Beperk tot servers waarvan de **community** een van deze minimumleeftijden opgeeft (`NONE`, `ADULT_18`, `ADULT_21`, …), hoogstens 8 |
+
+<Callout type="warning" title="`wasOnline` is niet `is ooit online geweest`">
+Het betekent "online gezien binnen het venster voor verwijdering wegens inactiviteit". Het eigen veld van de site draagt dezelfde waarschuwing.
+</Callout>
+
+`adultAges` **sluit alleen in en is nooit een uitsluitlijst**: een lege of ontbrekende array legt geen beperking op. Niets hier controleert iemands leeftijd; het respecteert wat een community over zichzelf zegt. Zie [Communities](/learn/content/communities).
+
+### Sorteren en pagineren
+
+| Parameter | Standaard |
+| --- | --- |
+| `sort` | `createdAt`. Ook `lastEdit`, `name`, `views`, `downloads`, `rating`, `reviews`, `favorites` en, voor servers, `curUsers`, `maxUsers`, `avgUsers`, `bots`, `map`, `lastOnline`, `lastScanned` |
+| `sortDir` | `desc` |
+| `timeRange` | `all`; ook `24h`, `7d`, `30d` |
+| `limit` | 30, van 1 tot 50 |
+| `cursor` | — |
+
+Een sortering die een soort niet ondersteunt wordt genegeerd in plaats van geweigerd, en `players` is de oude spelling van `curUsers`, nog steeds geaccepteerd omdat geïnstalleerde apps die blijven sturen. **Alleen cursorpaginering.** De rasters van de app zijn oneindig, nooit genummerd.
+
+```json
+{
+  "items": [ ],
+  "nextCursor": "…",
+  "total": 1284
+}
+```
+
+`nextCursor` is aan het eind `null`. `total` is aanwezig als de backend het goedkoop kan berekenen en anders `null`: een extraatje, geen contract.
+
+### Booleans in een query string
+
+Elke booleaanse vlag is hier **opt-in**, dus alles wat niet bevestigend is, wordt als onwaar gelezen. Dat is bewust: een naïeve omzetting zou de string `"false"` als `true` lezen, precies de verkeerde standaard voor een filter.
+
+## Facetten
+
+<Endpoint method="GET" path="/api/app/v1/facets" auth="Optional">
+Facetten voor de zijbalk, zodat de filters van de app uit echte gegevens worden gevuld en niet uit een hardgecodeerde lijst. Neemt `kind` als queryparameter (verplicht) en is beperkt tot 120 per minuut.
+</Endpoint>
+
+Geeft `apps`, `categories` en `countries` terug, elk met een `count` voor die soort. Er is geen tagfacet. Soorten zonder game (communities, collecties, gebruikers) krijgen geen apps, en alleen servers krijgen landen, beperkt tot landen met minstens één. De queryconfiguratie die de app nodig heeft om de servers van een game te peilen staat **niet** hier: het is het `query`-blok in de samenvatting van elke server (`protocols`, `timeoutMs`, `swapGamePort`, `portOffset`), dat `null` is als de game geen protocol declareert of de eigenaar de netwerkgegevens heeft verborgen.
+
+## Eén item
+
+<Endpoint method="GET" path="/api/app/v1/content/{kind}/{id}" auth="Optional">
+De volledige pagina van één item. Beperkt tot 300 per minuut. Een onbekende soort of een id dat niet bestaat is `404 not_found`.
+</Endpoint>
+
+De detailgegevens bevatten een `summary` die **byte-identiek is aan de browserrij van dat item**, zodat een app die vanuit een raster kwam geen twee versies van hetzelfde hoeft te verzoenen.
+
+Naast de samenvatting bevat het releases, media, links en afhankelijkheden.
+
+### Afhankelijkheden komen smal terug
+
+Een afhankelijkheid is een naam, een id, iets om te tekenen en het **type verbinding**, geen volledige samenvatting. De app toont ze als lijst en gebruikt ze om één vraag te beantwoorden (*wat heb ik nog meer nodig, en gaat er iets botsen?*), dus een kaartrij zou drie keer zoveel data zijn voor een scherm dat er niets van toont. Tikken erop navigeert op soort en id, waarmee de echte rij wordt opgehaald.
+
+Het type verbinding wordt juist meegestuurd omdat alle verbindingen samenvoegen tot "afhankelijkheden" van *"deze twee mogen niet samen geïnstalleerd worden"* een *"installeer deze ook"* maakt. Zie [Afhankelijkheden](/learn/content/relations/dependencies).
+
+<Related>
+- [Bibliotheek](/learn/api/app/library)
+- [Content-items](/learn/content)
+</Related>

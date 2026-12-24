@@ -1,0 +1,91 @@
+---
+title: "gs-peer-to-peer"
+description: "Sessões que os jogadores alojam uns para os outros: códigos de entrada, estado de pronto, uma eleição de anfitrião que é uma função pura da lista de membros e um relato honesto do que o NAT não fará por si."
+navTitle: "gs-peer-to-peer"
+order: 170
+badge: new
+keywords:
+  - "peer to peer"
+  - "p2p"
+  - "webrtc"
+  - "lobby"
+  - "join code"
+  - "host migration"
+  - "nat"
+  - "relay"
+  - "signalling"
+source:
+  - dev02:godot/gs-peer-to-peer/README.md
+---
+
+`gs-peer-to-peer` destina-se a jogos jogados numa sessão alojada por um dos jogadores, em vez de num servidor dedicado: códigos de entrada, pertença, estado de pronto e migração de anfitrião.
+
+Requer `gs-core`. O WebRTC é opcional e é usado sem ser nomeado.
+
+## É um problema de sala antes de ser um problema de transporte
+
+A metade de transporte são uma dúzia de chamadas a um módulo do motor. O que corre mal está na sala: duas pessoas no mesmo lugar, um código já usado, um anfitrião que sai sem ninguém concordar sobre quem assume, dois pares que se julgam ambos o anfitrião. Nada disto envolve um socket, por isso o `GSP2PLobby` não mantém ligação e tudo está coberto por uma suite sem interface.
+
+## Utilização
+
+```gdscript
+var p2p := GSP2PSession.new()
+p2p.config = my_config
+p2p.signaller = GSP2PSignallerHttp.new(url, my_id, http)
+add_child(p2p)
+p2p.setup()
+
+var code = (await p2p.host("Ada")).value   # show this to a friend
+await p2p.join("K7M4PX", "Bob")            # or type theirs
+```
+
+`host()` e `join()` esperam pelo sinalizador, pelo que são corrotinas e têm de ser chamadas com await: um sinalizador HTTP responde um frame depois, e uma chamada sem await é um erro de script que deixa a sessão parada. O sinalizador de loopback responde de imediato, por isso só o HTTP o revelou.
+
+`GSP2PSignaller` são quatro verbos. Vem um de loopback para suites e ecrã dividido e um HTTP para tudo o que tenha um URL e quatro rotas; um backbone, um serviço de salas ou um WebSocket que o jogo já tenha são todos subclasses.
+
+## A eleição do anfitrião é uma função pura
+
+```gdscript
+lobby.elect_host()     # stable first, then longest here, then lowest id
+```
+
+Cada par calcula-a a partir de uma lista de membros que todos têm. Uma eleição que exija *acordo* precisa de uma ronda de mensagens, e o momento em que um anfitrião desaparece é precisamente aquele em que as mensagens não chegam.
+
+O desempate é total e determinista, porque dois pares a escolher de forma diferente dão uma sessão dividida que nenhum deteta. O que está há mais tempo em vez do de menor latência: cada um mede a latência de forma diferente, e um valor em que dois pares discordem pode eleger dois anfitriões.
+
+## Três coisas que não esconde
+
+<Params>
+  <Param name="O peer-to-peer precisa de um servidor para começar">
+    Duas máquinas atrás de dois routers não se encontram sem algo que ambas alcancem. O que o P2P elimina é o servidor que transporta o *tráfego de jogo*, que é a parte cara; o ponto de encontro são uns poucos kilobytes, uma vez.
+  </Param>
+  <Param name="Sem um relay, alguns pares não conseguem ligar-se">
+    Entre cinco e quinze por cento: NAT simétrico nos dois lados, NAT de operador, algumas redes empresariais e móveis. `relay_servers` está vazio por predefinição porque um relay custa largura de banda e ninguém pode escolher isso por si; sem nenhum configurado, esses pares falham depressa e com nome, porque «não conseguimos encontrar uma rota até esse jogador» é algo sobre o qual se pode agir, e um indicador a rodar não.
+  </Param>
+  <Param name="Um anfitrião é um jogador e pode fazer batota">
+    `GSP2PConfig.Trust` torna isso uma decisão: autoridade do anfitrião (indicado para cooperação entre amigos), verificado (apanha um anfitrião descuidado, não um determinado) ou isolado, em que nada sai da sessão: nem recordes, nem estatísticas, nem classificação. Um anfitrião que pode fazer batota e uma classificação não são duas funcionalidades; são uma só falha explorável.
+  </Param>
+</Params>
+
+<Callout type="warning" title="O transporte nunca é nomeado">
+O WebRTC do Godot é distribuído como GDExtension opcional em nativo e vem integrado na exportação web. Numa versão de ambiente de trabalho sem ele faltam todas as classes WebRTC, e um script que mencione o identificador não compila, arrastando consigo todos os scripts que o referenciam.
+
+Por isso tudo passa por `ClassDB.instantiate` por string, e uma versão sem WebRTC continua a ser analisada, continua a correr e diz qual dos dois motivos é:
+
+```gdscript
+if not GSP2PSession.available():
+    push_warning(GSP2PSession.unavailable_reason())
+```
+</Callout>
+
+## O alfabeto dos códigos de entrada
+
+`23456789ABCDEFGHJKLMNPQRSTUVWXYZ`: sem 0, O, 1, I ou l. Um jogador a ler um código em voz alta e o outro a escrever um diferente é o pedido de suporte mais comum em qualquer jogo com códigos de entrada. Seis caracteres são cerca de mil milhões de códigos.
+
+A **forma** do código é verificada antes de se procurar algo, o que é ao mesmo tempo uma melhor resposta a um erro de escrita e uma forma de não revelar que sessões existem.
+
+<Related>
+- [gs-net](/learn/godot/addons/gs-net) — a metade de servidor dedicado
+- [gs-server](/learn/godot/addons/gs-server) · [gs-browser](/learn/godot/addons/gs-browser)
+- [gs-leaderboard](/learn/godot/addons/gs-leaderboard) — porque uma sessão isolada não comunica nada
+</Related>

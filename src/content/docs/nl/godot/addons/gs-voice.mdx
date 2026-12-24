@@ -1,0 +1,100 @@
+---
+title: gs-voice
+description: "Voicechat voor Godot: microfoonopname met push-to-talk of spraakactivatie, een inplugbare codec, één jitterbuffer per spreker en routering op de server naar iedereen, een team of een straal."
+navTitle: gs-voice
+order: 200
+keywords:
+  - "voice"
+  - "voice chat"
+  - "VoIP"
+  - "microphone"
+  - "push to talk"
+  - "opus"
+  - "codec"
+  - "jitter buffer"
+  - "proximity chat"
+  - "mute"
+source:
+  - dev02:godot/gs-voice/README.md
+  - dev02:godot/gs-voice/CLAUDE.md
+  - dev02:godot/gs-voice/docs/design.md
+---
+
+`gs-voice` is voicechat: opname, een inplugbare codec, een jitterbuffer per spreker en routering die op de server wordt beslist.
+
+Vereist `gs-core`. Het werkt met [`gs-moderation`](/learn/godot/addons/gs-moderation) en [`gs-server`](/learn/godot/addons/gs-server) zonder een van beide te importeren.
+
+| | |
+| --- | --- |
+| **Opname** | Push-to-talk, of spraakactivatie met hysterese en nalooptijd zodat woorden niet worden afgekapt. |
+| **Codecs** | `pcm16` (exact) en `adpcm` (een kwart van de bandbreedte). Registreer je eigen codec en verder verandert er niets. |
+| **Netwerk** | Een header van twaalf bytes met de volledige 32-bits peer-id van de spreker, volgnummer, framelengte, kanaal en codec. Elk veld wordt op grenzen gecontroleerd, omdat een voicepakket aankomt voordat de afzender iets betrouwbaars heeft gedaan. |
+| **Afspelen** | Een jitterbuffer per spreker die herordent, duplicaten weggooit, zijn eigen groei begrenst en over een verloren frame vervaagt in plaats van naar stilte te knippen. |
+| **Routering** | Iedereen, team, nabijheid of een filter dat je zelf schrijft. Beslist op de server. |
+| **Dempen** | De demping van een moderator wordt op de server afgedwongen. De eigen demplijst van een speler wordt op zijn machine toegepast. Dat zijn verschillende functies en dat doet ertoe. |
+
+## Drie dingen om eerst te weten
+
+**Niets opent uit zichzelf een microfoon.** Niet bij ready, niet omdat een configuratievlag true was in een geëxporteerde standaardwaarde. `start_capture()` is een expliciete aanroep die je doet nadat de speler akkoord is gegaan, en het geeft een fout terug die je op het scherm kunt zetten.
+
+**De apparaten zitten achter een interface, en daarom is er überhaupt een testsuite.** `GSVoiceSource` en `GSVoiceSink` hebben een echte en een bufferimplementatie, dus de suite schrijft aan de ene kant samples en leest aan de andere kant audio zonder audioapparaat in het proces: de gate, de codec, het pakket, de router en de jitterbuffer draaien allemaal de code die een speler draait.
+
+**Beide kanten moeten het eens zijn over het formaat.** Samplefrequentie, framelengte en codec. `GSVoiceConfig.format_fingerprint()` is één getal om bij de handshake uit te wisselen, omdat een verschil geen fout is, maar ruis of spraak op de verkeerde snelheid.
+
+## De schakelaar van de server en het kanaal van de game
+
+`sv_voice_enable` zet voice uit op de router, die dan niets doorgeeft (stil, en geteld), en `sv_voice_mode` dwingt een kanaal af boven dat van de game. Registreer ze met `GSVoiceRouter.bind_cvars(add, FLAG_REPLICATED)` op de autoritatieve router; clients roepen `GSVoiceManager.follow_cvars(link)` aan en verbergen alleen hun toets, omdat de server het afdwingt. Heeft de shell zijn link nog niet gepubliceerd, dan wacht `follow_cvars(null)` erop.
+
+**Elk pakket wordt op het `default_channel` van de router doorgegeven, nooit op het kanaal dat de client schreef.** Dat veld werd ooit nooit gelezen, dus elke game die team- of nabijheidsvoice koos, gaf door aan iedereen. Met `honour_packet_channel` kies je weer voor het veld van het pakket.
+
+## Nabijheid, gag en mute
+
+Nabijheidsvoice is een versterking die de server per luisteraar berekent en in de flagsbyte van het pakket meedraagt (de versie blijft 2); een pakket voorbij de straal wordt helemaal niet verzonden, en de router reset alle versterkingsbits die een client heeft geschreven. De cvars zijn `sv_voice_proximity_range`, `_min`, `_falloff`, `_occlusion`, `_occlusion_gain`, `_team_bypass` en `_global_bypass`. Occlusie blijft uit tot de game `occlusion_fn` instelt en de cvar aanzet. `GSVoiceProximity` bevat de afnamecurves en een raycast-occluder.
+
+`GSVoiceLookMute` laat een speler naar een spreker kijken: een tik op `voice_gag` legt hem het zwijgen op, een dubbele tik op `voice_mute` dempt hem. Beide zijn opnieuw toe te wijzen en **lokaal op de machine van die speler**, gescheiden van `local_mutes` zodat een `sm` in de chat en een kijk-mute elkaar niet ongedaan maken. De server zegt alleen of ze zijn toegestaan: `sv_voice_gag_allowed`, `sv_voice_mute_allowed` en `sv_voice_gag_default`.
+
+## De microfoon opent bij de eerste druk
+
+`GSVoiceManager.update_talk(held)` opent de microfoon bij de eerste druk op de spreektoets (`TALK_ACTION`, `gs_voice_talk`, standaard V). Die druk is de toestemming van de speler, en het is de gebruikersactie die een browser eist voordat hij een microfoon toestaat. Een voicebuild in een browser heeft `audio/driver/enable_input` van het project nodig, en voor een geleverde game telt de instelling van de clientshell. Positionele weergave heeft `speaker_position_fn` nodig; zonder dat zijn stemmen vlak in plaats van op de oorsprong te zitten.
+
+## Waar een game inplugt
+
+| Om te veranderen | Waar |
+| --- | --- |
+| Waar bytes heen gaan | `GSVoiceManager.send_fn`, `GSVoiceRouter.send_fn` |
+| Waar audio vandaan komt | Subklasse van `GSVoiceSource` |
+| Waar audio heen gaat | Subklasse van `GSVoiceSink`, of `GSVoiceManager.sink_factory` |
+| De codec | Subklasse van `GSVoiceCodec` plus `GSVoiceCodec.register` |
+| Wie wie hoort | `GSVoiceRouter.team_fn` / `position_fn` / `listener_filter` |
+| Of een luisteraar binnen bereik echt kan horen (een muur, een dichte deur) | `GSVoiceRouter.can_hear_fn(listener, speaker, listener_at, speaker_at)`, alleen gevraagd voor luisteraars die al binnen bereik zijn |
+| Wie er überhaupt gehoord mag worden | Alles met `is_voice_muted(peer)` dat als `gs_mute_source` is geregistreerd |
+| Gevoel en bandbreedte | `GSVoiceConfig` |
+
+<Params>
+  <Param name="Subklasse van GSVoiceCodec">
+    `id()`, `encode()`, `decode()`, `bytes_for()`, `is_stateful()`, `reset()`, `duplicate_codec()`. Daarna `GSVoiceCodec.register(...)`. **Dit is de naad waarin een Opus-GDExtension past**: Godot stelt GDScript geen Opus-encoder beschikbaar, en de twee meegeleverde codecs zijn wat de taal kan.
+  </Param>
+  <Param name="Subklasse van GSVoiceSource / GSVoiceSink">
+    `start`, `stop`, `has_frame` / `can_accept`, `read_frame` / `write_frame`, `is_running`, `describe`.
+  </Param>
+  <Param name="Signalen">
+    `talking_changed`, `speaker_changed`, `frame_sent`, `speech_relayed`, `speech_refused`, `capture_failed`. Die plus `input_level()` is wat een voice-HUD nodig heeft; het tekenen is aan je game of aan [`gs-ui`](/learn/godot/addons/gs-ui).
+  </Param>
+</Params>
+
+## Wat er bewust niet in zit
+
+- **Opus.** De codec-interface bestaat zodat een GDExtension erin kan worden geplaatst.
+- **Echo- en ruisonderdrukking.** Beide zijn echte signaalverwerking en horen in een GDExtension. Push-to-talk is de reden dat dit zonder bruikbaar is.
+- **Een voice-UI.**
+- **Een transport.** `send_fn` neemt bytes, precies zoals in [`gs-net`](/learn/godot/addons/gs-net).
+- **Bewijs dat de microfoon werkt.** De apparaatlaag heeft een audioapparaat nodig, dus de headless suite kan die niet dekken en zegt dat, in plaats van je het zelf te laten ontdekken.
+
+<Callout type="warning" title="`AudioServer` meldt een werkende geluidskaart terwijl er geen is">
+In een headless run is `get_mix_rate()` 44100, `get_input_device_list()` is `["Default"]` en `get_output_latency()` is 0.0. Alleen `get_driver_name()` zegt `"Dummy"`. Een capaciteitscontrole op basis van een van de andere slaagt op een machine zonder enige audio, en het symptoom is een opname die voor altijd stilte teruggeeft zonder dat iets een probleem meldt.
+</Callout>
+
+<Related>
+- [`gs-moderation`](/learn/godot/addons/gs-moderation): de demping die een herverbinding overleeft
+- [`gs-server`](/learn/godot/addons/gs-server)
+</Related>

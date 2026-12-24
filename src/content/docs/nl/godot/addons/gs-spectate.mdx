@@ -1,0 +1,72 @@
+---
+title: "gs-spectate"
+description: "Wie naar wie kijkt, wat de server laat zien en waar de camera staat: observatiemodi, een force-camerabeleid, de deathcam-keten en een uitzendvertraging."
+navTitle: "gs-spectate"
+order: 210
+badge: new
+keywords:
+  - "spectate"
+  - "spectator"
+  - "observer"
+  - "camera"
+  - "death cam"
+  - "freeze cam"
+  - "broadcast delay"
+source:
+  - dev02:godot/gs-spectate/README.md
+---
+
+`gs-spectate` beslist naar wie een toeschouwer mag kijken en berekent waar zijn camera moet staan. Het is eerst een systeem voor eerlijke competitie en dan pas een camera: de camera is vier regels vectorrekenen, en de rest bestaat omdat toeschouwersbeelden gebruikt worden om vals te spelen.
+
+Vereist `gs-core`.
+
+## Gebruik
+
+```gdscript
+var spectate := GSSpectatorManager.new()
+spectate.participants_fn = roster.keys
+spectate.team_fn = match_node.team_of
+spectate.alive_fn = world.is_alive
+spectate.pose_fn = world.eye_transform_of     # eyes, not the body's origin
+spectate.setup()
+add_child(spectate)
+
+spectate.next_target(me)
+spectate.set_mode(me, GSSpectatorView.Mode.CHASE)
+```
+
+Daarna, apart, eens per tick en eens per frame:
+
+```gdscript
+spectate.advance(tick)
+camera.global_transform = spectate.camera_of(me)
+```
+
+Het berekent een transform en raakt geen camera aan, waardoor één manager een 3D-rig, een 2D-rig (`camera_2d_of` geeft een positie en een hoek) en een headless suite kan bedienen.
+
+Een client bouwt zijn doorbladerlijst uit `targets_for(me)` en maakt regels grijs met `may_watch(me, them)`, dus hij toont nooit een naam die de server zou weigeren.
+
+## De twee regels aan serverkant
+
+| | |
+| --- | --- |
+| **Force camera** | `all`, alleen het eigen team, of niemand, met de nummering die beheerders al uit hun hoofd typen. "Alleen eigen team" dwingt ook first person af, omdat een volgcamera achter een teamgenoot om hoeken kijkt waar die teamgenoot niet omheen kan kijken. |
+| **Uitzendvertraging** | De camera bemonstert een tick in het verleden, zodat een toeschouwer geen live inlichtingenbron is. Negentig seconden is de gebruikelijke standaard voor uitzendingen; op een competitieserver zijn het er een paar. |
+
+## De deathcam-keten
+
+```gdscript
+spectate.on_death("ada", where_they_fell, "bob", tick)
+```
+
+Deathcam op het lichaam, freezecam op de killer, dan een echt doel: drie timers die aan elkaar overdragen. De laatste overdracht is degene die een game die dit zelf schrijft meestal mist, waardoor de speler naar zijn killer blijft kijken tot de respawn.
+
+Een blind berekende volg- of deathcamera kan in een muur belanden. Zet `camera_world` (en `camera_mask` op de collisielagen van het level) op elke client die een 3D-toeschouwerscamera tekent, dan worden beide via de `GSCameraProbe` van gs-core uit het level getrokken: de volgcamera richting het oog van het doel, de deathcamera naar een punt boven de plek waar hij viel, en daarna opnieuw op de killer gericht. Ligt het level tussen de deathcamera en de killer, dan wijkt hij van het lichaam terug aan de kant weg van de killer en kijkt in plaats daarvan naar het lichaam, eens per dood beslist zodat een killer die door een deur stapt de camera niet tussen twee plekken laat springen. Er is één probe per kijker, die tot `forget` bewaard blijft. De demping ervan dient alleen om uit een muur te blijven; het is geen smoothing. Niet ingesteld is de transform precies wat hij was, en dat wil een server of een 2D-game.
+
+Roep het aan waar de timers lopen: de autoriteit. Een spiegelende client draait geen timers, dus `on_death` wordt daar geweigerd; de client krijgt de keten via de wire-vorm van de view, die de doodspositie meedraagt zodat een deathcamera niet vanuit de wereldoorsprong getekend wordt.
+
+<Related>
+- [gs-team](/learn/godot/addons/gs-team): het kantbewuste beleid dat hierop ligt
+- [gs-player](/learn/godot/addons/gs-player): een toeschouwer is een deelnemer zonder lichaam
+- [gs-match](/learn/godot/addons/gs-match): waar "de ronde is voorbij" vandaan komt
+</Related>

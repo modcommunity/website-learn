@@ -1,0 +1,103 @@
+---
+title: gs-settings
+description: "As definições como um documento delimitado: entradas declaradas com tipos e intervalos, três âmbitos (incluindo os poucos que um servidor pode limitar mas nunca ler), escritas atómicas com debounce, migrações e chaves desconhecidas mantidas para um downgrade."
+navTitle: gs-settings
+order: 430
+badge: new
+keywords:
+  - "settings"
+  - "options"
+  - "preferences"
+  - "schema"
+  - "scopes"
+  - "fingerprint"
+  - "migration"
+  - "clamp"
+source:
+  - dev02:godot/gs-settings/README.md
+---
+
+O `gs-settings` declara as definições de um jogo uma única vez, com tipos, intervalos e âmbitos, e guarda-as através de um armazenamento substituível. A alternativa, um dicionário com o que alguém calhou de gravar, não pode ser enumerada nem validada, e uma chave mal escrita é indistinguível de uma definição que ninguém escolheu ainda.
+
+Requer `gs-core`.
+
+## Utilização
+
+```gdscript
+schema.add(GSSettingsDef.number(&"master_volume", 0.8, 0.0, 1.0, &"audio"))
+schema.add(GSSettingsDef.integer(&"fov", 90, 70, 120, &"video")
+    .with_scope(GSSettingsDef.Scope.SERVER_CLAMPED))
+
+var settings := GSSettingsManager.new()
+settings.schema = my_schema
+settings.local_store = GSSettingsStoreFile.new()
+settings.app_namespace = &"my_game"
+settings.shared_namespace = &"tmc_account"      # optional
+add_child(settings)
+settings.setup()
+
+settings.get_float(&"master_volume")
+settings.set_value(&"master_volume", 0.4)       # saved, debounced, atomically
+```
+
+Um ecrã enumera o esquema, uma consola completa a partir dele, um armazenamento valida contra ele e uma migração reescreve contra ele, pelo que uma definição nova aparece nos quatro sem editar quatro ficheiros.
+
+`to_config()` devolve um `GSConfig` cujas propriedades são as chaves do esquema, e o [gs-ui](/learn/godot/addons/gs-ui) gera um painel a partir de qualquer `GSConfig`: o ecrã de definições fica de graça e nada neste addon nomeia um `Control`. O `from_config` vai no sentido inverso, derivando um esquema de um `GSConfig` que o projeto já tem.
+
+## Três âmbitos
+
+| | |
+| --- | --- |
+| `DEVICE` | Resolução, dispositivo de áudio, número de threads. **Nunca** sincronizado: uma resolução sincronizada estraga-se sempre que um jogador muda de máquina. |
+| `ACCOUNT` | Sensibilidade, mira, legendas, idioma. Guardado sob `shared_namespace`, pelo que dois jogos que escolham o mesmo nome partilham uma sensibilidade. |
+| `SERVER_CLAMPED` | Campo de visão, modelos de arma, terceira pessoa. Um servidor pode limitá-los. |
+
+**Ganha a escolha mais recente de uma definição de conta, chave a chave.** Tanto o documento do próprio jogo como o partilhado contêm todas as chaves de conta, e cada um regista quando um valor foi escolhido pela última vez (`stamps` ao lado de `values`, `_stamps` ao lado dos valores planos no documento partilhado). Ao carregar, usa-se o valor partilhado se o seu carimbo for pelo menos tão recente, e ao gravar volta-se primeiro a ler o documento partilhado e faz-se o mesmo, pelo que um jogo aberto há uma hora não reescreve uma sensibilidade que outro jogo alterou nem continua a mostrar a antiga. «O documento partilhado ganha sempre» só adiaria a alteração perdida para a gravação seguinte, e «a cópia local ganha» significaria que uma alteração nunca chega a um jogo que já gravou uma vez. Uma reposição é carimbada como qualquer outra escolha. Ficheiros anteriores aos carimbos contam como nunca escolhidos, pelo que o valor partilhado ganha uma vez. Os carimbos usam o relógio do sistema, pelo que duas máquinas com relógios diferentes decidem entre si.
+
+## Um valor que ninguém escolheu segue o seu valor predefinido
+
+Um documento guarda todos os valores, pelo que um valor igual ao predefinido parece uma escolha. Por isso o documento regista o valor predefinido sob o qual cada valor foi gravado (uma secção `defaults` ao lado de `values`): um valor que ainda está no predefinido da altura passa para o novo quando uma build o altera, uma única vez, e um valor diferente do registado é mantido. Um documento gravado antes desse registo não tem predefinidos, pelo que uma definição declara o que já foi com `with_previous_defaults([...])` (`previous_defaults` no `GSSettingsDef`), e um valor guardado igual a um deles muda uma vez. Um jogador que escolheu mesmo o antigo predefinido perde essa escolha, o preço de não deixar todos os outros no valor antigo para sempre. Nunca retire a secção `defaults`: não é uma definição nem uma chave desconhecida, e é reescrita em cada gravação.
+
+## Um servidor pode limitar, mas nunca ler
+
+Limitar o campo de visão é uma regra competitiva legítima. Pedir a um cliente que comunique as teclas atribuídas, o dispositivo de áudio ou a resolução do ecrã é uma **impressão digital**: um identificador estável construído a partir de definições, que sobrevive a uma conta nova e a todos os banimentos de um moderador. Neste addon não existe qualquer sentido de leitura.
+
+Um limite é uma fronteira, não um valor:
+
+```gdscript
+settings.apply_server_clamps({"fov": 90})
+settings.get_value(&"fov")      # 90 for a player who wanted 110
+settings.chosen_value(&"fov")   # 110, what the screen shows
+```
+
+O que se grava é a escolha, nunca o limite. Os jogos que erram nisto erram no mesmo sentido, e o sintoma é uma definição que parece repor-se sozinha a cada ligação.
+
+## Escritas
+
+Com debounce de algumas centenas de milissegundos, para que arrastar um controlo deslizante seja uma só escrita, e escritas de forma atómica através de um ficheiro temporário e de uma mudança de nome: um jogo que grava ao sair perde as definições sempre que falha, e é no encerramento que a falha é mais provável. Na web, `user://` é um espelho IndexedDB, pelo que cada caminho de escrita o descarrega.
+
+## Sincronização de conta
+
+Quando o [gs-auth](/learn/godot/addons/gs-auth) tem um jogador com sessão iniciada, um gestor que grava num ficheiro mantém também uma cópia na conta dele, pelo que as escolhas o seguem para outra máquina. Não há nada para chamar. Defina `cloud_sync = false` no gestor antes de `setup()` para desligar.
+
+- O ficheiro continua a ser a verdade. As alterações são enviadas alguns segundos depois da última. Sem sessão ou sem ligação, as definições são apenas locais.
+- As definições `ACCOUNT` são partilhadas por todos os jogos que o jogador usa. As `SERVER_CLAMPED` são mantidas por jogo, tal como o jogador as escolheu e nunca como um servidor as limitou. As `DEVICE` e as `private` nunca saem da máquina.
+- Ganha a escolha mais recente de cada definição.
+
+Outro addon pode sincronizar uma secção própria através do serviço `gs_account_sync`: `provide(section, read, adopt)`.
+
+<Callout type="info" title="As chaves desconhecidas são mantidas, e é esse o caminho do downgrade">
+Um jogador que usa uma build mais recente, altera uma definição que ela
+acrescentou e volta atrás perdê-la-ia em silêncio, e voltaria a perdê-la sempre.
+A metade desconhecida é guardada ao lado da conhecida e reescrita intacta.
+
+Um ficheiro editado à mão perde uma linha, não todas: um valor fora do intervalo
+é corrigido, um valor ilegível volta ao predefinido, e os dois casos são
+comunicados em separado porque são coisas diferentes para dizer a um jogador.
+</Callout>
+
+<Related>
+- [gs-ui](/learn/godot/addons/gs-ui): desenha o painel
+- [gs-console](/learn/godot/addons/gs-console): completa a partir do esquema
+- [Convenções](/learn/godot/conventions#a-configuração-é-em-camadas-igual-em-todo-o-lado): a regra das camadas
+</Related>

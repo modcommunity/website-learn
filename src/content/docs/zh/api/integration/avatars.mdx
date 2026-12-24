@@ -1,0 +1,123 @@
+---
+title: "虚拟形象"
+description: "通过玩家的限定范围密钥读取和发布其虚拟形象、文档格式，以及服务器为何永远无法得知账户 id。"
+order: 50
+keywords:
+  - "cosmetics"
+  - "skins"
+  - "character"
+  - "backbone"
+  - "gs-user-avatar"
+  - "godot"
+  - "scoped key"
+source:
+  - docs/api/avatar-protocol.md
+  - src/app/api/integration/v1/user/[key]/avatar
+  - src/app/api/avatar/v1
+---
+
+玩家的虚拟形象会跟随他在各服务器间移动。游戏通过这些接口读取玩家的外观，并在具备第二个作用域时代表其发布更改。
+
+开源 Godot 插件 [`user-avatar`](https://github.com/gamespice-platform/user-avatar) 调用的正是它们，该插件是整个协议的参考实现：如果它与本页不一致，以代码为准，本页即为错误。下文是本站接入方需要了解的内容。
+
+## 接口
+
+<Endpoint method="GET" path="/api/integration/v1/user/{key}/avatar" auth="Integration" scope="AVATAR_READ">
+该玩家的外观。
+</Endpoint>
+
+```json
+{
+  "avatar": {
+    "version": 1,
+    "schema_id": "builtin",
+    "parts": { "top": "top.jacket" },
+    "colours": { "top": ["2b4c7e"] }
+  },
+  "digest": "81ac5b2e0a82a697",
+  "schema": { "id": "builtin", "version": 1 },
+  "saved": true,
+  "twoD": { "url": "https://…/avatar-2d.png", "digest": "3f1c…", "width": 128, "height": 128 },
+  "updatedAt": "2026-08-27T10:04:00.000Z"
+}
+```
+
+`saved` 很有用。文档永远不会缺失——从未打开过编辑器的玩家会得到架构的默认值，即一个穿好衣服的形象而非空白——因此这是区分“这就是他”与“任何人都长这样”的**唯一**方式。
+
+`digest` 为十六个字符，使三十名玩家的计分板可以携带三十个摘要，只拉取尚未持有的文档。
+
+<Endpoint method="PUT" path="/api/integration/v1/user/{key}/avatar" auth="Integration" scope="AVATAR_WRITE">
+代表玩家发布文档。
+</Endpoint>
+
+<Endpoint method="DELETE" path="/api/integration/v1/user/{key}/avatar" auth="Integration" scope="AVATAR_WRITE">
+忘记它。下一次读取将回退到资源集的默认值。
+</Endpoint>
+
+`PUT` 请求体就是虚拟形象文档本身：`version`（整数）、`schema_id`（最多 64 个字符）、`parts`（插槽到部件 id，两者最多 64 个字符）和 `colours`（插槽到最多三个颜色字符串，每个最多 16 个字符）。所有字段都是可选的。响应是按读取时相同格式返回的已存储文档。`DELETE` 返回 `{ "ok": true }`。
+
+不是由字母、数字、`_` 或 `-` 组成的 8 到 64 个字符的 `{key}` 不可能属于任何人，返回 `404` 和 `No such player.`，与来自其他作用域的密钥相同。当网站关闭虚拟形象功能时，所有方法改为返回 `404` 和 `Avatars are not available on this site.`。
+
+写入是**独立于读取的作用域**，因为它会改变该成员在网站和所有其他游戏中的外观。几乎每台服务器都需要绘制玩家；几乎没有服务器需要给他们换装。
+
+有两个公开读取完全不需要凭据，因为它们描述的是内容而非某个人：
+
+| | |
+| --- | --- |
+| `GET /api/avatar/v1/schema` | 资源集，格式为 `GSAvatarSchema` |
+| `GET /api/avatar/v1/manifest` | 同一资源集的网站自有格式 |
+
+请缓存架构。只有当管理者部署新资源时它才会变化——以周计而非秒计——响应会在 `Cache-Control` 中说明。
+
+## 玩家密钥
+
+<Callout type="danger" title="`{key}` 不是成员 id">
+它按作用域派生，因此**同一成员在每台服务器上是不同的密钥**。两名管理者无法通过比对日志重建某人在平台上的行踪。
+</Callout>
+
+```
+key = base64url(HMAC-SHA256(secret, scope + U+001F + account_id))[:22]
+```
+
+- **`scope`** 标识服务器或社区。此处即凭据自身的目标——`server:412`、`app:7`。
+- **`secret`** 永远不会离开我们。整个机制依赖这一特性：能够自行计算派生结果的服务器可以自己关联玩家，作用域隔离就形同虚设。
+- 它是**带密钥的 MAC，而不是哈希。** 账户 id 的无密钥哈希可以通过枚举全部用户来逆推，大约只需一秒。
+- **22 个 base64url 字符**（132 位），因为密钥要粘贴到日志、封禁文件和 URL 中，43 个字符根本没法用。
+
+密钥对该玩家在该服务器上保持稳定——因此封禁、资料和虚拟形象都能正常工作——而在其他任何作用域中都不同。
+
+你的凭据**只能在自身作用域内**解析密钥。来自另一台服务器作用域的密钥返回 `404`，与未知玩家相同。
+
+### 你的服务器如何获得密钥
+
+**来自连接票据（推荐）。** `gs-auth` 的票据流程签发一个短时效、限定受众、一次性使用的签名令牌，服务器离线验证。限定范围密钥包含在其中，因此服务器既得知密钥，**也**确认玩家确实是该密钥所指的人。
+
+**来自客户端**，通过 [`POST /api/app/v1/play/scope-key`](/learn/api/app/play#限定范围的玩家密钥)。更简单，对友好环境的部署足够——但密钥是**标识符，而非证明**：客户端可以出示别人给它的密钥。这样做换来的只是穿上另一名玩家的装扮，因为密钥背后的一切都限定在你自己的凭据范围内。在要紧的场合请使用票据。
+
+## `404` 是正常响应
+
+首次游玩的玩家是常见情况，客户端必须把 `404` 视为“该玩家还没有虚拟形象”，而非故障。把它当作错误的服务器会拒绝每一位新玩家。
+
+## 哪些会被修复，唯一不会的是什么
+
+写入时，**`schema_id` 不同**的文档返回 `409`（`{ "error": "…", "reason": "…" }`）：其中的内容在这里毫无意义，因此没有可修复的东西——而悄悄把玩家重置为默认值却报告成功，会让人丢掉花了十分钟做好的虚拟形象。
+
+其他情况一律降级而非拒绝：未知部件回退到插槽默认值，放错插槽的部件被丢弃，调色板之外的颜色予以保留。下架某个部件或新增必填插槽会使所有现有文档失效，拒绝它们意味着一个月没登录的玩家会加载出错误，而不是只换了一顶略有不同的帽子。
+
+<Callout type="info" title="玩家自己的客户端使用另一个地址">
+`GET` 和 `PUT /api/app/v1/avatar` 是以“我”寻址的同一批文档，由玩家自己的应用令牌认证。该地址刻意不含限定范围密钥：作用域隔离是为了让*服务器*无法关联玩家，而查询自己的人没有什么需要防范的。
+</Callout>
+
+## 重放保护
+
+写入可以携带 `ts`（Unix **秒**）和 `nonce`，与[其他所有接入写入](/learn/api/authentication#写入的重放保护)完全一样。
+
+它们在这里的价值低于统计接口——重放的 `PUT` 只是重写同一个虚拟形象，重放的 `DELETE` 只是删除已删除的内容，两者都是幂等的。它们限制的是*被截获*的发布请求在多长时间内仍然有用。
+
+它们**不属于文档的一部分**，绝不能当作插槽处理。
+
+<Related>
+- [游玩与虚拟形象](/learn/api/app/play)——玩家自己的那一半
+- [统计](/learn/api/integration/stats)——同一限定范围密钥，用于数值
+- [你的个人资料](/learn/account/profile)
+</Related>

@@ -1,0 +1,122 @@
+---
+title: "クライアントを GSGameClient に移行する"
+description: "GSGameClient はゲームクライアントが子ノード 1 つとして追加するプラットフォーム層です（ロード画面、設定と Escape のメニュー、コンソール、スコアボード、ポインター、入力ブロック）。クライアントの移行手順と、今後追加される電話の画面フィットを説明します。"
+navTitle: GSGameClient
+order: 35
+badge: new
+keywords:
+  - "GSGameClient"
+  - "client"
+  - "loading cover"
+  - "settings menu"
+  - "input block"
+  - "phone"
+  - "touch"
+  - "screen fit"
+  - "migration"
+source:
+  - dev02:godot/gs-game/docs/client-migration.md
+  - dev02:godot/gs-game/docs/design.md
+  - dev02:godot/gs-game/addons/gs_game/runtime/gs_game_screen_fit.gd
+---
+
+[`gs-game`](/learn/godot/addons/gs-game) は*サーバー*を一度で配線します。`GSGameClient` は*クライアント*に対して同じことをします。ロード画面、設定と Escape のメニュー、コンソール、HUD のテーマ、Tab のスコアボード、M のマップ一覧、ポインター、入力ブロック、ブラウザのファイルシステムのフラッシュです。どのゲームもこれらを手で書いていて、ロード画面にまだ手が回らなかったゲームは単になしで済ませていました。
+
+**これは基底クラスではなく子ノード**なので、クライアントは今あるルートをそのまま使えます。ゲームはこれを追加し、自分が持つ部品を渡し、`setup()` を呼び、プラットフォームが担うようになったコードを削除します。
+
+<Callout type="info" title="新しいゲームを始める">
+`game-template` リポジトリから始め、`ci` のリゾルバースクリプトで必要なアドオンをリンクし、以下の手順に従ってゲームの `./game.sh test` を実行します。既存のクライアントを移行する場合も同じ手順です。
+</Callout>
+
+## 手順
+
+1. **`_ready` の最初に追加します。** ワールド、HUD、カメラを作る前に追加すると、ロード画面が最初に描画されます。
+
+   ```gdscript
+   platform = GSGameClient.new()
+   platform.name = "Platform"
+   platform.spawned_fn = func() -> bool: return player != null
+   add_child(platform)
+   link = platform.link
+   offline = platform.offline
+   ```
+
+   `platform.link` と `platform.offline` は、ゲーム独自のクライアントリンク検索とオフライン判定を置き換えます。追加の待機（マップのダウンロードや、コースの構築など）は `platform.gate` に載せます。2D ゲームは `require_camera` と `capture_pointer` をオフにします。
+
+2. **部品を渡してから `setup()` を呼びます。** HUD、チャットボックス、設定がバインドする対象がすべて存在してからです。
+
+   ```gdscript
+   platform.settings = MySettings.new()   # your GSMenuSettings subclass; unset is the stock one
+   platform.hud = hud_root
+   platform.chat = chat
+   platform.board_snapshot_fn = board_snapshot
+   GSLog.result(CHANNEL, "the platform", platform.setup())
+   platform.input_blocked_changed.connect(_suspend_input)
+   ```
+
+3. **`setup()` の後**で、これまでどおり設定をカメラ、オーディオ、エフェクト、視点にバインドし、スコアボードの列と並び順を設定します。
+
+4. **`input_blocked_changed` で入力を止めます。** クライアントが持つすべてのサンプラーに対する 1 つのハンドラーが、以前のメニュー状態とチャット入力のハンドラーを置き換えます。
+
+5. **プロジェクトを再インポートします。** `GSGameClient` は新しい `class_name` で、各プロジェクトは自分のクラスキャッシュを持っています。
+
+## ゲームが削除するもの
+
+ロードゲートの構築、コンソールの構築とその HUD 追従呼び出し、メニューのビジーフラグ、スコアボードへの供給と Tab 長押しの処理、マップ一覧の準備、手でマウスモードを設定しているすべての箇所、入力を止めるだけだったチャットフックです。残るのはゲーム固有のもの、つまり HUD、Tab と M 以外のキー、スコアボードの列、サンプラー、カメラです。
+
+## ゲーム独自のやり方のためのフック
+
+どれも追加型です。触らなければ既定の動作のままです。
+
+<Params>
+  <Param name="set_hud / set_chat">
+    プラットフォームより後に HUD やチャットを作るゲームは、メニューを自分で配線する代わりに、存在するようになった時点で渡します。
+  </Param>
+  <Param name="cover_scene / cover">
+    独自のロード画面。ノードを追加する前に設定します。未設定なら標準のものが使われます。
+  </Param>
+  <Param name="pointer_fn">
+    プラットフォームがポインターを取り戻そうとするたびに問い合わせます。false を返すと自由なままになります。
+  </Param>
+  <Param name="hold_pointer / release_pointer">
+    ゲーム自身が描くモーダル向けです。カウントではなくキーで管理するので、2 つのモーダルでアンダーフローすることはありません。
+  </Param>
+  <Param name="menu / adopt_menu">
+    独自のメニューを作ったゲームでも、設定ノードを渡さずに入力ブロック、HUD テーマ、Tab と M が使えます。
+  </Param>
+  <Param name="gate_only">
+    チャットのキーボードと入力ブロックだけを配線します。設定、メニュー、コンソール、ボード、ポインターキャプチャはありません。
+  </Param>
+  <Param name="escape_releases_pointer">
+    キャプチャ中のポインターは最初の Escape で解放され、次の Escape でメニューが開きます。
+  </Param>
+</Params>
+
+## 落とし穴
+
+- **ロード画面は上がるまで入力をブロックします。** クライアントを起動するテストは、操作やマウス移動の前にロード画面が消えるのを待つ必要があります。
+- **`spawned_fn` が true になるのは、プレイヤーを表示できるときだけにしてください。** 3D ゲームはカメラも条件に含めます。`require_camera` がオフでない限り、ゲートは現在のカメラも待ちます。
+- **ゲートをパスで探さないでください。** `platform.gate` を使います。
+- **`setup()` は 1 回だけ実行されます。** 2 回目の呼び出しは状態エラーを返します。
+- **基底クラスの代わりにメニューやコンソールのクラス名を指定しないでください。** 古いクライアントシェルで動く配信ゲームも、パースできなければなりません。
+
+## 電話の画面フィット（予定）
+
+<Callout type="warning" title="まだリリースされていません">
+これはまだマージされていない `gs-game` のブランチにあります。以下の名前はリリースまでに変わる可能性があります。
+</Callout>
+
+タッチ画面では、標準のウィンドウストレッチはゲームを黒帯で囲み、画面上のボタンは作られたサイズのままになります。電話では指先より小さくなることがあります。`GSGameScreenFit` は両方を解決します。
+
+- ウィンドウを **aspect expand** に切り替えるので、左右の黒帯はなくなります。
+- **短辺が HUD のデザインの高さ**になるようにキャンバスを決めるので、横向きの電話でも HUD の部品が拡縮なしで収まります。
+- ディスプレイの実際の DPI から**タッチボタンをミリメートル単位で**決め、実ピクセルでの下限も設けます。Web と headless 実行では DPI は推測値なので、保証されるのはピクセルの下限だけです。
+- `fit_touch_buttons` は、ボタンのまとまりをディスプレイの**セーフエリア**内（ノッチや角丸を避けた範囲）に保ち、スケール係数や DPI が変わったら合わせ直すよう依頼します。
+
+`use_screen_fit` がオンで、プラットフォームがタッチ画面を報告すると、`GSGameClient` はルートウィンドウに 1 つ取り付けます。ゲームはクライアントを追加する前に `screen_fit` を代入して調整するか、`use_screen_fit = false` で無効にできます。ウィンドウが復元されると（クライアントが終了すると）、元のストレッチに戻ります。
+
+<Related>
+- [`gs-game`](/learn/godot/addons/gs-game)：同じ切り出しのサーバー側
+- [`gs-menu`](/learn/godot/addons/gs-menu) と [`gs-console`](/learn/godot/addons/gs-console)
+- [ゲームを作る](/learn/godot/build-a-game)
+</Related>

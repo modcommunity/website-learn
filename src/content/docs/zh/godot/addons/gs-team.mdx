@@ -1,0 +1,102 @@
+---
+title: gs-team
+description: "比对局存活更久的阵营：带颜色和友军伤害规则的定义，加入、切换和锁定策略，确定且可解释的自动平衡，以及建立在鸭子类型 gs-spectate 之上的观战部分。"
+navTitle: gs-team
+order: 80
+badge: new
+keywords:
+  - "team"
+  - "teams"
+  - "sides"
+  - "autobalance"
+  - "balance"
+  - "friendly fire"
+  - "spectator"
+  - "switch"
+source:
+  - dev02:godot/gs-team/README.md
+---
+
+`gs-team` 保存的是服务器拥有的阵营，而不是对局拥有的阵营。[gs-match](/learn/godot/addons/gs-match) 的队伍属于对局，会随对局一起重置。这对死斗模式来说是正确的，但对这样的服务器就错了：有人加入蓝队，打了四张地图，并期望自己仍然是蓝队。
+
+需要 `gs-core`。[gs-spectate](/learn/godot/addons/gs-spectate) 是可选的，源码中从不按名称引用它。
+
+## 用法
+
+```gdscript
+var teams := GSTeamRoster.new()
+teams.teams  = GSTeamSet.standard_pair()        # blue, red, unassigned, spectator
+teams.policy = GSTeamPolicy.competitive()
+teams.alive_fn = func(key): return roster.get_record(key).alive
+add_child(teams)
+teams.setup()
+
+teams.add("ada")                                  # onto the smaller side
+teams.request_switch("ada", &"red", tick)         # enforces the whole policy
+teams.rebalance(tick)                             # between rounds
+
+if teams.are_enemies(shooter, victim):
+    apply_damage()
+```
+
+每次拒绝都带有一句话并触发 `switch_refused`（“You switched recently. 22 seconds to go.”），因为“我点了之后什么都没发生”是最糟糕的回应。
+
+## 四个条目，而不是两个
+
+`standard_pair()` 包含蓝队、红队、**未分配和观战者**。已连接但尚未选择的玩家既不在队伍中也没在观战，而没有为该状态设置 id 的集合会用空字符串表示它，于是根据执行的是哪种比较，它要么什么都不匹配，要么什么都匹配。
+
+混战是开启友军伤害的一支队伍，而不是“没有队伍”：如果按没有队伍来建模，每个使用方都要根据队伍是否存在来分支。
+
+<Callout type="warning" title="`are_enemies` 只在这里写一次">
+gs-combat、gs-chat 和 gs-spectate 都会询问它，而最自然的写法（“他的队伍是不是不是我的队伍”）会让**观战者成为所有人的敌人**。
+</Callout>
+
+## 自动平衡是确定且可解释的
+
+被换边等于为服务器的算术受罚，因此 `GSTeamBalance` 中的每个函数都是静态的，接收人数而不是玩家名单：
+
+```gdscript
+GSTeamBalance.moves_to_balance({&"blue": 6, &"red": 2}, order, 1)
+# [ {from: blue, to: red}, {from: blue, to: red}, {from: blue, to: red} ]
+
+GSTeamBalance.explain(&"blue", &"red", "ada", 6)
+# "ada moved from blue to red: the sides were 6 apart"
+```
+
+从字典计算出的决定可以打印、记录、重放和争论。移动谁是一项策略选择（`newest`、`lowest_score`、`random`、`oldest`），默认是 `newest`，因为最近加入的人对自己所在阵营投入最少。除非服务器指定，否则不会移动任何存活的玩家。
+
+## 它驱动 gs-match，而不是与之竞争
+
+```gdscript
+teams.bind_match(match_node.teams)
+```
+
+鸭子类型：如果对象有 `assign(key, index)` 就调用它，否则什么都不做。**方向很重要**：权威在这里，对局只是被告知。较晚绑定时会推送所有已分配的玩家，因此不会出现悄无声息的半配置状态。
+
+## 观战部分
+
+`GSTeamSpectate` 把命名阵营桥接到 [gs-spectate](/learn/godot/addons/gs-spectate) 的编号阵营，并保存回合与队伍中的观看策略。
+
+| | |
+| --- | --- |
+| `spectators_see_everybody` | 开启。主动离场观战的人本回合不会回来。 |
+| `dead_see_enemies` | 关闭。死亡玩家报点是竞技多人游戏中最古老的问题。 |
+| `open_after_round` | 开启。回合胜负已定，没有什么可泄露的了。 |
+| `fall_back_when_team_gone` | 开启。没有目标可看的摄像机会让人以为游戏卡死了。 |
+
+索引从零开始，只计算*参赛*阵营，因此观战阵营和未分配的等待区都得到零，强制视角规则无需任何一个插件了解对方即可生效。这里的差一错误不会导致崩溃：它会颠倒谁可以观看谁。
+
+gs-spectate 自身的 `force_camera` 会先生效，这里无法放宽它：叠加在上层的插件不能推翻运营者的设置。`join_spectators` 会移动玩家**并**让其开始观战，因为盯着黑屏的观战者和崩溃没有区别。
+
+## 本回合由谁担任角色
+
+`GSTeamRotation.pick(keys, want, mode, history, seed_value, wishes, may_repeat, rest_first)` 选出担任某个角色的人（猎人、触发者、驾驶员），并返回是谁以及原因，这样控制台就能回答“为什么我又是猎人”。它是纯静态函数。`RANDOM` 是带种子的抽取，会跳过上一回合的担任者；`QUEUE` 让每个人在参与过的回合中获得均等份额；`SWAP` 把角色交给之前没有担任的人。在任何模式下，意愿都优先：申请该角色的玩家排在所有人前面，要求不参与的玩家只有在本回合人手不足时才会被选中。
+
+`rest_first` 会改变 `RANDOM` 的这一行为：上一回合的担任者即使有意愿也要先休息，只有本回合人手不足时才回来。陷阱赛道需要这一点，否则每回合都自告奋勇的触发者会让别人永远按不到按钮。抽取来自 gs-core 的 `GSRandomStream`（以键命名的子流），而不是键的哈希，因此同一种子在不同引擎版本间得到相同的阵营。
+
+<Related>
+- [gs-match](/learn/godot/addons/gs-match)：它所驱动的对局内阵营
+- [gs-spectate](/learn/godot/addons/gs-spectate)：摄像机
+- [gs-player](/learn/godot/addons/gs-player) · [gs-player-class](/learn/godot/addons/gs-player-class)
+- [gs-chat](/learn/godot/addons/gs-chat)：队伍频道的受众规则
+</Related>

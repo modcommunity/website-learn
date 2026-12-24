@@ -1,0 +1,116 @@
+---
+title: "gs-party"
+description: "Parties vanaf beide kanten van het partysysteem van de TMC-website — de client van de speler die een ready-ronde naar zijn server volgt, de tracking van de gameserver, en een geboekte server die zijn boeking echt nakomt."
+navTitle: "gs-party"
+order: 194
+badge: new
+keywords:
+  - "party"
+  - "parties"
+  - "group"
+  - "ready round"
+  - "ready check"
+  - "join together"
+  - "reservation"
+  - "booking"
+  - "private server"
+  - "seat hold"
+source:
+  - dev02:godot/gs-party/README.md
+  - dev02:godot/gs-party/CLAUDE.md
+  - dev02:godot/gs-party/docs/design.md
+  - dev02:godot/gs-party/docs/history.md
+  - dev02:godot/gs-party/docs/backbone-contract.md
+  - ../website-city/docs/api/app-social.md
+  - ../website-city/docs/api/integration-api.md
+---
+
+De website heeft een compleet [partysysteem](/learn/parties) — uitnodigingen, een ready-ronde, reserveringen met voorwaarden van de eigenaar — en tot deze addon sprak geen enkele `gs-*`-addon er een woord van. `gs-party` is beide helften: de client van de **speler** en de tracking en boekingshandhaving van de **gameserver**.
+
+Vereist `gs-core`. De clients van gs-auth en de toelatingscontrole van gs-server worden via duck typing bereikt en nooit genoemd.
+
+```gdscript
+var party := GSPartyClient.new()
+var app := GSPartyBackendApp.new()
+app.client = auth          # gs-auth's GSAuthClient: it holds the token and refreshes it
+party.backend = app
+party.user_id = auth.identity().uid.trim_prefix("backbone:")
+party.connect_fn = func(url: String, _info: Dictionary) -> GSResult:
+    return await game.connect_to(url)
+add_child(party)
+
+party.member_joined.connect(func(m): hud.toast("%s joined" % m.display_name))
+```
+
+## De website is eigenaar van de party
+
+Elke client en server houdt een **snapshot**, zo vers als zijn laatste poll. Niets hier beslist iets door er een te bewerken: elke wijziging wordt aan een `GSPartyBackend` gevraagd, en het antwoord is een nieuwe snapshot. Een game houdt een van twee backends zonder te weten welke:
+
+| | |
+| --- | --- |
+| `GSPartyBackendApp` | De website, als de ingelogde speler, via de [app-partyroutes](/learn/api/app/social). |
+| `GSPartyBackendLocal` | De regels van de website in het proces uitgevoerd, op een `GSPartyLocalHub` — voor een LAN, een offline build en de testsuite. |
+
+Een weigering draagt de **eigen i18n-sleutel van de website** in `GSError.detail` (`party.join.deny.full`, `party.reserve.deny.window`), van beide backends. De sleutels zijn gecontroleerd tegen de localebestanden van de site, niet geraden — het eerste ontwerp raadde `party.join.deny.private` waar de site `needInvite` zegt. De site vertaalt ze in negen talen, en [gs-locale](/learn/godot/addons/gs-locale) kan ze in die van de speler tonen.
+
+## De onderdelen
+
+<Params>
+  <Param name="GSPartyClient">
+    De node van de speler. Pollt de party (22,5 s in een lobby, 1,5 s tijdens een ready-ronde — de site pusht niets), stuurt elke 45 s een heartbeat tegenover de 150 s verouderingstijd van de site, en vergelijkt elke snapshot tot `joined_party`, `left_party`, `member_joined`, `member_left`, `role_changed`, `stage_changed` en `ready_changed`. Als een ready-ronde opent, stuurt hij `connect_requested` uit, roept `connect_fn` aan en meldt de aankomst. Acties: `create`, `join`, `leave`, `kick`, `invite`, `start`, `set_ready`, `reserve`.
+  </Param>
+  <Param name="GSPartyServer">
+    De node van de gameserver, op [integratieroutes](/learn/api/integration/parties) die de site al lang biedt. `claim(uid, party_id)` controleert dat de speler op de roster van die party staat voordat er iets wordt gevolgd, dus een party claimen waar je niet in zit doet niets. Hij stuurt elke 15 s de absolute roster, exacte joins en leaves en ronderesultaten met plaatsen. `party_of(uid)` en `groups(uids)` zijn voor een teambalancer die parties bijeen moet houden.
+  </Param>
+  <Param name="GSPartyReservations">
+    De serverhelft van een boeking. Hoort die van de website (`use_backbone(client)`, pollt elke 30 s `GET /party/reservation`), een lokale hub (`use_hub`) of de eigenaar aan de console (`book`), en beantwoordt de toelatingsvraag die [gs-server](/learn/godot/addons/gs-server) al bij elke join stelt.
+  </Param>
+  <Param name="GSPartyReservePolicy">
+    De boekingsvoorwaarden van een eigenaar, het `ServerReservationOffer` van de site regel voor regel geport: uren in UTC (een venster mag middernacht passeren), een maximale duur die wordt afgekapt in plaats van geweigerd, alleen-als-leeg, een cooldown, openbaar of privé.
+  </Param>
+</Params>
+
+## Een geboekte server houdt zijn belofte
+
+Hiervoor was een **privé**boeking slechts een belofte op de website: niets vertelde het de gameserver, dus iedereen met het adres kwam binnen. Nu:
+
+- Een **privé**boeking laat de party toe en niemand anders, behalve wie `bypass_fn` doorlaat (meestal admins).
+- Een **openbare** boeking laat de server open maar **houdt een plek vrij voor elk lid dat nog niet is aangekomen**, gedurende `seat_hold_sec` (standaard drie minuten). Anders verliezen acht vrienden die een server boekten hem aan wie er verbindt terwijl zij de map laden.
+- Leden worden herkend aan `backbone:<userId>`, **nooit aan weergavenaam** — anders kon een vreemde binnenkomen door zich als de host te noemen. Daarom stuurt de reserveringsroute zijn leden niet geanonimiseerd.
+
+## Samen een server joinen
+
+De **ready-ronde** van een party is hoe ze zich verplaatst: de host kiest een server, iedereen hoort waar te verbinden, en de ronde start als iedereen klaar is, of als een drempel is gehaald en een aftelling afloopt. `connect_requested` vuurt **eenmaal per ronde**; teruggaan naar de lobby reset dat, dus een tweede ronde op dezelfde server wordt weer gevolgd. Zie [hoe een party joint](/learn/parties/joining).
+
+Partychat is het gegroepeerde kanaal van [gs-chat](/learn/godot/addons/gs-chat) — `GSChatChannel.group(&"party", "Party")` waarbij de `group_fn` van de router `GSPartyServer.party_of(uid)` antwoordt. gs-party tekent geen UI en routeert geen chat of voice.
+
+<Callout type="warning" title="Een boeking vervangt niemands bans">
+`GSPartyReservations` registreert zich als `gs_ban_source`, de naad die [gs-moderation](/learn/godot/addons/gs-moderation) en gs-server-security al delen. Het **legt de vorige houder vast vóór registratie** en vraagt die ook, dus een gebanned lid blijft gebanned op een geboekte server — en het geeft de naad bij afsluiten terug. Leg je hem na registratie vast, dan vindt de node zichzelf en recurseert elke toelating tot de stack het opgeeft.
+</Callout>
+
+<Callout type="warning" title="Een storing behoudt de boeking">
+Als `sync()` mislukt, blijft de boeking gelden. Het alternatief opent bij elke hik van de website een privéserver.
+</Callout>
+
+<Callout type="warning" title="Het verbindingsadres staat niet in de snapshot">
+De partysnapshot (`party/mine`, `party/{id}`) bevat geen adres; alleen `GET party/{id}/ready` wel, voor een toegetreden lid. Een client die het adres alleen uit de snapshot las, volgde op de echte site nooit een ready-ronde — `GSPartyClient.refresh()` vraagt nu de ready-weergave als een `READY`-snapshot er geen heeft.
+</Callout>
+
+<Callout type="info" title="Waarom een kick als een kick leest">
+Zodra de speler in geen party zit, antwoordt `party/mine` met `null`, wat niets over het waarom zegt. Dus haalt `refresh()` eenmaal de party op waarin hij zat en leest zijn eigen regel — `KICKED`, `BANNED` of `LEFT`. De site houdt precies daarvoor de eigen regel van de aanroeper in dat antwoord.
+</Callout>
+
+<Callout type="info" title="Party-ids zijn strings">
+Een party-id is een decimale **string**: JSON rondt getallen boven 2^53 af, en een afgerond id benoemt iemand anders' party.
+</Callout>
+
+De websiteroutes die beide helften gebruiken zijn in de main-branch van de site gemerged; of een bepaalde site ermee is uitgerold, weet de beheerder. Tegen een site zonder ze laat de app-backend elke aanroep falen met een bericht dat dat zegt.
+
+<Related>
+- [Parties](/learn/parties)
+- [Een game integreren](/learn/parties/integration)
+- [Integratie-API: parties](/learn/api/integration/parties)
+- [App-API: vrienden, presence en parties](/learn/api/app/social)
+- [`gs-friends`](/learn/godot/addons/gs-friends)
+- [`gs-matchmaking`](/learn/godot/addons/gs-matchmaking)
+</Related>

@@ -1,0 +1,205 @@
+---
+title: Authentifizierung
+description: Die drei Token-Namensräume, Bearer im Vergleich zu signierten Assertions und wie man eine Anfrage signiert, ohne je ein Geheimnis zu senden.
+order: 10
+keywords:
+  - "api key"
+  - "token"
+  - "bearer"
+  - "hmac"
+  - "signature"
+  - "oauth"
+  - "secret"
+  - "credentials"
+source:
+  - docs/api/public-content-api.md
+  - docs/api/integration-api.md
+---
+
+## Drei Namensräume
+
+| Präfix | Schnittstelle | Steht für |
+| --- | --- | --- |
+| `tmc_` | [Öffentliche Content-API](/learn/api/content) | Ein Mitglied, das seine eigenen Inhalte skriptet |
+| `tmci_` | [Integrations-API](/learn/api/integration) | Ein Programm, das über ein Element berichtet |
+| — | [App-API](/learn/api/app) | Den offiziellen Client, der für ein Mitglied handelt |
+
+Die Präfixe sind **absichtlich** verschieden, damit Zugangsdaten nie an der
+falschen Schnittstelle vorgelegt werden können: Ein an die Integrations-API gesendeter Content-Schlüssel wird
+anhand seines Präfixes abgelehnt, noch bevor irgendetwas ihn nachschlägt.
+
+## Einen Content-Schlüssel erstellen
+
+Gehe zu **Dashboard → API keys** (`/dashboard/api-keys`), fülle das Formular aus und klicke auf
+**Create key**.
+
+![Das Formular „Create a new key“](/learn/img/api/api-key-form.webp)
+
+| Feld | Was einzutragen ist |
+| --- | --- |
+| **Name** | Eine Bezeichnung, damit du weißt, welcher Schlüssel welcher ist |
+| **Authentication** | Bearer-Token oder signierte Assertion, beide unten beschrieben |
+| **Scope** | **User (all my content)** oder **Single content item** |
+| **Rate limit (per hour)** | Beginnt bei 3000 |
+| **Read**, **Write**, **Delete** | Was der Schlüssel darf. Anfangs ist nur Read angehakt |
+| **Expiration** | Optional |
+| **IP whitelist** | Optional, eine Adresse pro Zeile oder kommagetrennt. Leer erlaubt jede Adresse |
+
+Deine Schlüssel stehen unter dem Formular, jeweils mit **Regenerate** und **Delete**, und
+ein Audit-Log zeichnet die gestellten Anfragen auf. Eine Anfrage, für die der Schlüssel keine Berechtigung hat,
+ist ein `403`, ein widerrufener Schlüssel ein `401`.
+
+![Ein widerrufener Schlüssel unter „Your keys“, unter den Nutzungszählern](/learn/img/api/api-key-list.webp)
+
+Ein Content-Schlüssel funktioniert nicht an der Integrations-API, die mit `401` antwortet.
+
+## Bearer-Tokens
+
+Der Standard und das, was jeder bestehende Schlüssel verwendet.
+
+```
+Authorization: Bearer tmc_xxxxxxxxxxxxxxxxxxxxxxxx
+```
+
+Die Content-API akzeptiert auch ein bloßes Token ohne das Präfix `Bearer `. Die
+Integrations-API akzeptiert zusätzlich `X-TMC-Integration: <token>` für HTTP-Clients,
+die `Authorization` nicht setzen können.
+
+**Das Token wird nur einmal angezeigt, bei der Erstellung.** Gespeichert wird nur sein SHA-256, ein verlorenes
+Token wird also ersetzt und nicht wiederhergestellt.
+
+## Signierte Assertions (Ed25519)
+
+Die stärkere Variante, verfügbar für Content-Schlüssel und Integrationen. Zugangsdaten,
+die im **JWT-Modus erstellt wurden, senden nie ein Geheimnis**: Du hältst den
+privaten Schlüssel, wir speichern nur die öffentliche Hälfte, sodass ein vollständiger Abzug unserer Datenbank
+nichts gewährt.
+
+Jede Anfrage trägt stattdessen eine kurzlebige signierte Assertion:
+
+```
+header   { "alg": "EdDSA", "typ": "JWT", "kid": "<your key id>" }
+payload  { "iss": "<your key id>", "iat": <unix>, "exp": <unix>, "jti": "<random>" }
+
+Authorization: Bearer <base64url header>.<base64url payload>.<base64url signature>
+```
+
+Jede dieser Regeln wird durchgesetzt:
+
+<Params>
+  <Param name="alg" required>
+    **`EdDSA` ist der einzige akzeptierte Algorithmus.** Er ist nicht verhandelbar, und das
+    Token darf keinen wählen — `alg: none` und jeder Angriff durch
+    Algorithmus-Verwechslung werden abgelehnt, bevor ein Schlüssel geladen wird.
+  </Param>
+  <Param name="iss" required>
+    Muss gleich `kid` sein, und `kid` muss die auf deinen Zugangsdaten angezeigte Schlüssel-ID sein. Sie
+    hat das Präfix `tmcak_` bei einem Content-Schlüssel und `tmck_` bei einer Integration und ist **kein** Geheimnis.
+  </Param>
+  <Param name="iat" type="unix seconds" required>
+    Höchstens 300 Sekunden von unserer Uhr entfernt.
+  </Param>
+  <Param name="exp" type="unix seconds" required>
+    `exp - iat` darf **300 Sekunden** nicht überschreiten, egal was das Token erklärt. Der
+    Sinn des Modus ist, dass eine abgefangene Anfrage schnell unbrauchbar wird.
+  </Param>
+  <Param name="jti" required>
+    Pro Anfrage eindeutig und für die Dauer des Fensters gemerkt — eine
+    abgefangene Assertion kann also auch darin nicht erneut abgespielt werden. Eine wiederzuverwenden ist ein
+    `400`.
+  </Param>
+</Params>
+
+### Eine signieren
+
+```js
+import { createPrivateKey, randomBytes, sign } from 'node:crypto'
+
+const b64u = (v) => Buffer.from(JSON.stringify(v)).toString('base64url')
+const now = Math.floor(Date.now() / 1000)
+
+const head = b64u({ alg: 'EdDSA', typ: 'JWT', kid: KEY_ID })
+const body = b64u({
+    iss: KEY_ID,
+    iat: now,
+    exp: now + 60,
+    jti: randomBytes(16).toString('hex'),
+})
+const sig = sign(
+    null,
+    Buffer.from(`${head}.${body}`),
+    createPrivateKey(PRIVATE_KEY_PEM)
+).toString('base64url')
+
+const assertion = `${head}.${body}.${sig}`
+```
+
+Der private Schlüssel (PKCS#8 PEM) wird nur einmal angezeigt, bei der Erstellung, und ist nicht wiederherstellbar.
+Verlierst du ihn, generierst du den Schlüssel neu, was ein neues Schlüsselpaar und eine neue Schlüssel-ID erzeugt.
+
+### Der Modus ist fest
+
+Welche Form du gesendet hast, entscheidet ihre **Syntax**, nicht etwas, das du erklärst:
+Ein Bearer-Geheimnis ist das Präfix plus Hex, eine Assertion sind drei
+base64url-Segmente.
+
+Zugangsdaten lassen sich immer nur in ihrem eigenen Modus verwenden. Ein Bearer-Geheimnis
+für einen JWT-Schlüssel oder eine Assertion für einen Bearer-Schlüssel vorzulegen ergibt `401`. Ein Moduswechsel
+bedeutet, neue Zugangsdaten zu erstellen — das geheime Material ist ein anderes.
+
+Alles nach der Authentifizierung ist bei beiden gleich: dieselben Berechtigungen, dieselbe
+Scope-Bindung, dieselben Rate-Limits.
+
+## Was Zugangsdaten dürfen
+
+### Content-Schlüssel
+
+| Einstellung | Regelt |
+| --- | --- |
+| `canRead` | `GET` |
+| `canWrite` | `POST`, `PUT`, `PATCH` |
+| `canDelete` | `DELETE` |
+
+Darüber hinaus gilt: **Ein Schlüssel kann nie mehr, als sein Besitzer in der Oberfläche könnte**. Jeder
+Schreibvorgang durchläuft dieselbe Zugriffsprüfung wie das Bearbeitungsformular: Du musst der
+Besitzer des Elements sein, eine Schreibfreigabe dafür haben oder zum Team gehören.
+
+Zwei weitere Einschränkungen können gelten:
+
+- **Scope.** Ein auf `CONTENT` beschränkter Schlüssel ist an ein Element gebunden. Er gilt nur für
+  Typ und ID dieses Elements, sonst nichts.
+- **IP whitelist.** Anfragen von anderen Adressen werden abgelehnt. Eine leere
+  Whitelist erlaubt alle Adressen.
+
+### Integrationen
+
+Eine Integration ist an **genau ein Content-Element** und an eine Menge von
+[Scopes](/learn/api/integration#scopes) gebunden. Server-bezogene Zugangsdaten dürfen nur
+Parties auf diesem Server ändern, App-bezogene nur Parties für diese App.
+
+Eine Integration mit **leerer** Scope-Liste kann sich authentifizieren und nichts lesen —
+ein nützlicher Verbindungstest, der keinen Zugriff herausgibt.
+
+## Replay-Schutz bei Schreibzugriffen
+
+Schreib-Endpunkte der Integration akzeptieren zwei optionale Felder:
+
+```json
+{ "ts": 1753822800, "nonce": "a1b2c3" }
+```
+
+- **`ts`** — Unix-**Sekunden**, keine Millisekunden. Muss innerhalb von fünf Minuten zu
+  unserer Uhr liegen.
+- **`nonce`** — eine beliebige Zeichenfolge, pro Anfrage eindeutig. Wird für die Dauer des
+  Fensters gemerkt.
+
+Die Nonce ist optional, damit auch der einfachste Melder funktioniert, aber ein
+Plugin, das eine erzeugen kann, sollte es tun. Ein Zeitstempel ohne Nonce gibt einem
+Angreifer ein fünfminütiges Replay-Fenster; eine Nonce ohne Zeitstempel würde bedeuten,
+sich jede Nonce für immer zu merken.
+
+<Related>
+- [Rate-Limits](/learn/api/rate-limits)
+- [Fehler](/learn/api/errors)
+- [Deine Zugangsdaten verwalten](/learn/account/credentials)
+</Related>

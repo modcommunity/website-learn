@@ -1,0 +1,146 @@
+---
+title: "Guide de l'exploitant"
+description: "Installer un serveur avec server-deploy et préserver vos modifications au fil des mises à jour : quels jeux et addons il installe (cfg/content), où peut vivre chaque réglage, quelle couche l'emporte et pourquoi les secrets restent dans des fichiers."
+navTitle: "Guide de l'exploitant"
+order: 16
+badge: new
+keywords:
+  - "operator"
+  - "install"
+  - "gs-server-deploy"
+  - "setup.sh"
+  - "cfg/server"
+  - "addons.yml"
+  - "games.yml"
+  - "merge"
+  - "override"
+  - "upgrade"
+  - "layers"
+  - "secrets"
+  - "from_yaml.cfg"
+source:
+  - dev02:godot/gs-server-deploy/docs/operator-config.md
+  - dev02:godot/gs-server-deploy/docs/content-lists.md
+  - dev02:godot/gs-server-deploy/docs/configuration.md
+  - dev02:godot/gs-server-deploy/README.md
+  - dev02:godot/gs-core/docs/addon-config.md
+---
+
+Voici la page destinée à la personne qui **exploite** un serveur. [Héberger un serveur](/learn/godot/hosting) détaille ce que fait chaque réglage ; cette page explique où placer vos modifications pour qu'une mise à jour les conserve.
+
+## Installation
+
+```bash
+git clone https://github.com/gamespice-platform/server-deploy
+cd server-deploy
+./setup.sh              # find or fetch a runtime, link the addons, write ./server
+./server                # start it
+```
+
+Si la machine n'a pas Godot, `setup.sh` en télécharge une version figée et la vérifie avec une somme de contrôle conservée dans le dépôt (`--no-download` refuse de télécharger ; `--godot PATH` utilise la vôtre). `./setup.sh --full` est l'installation guidée : une dizaine de questions, chacune avec sa réponse entre crochets, d'une machine Linux nue à un serveur public. Sous Windows, utilisez `setup.bat` puis `.\server.ps1`. Les conteneurs et panneaux sont traités dans [Héberger un serveur](/learn/godot/hosting#dans-un-conteneur).
+
+L'outil serveur ne contient aucun jeu. Chaque jeu est un pack signé que le serveur installe depuis une origine de contenu, et la section suivante explique comment choisir lequel.
+
+## Modifiez `cfg/server/`, et rien d'autre
+
+<Callout type="warning" title="Ne modifiez jamais addons/, content/, le jeu ni le reste de cfg/">
+Une mise à jour les remplace, ou ce sont les valeurs par défaut livrées, et votre modification est perdue. Tout ce que vous ajustez va dans `cfg/server/`, et une mise à jour n'y touche pas.
+</Callout>
+
+Chaque addon (le système de groupes, la rotation des cartes, le vote) a un dossier à son nom, `-` s'écrivant `_` : `gs-party` devient `gs_party`. Un réglage peut vivre à quatre endroits, du plus faible au plus fort :
+
+| Couche | Dossier | Écrit par |
+| --- | --- | --- |
+| valeur par défaut de l'addon | `cfg/addons/<addon>/` | l'addon |
+| valeur par défaut du jeu | `cfg/game/<game>/<addon>/` | le jeu |
+| **votre serveur** | `cfg/server/addons/<addon>/` | **vous** |
+| **votre serveur, un jeu** | `cfg/server/game/<game>/<addon>/` | **vous** |
+
+La couche la plus forte l'emporte, et seules les clés que vous écrivez changent : tous les autres réglages gardent leur valeur par défaut.
+
+### L'ordre complet, du schéma à l'exécution
+
+Toutes sources confondues, un réglage se décide dans cet ordre, du plus faible au plus fort :
+
+1. le **schéma** : la valeur par défaut dans le code de l'addon ;
+2. le niveau **addon**, `cfg/addons/<addon>/` ;
+3. le niveau **jeu**, `cfg/game/<game>/<addon>/` ;
+4. le niveau **serveur**, `cfg/server/…` (le vôtre) ;
+5. l'**environnement** (variables `TMC_*` et `GS_*`) ;
+6. la **ligne de commande** ;
+7. une modification à l'**exécution**, comme une commande de console ou rcon.
+
+`TMC_*` n'est pas une couche à part : chaque variable devient l'argument correspondant du lanceur, et passe donc devant le YAML. C'est pour un conteneur ou un panneau sans `cfg/` à modifier.
+
+<Callout type="warning" title="Les secrets passent uniquement par fichier">
+Les mots de passe et clés sont refusés depuis l'environnement et argv (`--rcon-password` est rejeté d'office), car les deux sont visibles dans la liste des processus. Placez-les dans un fichier sous `cfg/server/`.
+</Callout>
+
+### Exemples commentés
+
+**Changer un réglage.** Pour réserver les places d'un groupe pendant 30 secondes, créez `cfg/server/addons/gs_party/party.yml` contenant `party_seat_hold_sec: 30`.
+
+**Remplacer une liste.** Un fichier de liste, comme une rotation de cartes, est remplacé en entier par le vôtre, ce qui est voulu pour « exactement ces cartes » : créez `cfg/server/addons/gs_map/maps.yml` et n'y listez que celles-là.
+
+**Ajouter à une liste.** Commencez votre fichier par `merge: true` : il s'ajoute à la liste inférieure au lieu de la remplacer ; `remove:` retire une entrée.
+
+```yaml
+merge: true
+remove: [dm_old_map]
+maps: [dm_new_map]
+```
+
+**Ne changer qu'un jeu.** Placez le fichier sous `cfg/server/game/<game>/<addon>/`, par exemple `cfg/server/game/game-fatal-contact/gs_map/maps.yml`. Les autres jeux de la même machine ne sont pas touchés.
+
+<Callout type="info" title="Les anciens chemins se chargent encore, jusqu'au 2026-12-31">
+Un fichier à plat comme `cfg/party.yml` et l'ancien dossier `cfg/server/<addon>/` fonctionnent toujours tous les deux, avec un WARN par fichier indiquant où le déplacer. Si le nouveau fichier existe, l'ancien est ignoré en entier. Après le 2026-12-31, les anciens chemins sont ignorés.
+</Callout>
+
+### Quelle couche l'a emporté
+
+`data/from_yaml.cfg` est écrit à chaque démarrage et reflète exactement ce que sont devenus vos fichiers. Une clé que le serveur ne connaît pas est signalée comme inconnue au démarrage et ne l'arrête jamais, car refuser de démarrer pour un réglage d'une version plus récente est pire que de l'ignorer.
+
+## Choisir ce qui est installé
+
+Les dépôts d'addons et les jeux ou packs que ce serveur installe sont des données qui vous appartiennent, dans deux fichiers :
+
+- `cfg/server/content/addons.yml`, les dépôts d'addons ;
+- `cfg/server/content/games.yml`, les jeux et packs.
+
+(`cfg/content/` fonctionne aussi et est le plus faible des deux.) Les valeurs par défaut livrées sont utilisées si vous n'en écrivez aucune.
+
+```yaml
+merge: true            # absent or false: your file IS the list; true: added to the default
+remove: [gs-voice]    # ids dropped after the lists are merged
+entries:
+  - gs-core                      # a git repository
+  - gs-vote@v0.2.1               # pinned to a tag or commit
+  - repo: game-fatal-contact
+    pin: v1.0.0
+    content: arena                # games.yml only: the content directory
+    maps: [dm_one, dm_two]        # the rotation, in this order
+    rotation: sequential          # sequential, random or vote
+  - pack: gamemann/surf_mesa      # a gs-cloud pack id
+    pin: 1.2.0
+```
+
+- Un **pin** est respecté tel qu'écrit ; une entrée non épinglée suit la version la plus récente de l'origine.
+- Un **pack** reste vérifié contre sa signature par [gs-cloud](/learn/godot/addons/gs-cloud). La liste dit quoi récupérer, jamais à quoi faire confiance.
+- Sans rotation indiquée, un jeu fait tourner ses cartes installées triées par nom, et plusieurs jeux tournent dans l'ordre de `games.yml`. Un fichier de rotation `maps.yml` avec poids et réglages par carte l'emporte toujours s'il existe.
+- Une mauvaise entrée (`repo` et `pack` à la fois ou ni l'un ni l'autre, un nom contenant un chemin, un pin avec des caractères étranges) échoue en nommant le fichier et le numéro d'entrée.
+
+<Callout type="info" title="games.list a disparu">
+L'ancien `games.list` à la racine du projet fonctionne encore avec un WARN jusqu'au 2026-12-31 s'il n'y a pas de `games.yml`. Déplacez-le vers `cfg/server/content/games.yml`.
+</Callout>
+
+## Suivre les versions
+
+Les addons d'un serveur changent quand le serveur redémarre sur un lock plus récent, pas quand quelqu'un pense à réinstaller. Le comportement est fixé par `TMC_AUTO_UPDATE` (ou `--auto-update`, l'option « Update addons automatically » du panneau) : `when-needed` (par défaut) met à jour quand le lock ou le shell web épinglé de la branche a bougé, `always` met à jour à chaque démarrage, `never` jamais. Si un jeu a besoin d'addons plus récents que ceux du lock, l'installateur le refuse, puis le lanceur se met à jour une fois et réessaie. Ce qui publie un lock et un shell est décrit dans [Publier une version](/learn/godot/releasing).
+
+<Related>
+- [Héberger un serveur](/learn/godot/hosting)
+- [Outils : l'outil serveur de TMC](/learn/godot/tooling#loutil-serveur-de-tmc)
+- [Publier une version](/learn/godot/releasing)
+- [Conventions : configuration en couches](/learn/godot/conventions)
+- [Référencer votre serveur sur le site](/learn/servers/listing)
+</Related>

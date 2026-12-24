@@ -1,0 +1,117 @@
+---
+title: "Navigation"
+description: "Une seule forme de ligne pour chaque type de contenu, le jeu complet de filtres, la pagination par curseur et les facettes qui alimentent un panneau de filtres."
+order: 20
+source:
+  - src/types/app-api/contract.ts
+---
+
+<Endpoint method="GET" path="/api/app/v1/browse" auth="Optional">
+Parcourez n'importe quel type de contenu. Une seule forme de réponse, quel que soit le type.
+</Endpoint>
+
+Le jeton est facultatif : une application déconnectée parcourt les mêmes lignes publiques, et le jeton sert à compter la limite (300 par minute, dimensionnée pour une adresse partagée) et à résoudre `mine`. `mine` sans jeton ne peut rien résoudre et ne filtre rien.
+
+## Une ligne pour chaque type
+
+L'application dessine une seule grille : chaque type (asset, mod, serveur, carte, article, communauté, collection, utilisateur) revient donc sous la **même forme de résumé**. La normalisation côté serveur est le seul endroit où cela peut être fait une seule fois.
+
+Un serveur porte en plus un bloc en direct ; les autres types, non.
+
+## Filtres
+
+Tous les filtres sont facultatifs, et **les filtres qu'un type ne peut pas exprimer sont ignorés plutôt que refusés**. Un panneau de filtres qui survit à un changement de type vaut mieux qu'un `400`.
+
+### Partout
+
+| Paramètre | |
+| --- | --- |
+| `kind` | Requis : `asset`, `mod`, `server`, `serverMap`, `article`, `community`, `collection` ou `user` |
+| `search` | Texte libre, jusqu'à 128 caractères |
+| `apps` | Ids d'applications, 50 au plus |
+| `categories` | Ids de catégories, 50 au plus |
+| `tags` | Ids de tags, 50 au plus |
+| `tagsOr` | **ET entre les tags par défaut** ; `true` bascule sur N'IMPORTE LEQUEL |
+| `communityId` | |
+| `ownerId` | |
+| `nsfw`, `archived` | |
+| `mine` | Les éléments de l'utilisateur connecté. Résolu côté serveur à partir du jeton, il l'emporte sur un `ownerId` explicite |
+| `environment` | `ALL` / `SERVER` / `CLIENT` : mods et assets |
+
+Les tags sont combinés par ET par défaut, car les puces de l'application se lisent comme « tous ceux-ci ».
+
+### Serveurs uniquement
+
+| Paramètre | |
+| --- | --- |
+| `onlineOnly` | |
+| `mapName` | Correspondance par sous-chaîne sur la carte actuelle |
+| `countries` | Ids de pays, issus de `/facets`, 50 au plus |
+| `os` | `WINDOWS` / `LINUX` / `MAC` |
+| `password`, `secure`, `isOfficial` | |
+| `hideEmpty`, `hideFull` | |
+| `minUsers`, `maxUsers` | **Population** actuelle |
+| `minSlots`, `maxSlots` | **Capacité**, nommée différemment pour ne pas confondre les deux |
+| `wasOnline` | Vu en ligne dans la fenêtre d'inactivité |
+| `adultAges` | Restreindre aux serveurs dont la **communauté** déclare l'un de ces âges minimaux (`NONE`, `ADULT_18`, `ADULT_21`, …), 8 au plus |
+
+<Callout type="warning" title="`wasOnline` ne signifie pas `a déjà été en ligne`">
+Il signifie « vu en ligne dans la fenêtre de suppression pour inactivité ». Le champ du site lui-même porte le même avertissement.
+</Callout>
+
+`adultAges` **ne fait qu'inclure, ce n'est jamais une liste d'exclusion** : un tableau vide ou absent n'applique aucune restriction. Rien ici ne vérifie l'âge de qui que ce soit ; on respecte ce qu'une communauté dit d'elle-même. Voir [Communautés](/learn/content/communities).
+
+### Tri et pagination
+
+| Paramètre | Par défaut |
+| --- | --- |
+| `sort` | `createdAt`. Aussi `lastEdit`, `name`, `views`, `downloads`, `rating`, `reviews`, `favorites` et, pour les serveurs, `curUsers`, `maxUsers`, `avgUsers`, `bots`, `map`, `lastOnline`, `lastScanned` |
+| `sortDir` | `desc` |
+| `timeRange` | `all` ; aussi `24h`, `7d`, `30d` |
+| `limit` | 30, de 1 à 50 |
+| `cursor` | — |
+
+Un tri qu'un type ne prend pas en charge est ignoré plutôt que refusé, et `players` est l'ancienne orthographe de `curUsers`, toujours acceptée parce que des applications installées continuent de l'envoyer. **Pagination par curseur uniquement.** Les grilles de l'application sont infinies, jamais numérotées.
+
+```json
+{
+  "items": [ ],
+  "nextCursor": "…",
+  "total": 1284
+}
+```
+
+`nextCursor` vaut `null` à la fin. `total` est présent quand le backend peut le calculer à peu de frais, et vaut `null` sinon : c'est un confort, pas un contrat.
+
+### Booléens dans une chaîne de requête
+
+Chaque drapeau booléen est ici **à activation explicite** : tout ce qui n'est pas affirmatif est lu comme faux. C'est voulu : une conversion naïve lirait la chaîne `"false"` comme `true`, exactement la mauvaise valeur par défaut pour un filtre.
+
+## Facettes
+
+<Endpoint method="GET" path="/api/app/v1/facets" auth="Optional">
+Facettes de barre latérale, pour que les filtres de l'application soient alimentés par de vraies données plutôt que par une liste codée en dur. Prend `kind` en paramètre de requête (requis), et est limité à 120 par minute.
+</Endpoint>
+
+Renvoie `apps`, `categories` et `countries`, chacun avec un `count` pour ce type. Il n'y a pas de facette de tags. Les types sans jeu (communautés, collections, utilisateurs) n'ont pas d'applications, et seuls les serveurs ont des pays, limités à ceux qui en hébergent au moins un. La configuration d'interrogation dont l'application a besoin pour sonder les serveurs d'un jeu n'est **pas** ici : c'est le bloc `query` du résumé de chaque serveur (`protocols`, `timeoutMs`, `swapGamePort`, `portOffset`), qui vaut `null` quand le jeu ne déclare aucun protocole ou que le propriétaire a masqué les détails réseau.
+
+## Un élément
+
+<Endpoint method="GET" path="/api/app/v1/content/{kind}/{id}" auth="Optional">
+La page complète d'un seul élément. Limité à 300 par minute. Un type inconnu ou un id introuvable donne `404 not_found`.
+</Endpoint>
+
+La charge de détail intègre un `summary` **identique à l'octet près à la ligne de navigation de cet élément**, si bien qu'une application venue d'une grille n'a pas à réconcilier deux versions de la même chose.
+
+Au-delà du résumé, elle porte les versions, les médias, les liens et les dépendances.
+
+### Les dépendances reviennent sous une forme étroite
+
+Une dépendance est un nom, un id, de quoi dessiner et le **type de relation**, pas un résumé complet. L'application les affiche en liste et s'en sert pour répondre à une seule question (*de quoi d'autre ai-je besoin, et y aura-t-il un conflit ?*) ; une ligne de carte représenterait donc trois fois plus de données pour un écran qui n'en affiche rien. Toucher une dépendance navigue par type et id, ce qui récupère la vraie ligne.
+
+Le type de relation est transmis précisément parce que réduire toutes les relations à des « dépendances » transforme *« ces deux-là ne doivent pas être installés ensemble »* en *« installez aussi celui-ci »*. Voir [Dépendances](/learn/content/relations/dependencies).
+
+<Related>
+- [Bibliothèque](/learn/api/app/library)
+- [Éléments de contenu](/learn/content)
+</Related>

@@ -1,0 +1,70 @@
+---
+title: "gs-telemetry"
+description: "选择加入式的游戏分析，带声明的事件模式、批量发送、采样和退避，可发送到任意目的地。"
+navTitle: "gs-telemetry"
+order: 482
+keywords:
+  - "telemetry"
+  - "analytics"
+  - "funnel"
+  - "crash free rate"
+  - "events"
+source:
+  - dev02:godot/gs-telemetry/README.md
+---
+
+带声明模式的分析事件，有界队列、按会话采样，并在收集端宕机时退避。在你开启之前它是关闭的。
+
+需要 `gs-core`。用 `gs-bootstrap` 安装，或把 `addons/gs_telemetry` 和 `addons/gs_core` 复制到你的项目。源代码在 [gamespice-platform/telemetry](https://github.com/gamespice-platform/telemetry)。
+
+<Callout type="warning" title="收集端由你提供">
+插件不发任何 HTTP 请求，网站也没有接收数据的路由。它通过 `batch_ready` 交给你一个批次；你发送它并用 `shipped` 报告结果。请征求玩家同意，并根据他们的回答控制 `set_enabled`。
+</Callout>
+
+```gdscript
+var telemetry := GSTelemetry.new()
+telemetry.config = GSTelemetryConfig.from_files().value
+add_child(telemetry)
+
+telemetry.schema.declare(&"round_end", {"map": "string", "seconds": "float"})
+telemetry.batch_ready.connect(func(batch):
+    var ok: bool = await my_uploader.post(batch)   # your code
+    telemetry.shipped(ok, batch))
+
+telemetry.set_enabled(player_said_yes)
+telemetry.start_session(session_id)
+telemetry.track(&"round_end", {"map": map_name, "seconds": elapsed})
+```
+
+`track` 会对照声明检查事件，不匹配则失败，这样改名的属性能在污染一周数据之前被发现。关闭遥测会清空队列。发送失败的批次回到队列，下次刷新前的等待时间成倍增长，直到 `max_backoff_seconds`。
+
+`flush_on_exit` 只发出最后一次 `batch_ready`。异步上传可能在进程结束前完不成，如果丢失会有影响，请持久化 `queue.to_array()`。
+
+`rollup` 在内存中汇总本进程记录的内容：`define_funnel`、`funnel`、`crash_free_rate`，以及由 `track_error` 提供数据的 `top_errors`。
+
+<Callout type="info" title="使用 main，而不是最新标签">
+本页中的名称在 main 分支上，尚未发布。最新标签 `v0.2.1` 仍然带的是使用 `Dot` 类名的 `addons/dot_telemetry`。
+</Callout>
+
+## 设置
+
+| 设置 | 默认值 | 作用 |
+| --- | --- | --- |
+| `enabled` | false | 为 true 之前不收集任何数据 |
+| `flush_seconds` | 30 | 批次间隔 |
+| `batch_size` | 100 | 每批事件数 |
+| `max_queue` | 5000 | 等待期间保留的事件数 |
+| `max_backoff_seconds` | 600 | 失败后的最长等待 |
+| `flush_on_exit` | true | 关闭或暂停时刷新 |
+| `sample_rate` | 1.0 | 记录的会话比例 |
+| `max_string` | 256 | 最长字符串属性 |
+| `allow_unknown_events` | false | 接受未声明的事件 |
+
+`GS_TELEMETRY_*` 环境变量和 `--telemetry-*` 参数优先于文件。
+
+不要在属性中放入姓名、地址或聊天内容。
+
+<Related>
+- [gs-stats](/learn/godot/addons/gs-stats)：网站实际保存的玩家统计
+- [gs-profile](/learn/godot/addons/gs-profile)：帧时间花在哪里，而不是玩家做了什么
+</Related>

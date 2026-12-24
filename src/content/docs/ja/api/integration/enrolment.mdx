@@ -1,0 +1,89 @@
+---
+title: サーバー登録
+description: ゲームサーバーが初回起動時に、掲載情報のアドレスで動作していることを証明して、専用のインテグレーション資格情報を取得する仕組み。
+navTitle: 登録
+order: 62
+keywords:
+  - "enrolment"
+  - "enrollment"
+  - "server token"
+  - "tmc_enroll"
+  - "credential"
+source:
+  - dev02:godot/gs-server-deploy/docs/enrollment.md
+---
+
+登録を使うと、誰かが手でコピーしなくてもサーバーが
+[インテグレーション](/learn/api/integration)トークンを取得できます。サーバーが要求し、サイトが
+チャレンジを渡し、サーバーがそのチャレンジを A2S ルールに公開し、サイトは掲載情報として
+**すでに持っている**アドレスからそれを読み戻します。
+
+## 開始
+
+<Endpoint method="POST" path="/api/integration/v1/server/enroll" auth="None">
+`{host?, ports}`。ポートは 1〜4 個。アドレスごとに毎分 10 回まで。
+</Endpoint>
+
+応答は `{enrollment, challenge, rule, server_id, query_address,
+expires_at}` です。`rule` は `tmc_enroll` で、すべて 10 分で失効します。
+`enrollment` が秘密の値です。チャレンジは公開情報で、これがなければ役に立ちません。
+
+| ステータス | `code` |
+| --- | --- |
+| `400` | `bad_request`, `no_port` |
+| `403` | `foreign_listing` |
+| `404` | `unknown_server` |
+| `409` | `unclaimed`, `no_address` |
+| `413` | ボディが 4096 バイト超 |
+| `429` | `rate_limited` |
+
+## 完了
+
+`challenge` を `rule` が指す名前の A2S ルールとして公開してから、次を呼び出します。
+
+<Endpoint method="POST" path="/api/integration/v1/server/enroll/complete" auth="None">
+`{enrollment}`。開始時に受け取った 64 文字の 16 進数。毎分 30 回まで。
+</Endpoint>
+
+成功時は `{token, scopes, server_id}` です。`202` で `{pending: true}` と、
+`code` が `in_progress`、`challenge_not_seen`、`no_answer` のいずれかの場合は再試行してください。
+エラーのボディはすべて `{error, code}` です。`error` は人向けの文章で、
+判定に使うのは `code` です。`404 unknown_enrollment`、`409 already_completed`、`unclaimed`、`no_address`、
+および `410` (失効) は確定です。
+
+<Callout type="warning" title="再登録すると前のトークンは取り消されます">
+「Enrolled by the server」という名前の以前の資格情報が取り消されます。手作業で作成した
+資格情報はそのままで、サーバーのファイルに自分で入れたトークンが置き換えられることは
+ありません。
+</Callout>
+
+## トークンでできること
+
+`SERVER_STATS`、`SERVER_USERS`、`USER_LOOKUP`、`AVATAR_READ`、`PARTY_READ`、
+`PARTY_STATE`、`PARTY_SESSION`、`PARTY_STATS`、`STATS_READ`、`STATS_WRITE`、
+`LEADERBOARD_WRITE`、`RATING_READ`、`RATING_WRITE`、`ACHIEVEMENTS_WRITE`、
+`PROFILE_READ`、`PROFILE_WRITE`、`SAVES_READ`、`SAVES_WRITE`、`STORE_READ`、`CHAT_READ`、`CHAT_WRITE`、
+`POINTS_WRITE`、`MODERATION_READ`、`MODERATION_WRITE`、`MAP_DATA_READ`。
+
+どのルートでも、トークンは自分のサーバーとそのサーバーのゲームに限定されます。
+`POINTS_WRITE` は、ゲームでポイントが有効になり、サーバーの鍵が登録されるまで何も
+獲得できません ([アプリポイント](/learn/api/integration/points)を参照)。
+`ACHIEVEMENTS_READ`、`AVATAR_WRITE`、`LISTING_WRITE` はありません。ゲームの実績や
+リーダーボードの定義をインポートするには、サーバーではなくゲームの資格情報が必要です。
+
+## Godot サーバーイメージを使う場合
+
+`gs-server-deploy` は起動時にこれらすべてを行います (`host/tmc_enroll.gd`)。A2S が
+有効である必要があります。最大 30 秒待った後、処理を進めながらバックグラウンドで試行を
+続けます。遅れて届いたトークンは、掲載情報とサインインには直ちに使われ、パーティーと
+アバターの読み取りには次の再起動またはゲーム変更後に使われます。結果は `listing.json` に
+書き込まれ、サーバーのユーザーだけが読めます。
+
+無効にするには `TMC_ENROLL=off` を設定します。実際のサーバー起動時にのみ実行され、
+セルフテストでは実行されません。
+
+<Related>
+- [インテグレーション API](/learn/api/integration)
+- [サーバーをホストする](/learn/godot/hosting)
+- [サーバーからの報告](/learn/servers/reporting)
+</Related>

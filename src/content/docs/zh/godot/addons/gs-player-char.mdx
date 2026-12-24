@@ -1,0 +1,182 @@
+---
+title: gs-player-char
+description: "玩家长什么样、如何做动画：五个系统共享的身体尺寸、仅凭 id 即可校验的自定义文档、带命名挂点的 3D 骨架、2D 图集、移动状态机、由外观构建的动画人物，以及给死者用的布娃娃。"
+navTitle: gs-player-char
+order: 40
+badge: new
+keywords:
+  - "character"
+  - "model"
+  - "sprite"
+  - "animation"
+  - "customisation"
+  - "cosmetics"
+  - "rig"
+  - "mounts"
+  - "eye height"
+  - "locomotion"
+source:
+  - dev02:godot/gs-player-char/README.md
+---
+
+`gs-player-char` 涵盖角色定义（身体尺寸和自定义文档）、带命名挂点的
+3D 骨架、带分层叠加的 2D 精灵图集、驱动二者任一的移动状态机，以及在其上
+构建的两样东西：现成的动画人物，以及他们死亡时的布娃娃。
+
+需要 `gs-core` 和 `gs-player`。两种绘制部分放在同一个插件里，
+在目录指向内容之前两者都不加载任何东西，因此 3D 游戏为 2D 部分付出的
+只是几个用不到的脚本，没有任何资源。
+
+## 用法
+
+一份定义携带所有身体尺寸，由节点应用：
+
+```gdscript
+var ch := GSPlayerChar.new()
+ch.catalogue = GSPlayerCharCatalogue.three_builds()
+player.add_child(ch)
+
+ch.set_char(&"heavy")     # the capsule resizes with the model
+ch.set_crouched(true)     # so does the crouched one
+ch.eye_height()           # asked by the camera, the muzzle and the trace
+```
+
+身高决定碰撞胶囊，眼高决定相机和枪口的位置，蹲伏高度决定能从什么
+下面钻过，半径决定能从什么中间挤过，命中框缩放决定有多难被打中。在大多数项目里这是五个
+文件里的五个数字，在这里是一个 `GSPlayerCharDef`。
+
+<Callout type="warning" title="`validate()` 会拒绝三种没有明显症状的配置">
+蹲下比站着还高（玩家从每个蹲着钻进去的缝里出来时都会卡住）、眼睛高于头顶（能越过自己躲在后面的墙看东西），以及蹲伏状态下的同一对问题。
+</Callout>
+
+## 包含什么
+
+| | |
+| --- | --- |
+| `GSPlayerCharDef` / `GSPlayerCharCatalogue` | 身体尺寸、槽位和选项。附带三种预设体型。 |
+| `GSPlayerCharLook` | 自定义文档：槽位选择和着色。 |
+| `GSPlayerChar` | 节点。把定义应用到身体上并持有外观。 |
+| `GSPlayerModelBuilder` / `GSPlayerModelVisual` / `GSPlayerModelCatalogue` | 3D 部分：由 id 构建方案，应用到骨架。 |
+| `GSPlayerSpriteVisual` / `GSPlayerSpriteFacing` | 2D 部分：同一网格上的分层叠加，以及朝向查找。 |
+| `GSPlayerAnimDriver` / `GSPlayerAnimState` / `GSPlayerAnimSet` | 移动，以及两部分共享的片段表。 |
+| `GSPlayerAnimPlayerSink` / `GSPlayerAnimSpriteSink` | 动画决定应用到哪里：`AnimationPlayer` 或图集。 |
+| `GSHumanoidLook` / `GSHumanoidFigure` / `GSHumanoidClips` | 动画人物：同一骨架上的四个蒙皮角色，由外观着色。 |
+| `GSPlayerRagdolls` / `GSPlayerDeath` | 布娃娃，以及由服务器挑选的死亡反应。 |
+
+## 校验外观
+
+```gdscript
+var res := look.validate(def)   # does the slot exist, is the option real,
+                                # are there no more colours than channels
+```
+
+校验外观不会加载任何美术资源，因此服务器无需持有装饰物品
+就能检查——与
+[gs-user-avatar](/learn/godot/addons/gs-user-avatar) 的规则相同。
+
+`conform()` 是另一半，这种拆分是有意的：
+
+- **`validate` 用于信任边界。** 不合格的文档会被拒绝。
+- **`conform` 用于在某个选项下架后加载已保存的角色。**
+  在那里拒绝会把玩家挡在自己的角色之外，所以它丢掉
+  不合法的部分，保留其余。
+
+`fill_defaults()` 补全不完整的外观，这样从未打开过
+自定义界面的玩家仍有一份有效外观。
+
+## 用 3D 绘制
+
+```gdscript
+var plan := GSPlayerModelBuilder.plan(model_def, look)
+GSPlayerModelBuilder.apply(plan, rig, placeholder)
+```
+
+生成方案从不接触文件系统。`missing` 表示*定义没有为该部件指定
+路径*，而不是*文件不存在*——专用服务器根据
+id 生成方案，手上没有任何内容，所以若方案去查
+`ResourceLoader.exists`，每台机器的回答都会不同。
+
+`GSPlayerModelVisual` 保存槽位→场景的签名，因此颜色或姿态
+变化只写入已有实例，而不是重建
+人物。着色是每实例的着色器参数，从不换材质：穿同一部件的两个
+玩家不得互相改色。
+
+`GSPlayerModelCatalogue.humanoid()` 提供九个挂点名——`head`、`face`、
+`chest`、`back`、`waist`、`left_hand`、`right_hand`、`left_foot`、`right_foot`——
+没有场景路径。在拼写上达成一致，为一个游戏写的武器
+才能装到另一个游戏里。
+
+## 用 2D 绘制
+
+图集是一个网格：行是状态，方向偏移该行，列是
+帧。`def.frame_index(row, direction, frame)` 解析出一帧，叠加层按
+底图网格切分，因此一个索引适用于所有图层。
+
+`GSPlayerSpriteFacing.resolve(angle, count, mirror)` 返回行偏移
+**和翻转**，因为镜像的八向图集是五行手绘加
+三行推导。
+
+## 让它动起来
+
+```gdscript
+GSPlayerAnimDriver           anim_set = GSPlayerAnimSet.locomotion()
+  GSPlayerAnimPlayerSink     3D: drives an AnimationPlayer
+  GSPlayerAnimSpriteSink     2D: calls set_row / set_frame
+```
+
+`GSPlayerAnimState.advance(motion, delta)` 是纯函数——没有节点、时钟和
+输入设备——因此服务器可以运行与客户端相同的状态机，核对
+客户端声称在做的事。
+
+<Callout type="warning" title="状态切换需要迟滞，而不是更小的 epsilon">
+玩家把摇杆停在阈值上时，`speed > run_speed ? "run" : "walk"` 会来回闪烁。
+每个切换使用**两个**阈值。`air_grace` 是时间上的同一思路：
+上一级台阶会离地一个 tick，若角色每次都启动跳跃动画，
+就会抽搐着爬楼梯。
+</Callout>
+
+动画事件来自片段自身的时间线而不是 `Timer`，以
+比例表示，所以 `0.25` 在骨架片段和图集片段中是同一位置。
+
+## 人物
+
+```gdscript
+var look := GSHumanoidLook.from_site(site_avatar)   # or GSHumanoidLook.stock(hash(player_id))
+var person := GSHumanoidFigure.new()
+world.add_child(person)
+person.build(look.with_side(team_colour, 0.6), 1.8)
+
+# every frame:
+person.set_motion({"on_floor": on_floor, "vertical": velocity.y, "crouched": crouched})
+person.set_hold(GSHumanoidFigure.Hold.GUN)
+person.pose(drawn_position, yaw, ground_speed)
+```
+
+玩家、机器人和 NPC 可以是同一骨架上的四个动画人物，由外观着色：身体及其皮肤、头发、上衣和下装。会员的站点头像会变成外观，队伍颜色涂在上衣上，穿着相同的人共享一个材质。人物根据玩家的移动方式选择片段（待机、行走、奔跑、蹲伏、跳跃、下落、落地、倒地爬行、游泳、攀爬、坐下、驾驶、死亡），用枪械片段持枪，弯曲上半身以上下瞄准（`aim`），并在腿部动作之上播放挥击、瑟缩和手势。运动键 `sit` 和 `driving` 让它坐下，若缺少驾驶片段，`driving` 回退到坐姿片段；帽子、冠饰等挂在 `head_top` 挂点上。
+
+对于按步进移动的身体（例如由物理 tick 或网络快照带动的身体），有两项设置很重要。它的逐帧速度在零和两倍之间交替，片段就在待机、行走和奔跑之间来回切换，因此请设置 `auto_smooth_time`，在短时间内对测得速度取平均。行走速度接近默认值的游戏应调高 `set_run_speeds(run_speed, run_exit_speed)`，避免行走时播放弓身奔跑片段。
+
+## 当有人死亡时
+
+```gdscript
+var yard := GSPlayerRagdolls.new()     # one per world, on a client
+yard.rules.follow_cvars(link)           # sv_ragdoll and friends
+world.add_child(yard)
+
+# the server, on a kill:
+var death := GSPlayerDeath.decide(reactions, headshot, damage, direction, seed, weapon_def)
+
+# every client, on that message:
+yard.spawn(victim_figure, GSPlayerDeath.from_dict(kill_message), victim_velocity)
+```
+
+死去的人物变成布娃娃：各部件装在刚体上，在髋、肩和颈处相连，沿子弹方向被推出，然后安定、冻结并淡出，数量过多时最旧的让位。蒙皮人物按骨骼倒下。死亡反应是数据（普通倒地、把身体掀飞的爆头、带着身体沿弹道移动的强力武器、脸朝下栽倒、瘫软），**由服务器挑选**并随击杀消息发送，所以每个屏幕上的倒地方式一致。服务器也可以让布娃娃成为一整块刚体、无物理的脚本倒地，或将其关闭。
+
+绘制布娃娃或人物的包需要具备相应插件 API 级别的 shell（布娃娃为 2 级，人物 3 级，驾驶 4 级），并在其 `requires.json` 中声明。
+
+<Related>
+- [gs-player](/learn/godot/addons/gs-player) —— 它绑定的那一行
+- [gs-player-class](/learn/godot/addons/gs-player-class) —— 玩家是什么
+- [gs-user-avatar](/learn/godot/addons/gs-user-avatar) —— 全平台头像
+- [gs-cloud](/learn/godot/addons/gs-cloud) —— id 所指内容的来源
+</Related>

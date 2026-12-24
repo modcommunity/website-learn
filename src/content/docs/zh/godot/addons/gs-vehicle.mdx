@@ -1,0 +1,118 @@
+---
+title: gs-vehicle
+description: "可驾驶、可乘坐、可从车上射击的载具：一个目录、以分层配置表示的操控、以数据表示的座位、三种底盘、自动驾驶，以及由扫掠检测而非常量决定的下车位置。"
+navTitle: gs-vehicle
+order: 350
+badge: new
+keywords:
+  - "vehicle"
+  - "vehicles"
+  - "car"
+  - "driving"
+  - "seats"
+  - "hover"
+  - "autopilot"
+  - "handover"
+source:
+  - dev02:godot/gs-vehicle/README.md
+---
+
+`gs-vehicle` 涵盖游戏可以驾驶、乘坐并从中射击的载具：一个目录、以分层配置表示的操控、以数据表示的座位，以及玩家自身控制器与载具之间的交接。
+
+依赖 `gs-core`。
+
+## 用法
+
+```gdscript
+var vehicles := GSVehicleSpawner.new()
+vehicles.authoritative = true                  # on the server only
+vehicles.catalogue = catalogue
+vehicles.world_ref = GSNodeRef.of_path(^"../World")
+
+# Where the game stops the player's own controller and moves their camera.
+vehicles.ride.on_seated = _player_got_in
+vehicles.ride.on_unseated = _player_got_out
+
+add_child(vehicles)
+
+var jeep := vehicles.spawn(&"jeep", at, &"alice")
+vehicles.ride.enter(jeep, &"alice", alice_node)
+
+# Every simulated tick:
+vehicles.set_command(jeep.instance_id, &"alice", command)
+vehicles.tick(delta)
+```
+
+<Details title="示例：带两个座位的定义">
+
+```gdscript
+var jeep := GSVehicleDef.make(&"jeep", "res://vehicles/jeep.tscn")
+
+var driver := GSVehicleSeat.make(&"driver", true)
+driver.seat_offset = Vector3(-0.4, 0.9, -0.4)
+
+var gunner := GSVehicleSeat.make(&"gunner")
+gunner.may_fire = true
+gunner.attach_path = ^"Turret"
+
+jeep.seats = [driver, gunner]
+jeep.tunables = handling          # a GSConfig: retunable in a file
+catalogue.add(jeep)
+```
+
+</Details>
+
+## 难点在于交接
+
+在载具里的玩家，意味着他的控制器必须停止模拟，相机归载具所有，碰撞体就是载具的碰撞体，下车时还必须把他放回一个合法的位置，而此时载具可能底朝天、贴着悬崖，或者正以 30 m/s 移动。
+
+<Callout type="warning" title="下车位置是查询，不是常量">
+座位按优先顺序携带候选位置，`GSVehicleRide` 在每个位置用一个人体大小的胶囊做扫掠，如果没有一个空位，就**拒绝下车**。拒绝才是正确答案；硬把玩家传送出去的游戏，就是玩家能跑到地图外面的游戏。
+</Callout>
+
+刚体模拟在不同机器之间无法复现，因此载具以服务器为权威，不做预测：玩家正在操控的东西一旦被修正，观感远比延迟糟糕。驾驶者的客户端对复制来的变换做插值，这样能掩盖快照频率，而不必凭空编造物理。
+
+旋转以 gs-net 四元数类型的**单个**属性 `net_orientation` 传输：在快照之间做 slerp，并按 smallest-three 打包。过去它是四个整数分量，插值器把它们当作离散值，在中点切换，于是每个旁观者都看到车身按快照频率一下一下地转，而位置却在平滑滑动。游戏自己的载具网络脚本声明 `var net_orientation: Quaternion`；该属性用字符串指定，因此 gs-vehicle 依然不引用任何 gs-net 类。
+
+## 三种底盘，以及你自己的
+
+| | |
+| --- | --- |
+| `WHEELED` | Godot 的 `VehicleBody3D`，调校参数写到它的车轮上。 |
+| `HOVER` | 本插件自带的射线悬挂，装在普通的 `RigidBody3D` 上：气垫船、小艇、驳船。 |
+| `CUSTOM` | 由游戏驱动；gs-vehicle 只管理座位和记账。 |
+
+其他情况就是一个 `GSVehicleChassis` 子类，用**路径**指定，这样挂载的 [gs-cloud](/learn/godot/addons/gs-cloud) 资源包就能提供它。
+
+<Callout type="warning" title="关于 Godot 载具的两个实测事实">
+已对照引擎源码并实际运行确认：
+
+- **正的 `engine_force` 会让 `VehicleBody3D` 沿 +Z 行驶**，与 `Node3D` 的前方、`look_at` 以及本系列其他所有约定相反。按直觉造出来的车会倒着开，而关于它的每个数字看起来都是对的。
+- **正的 `steering` 向左转。**
+
+`GSVehicleCommand` 使用本系列的约定，`GSVehicleWheeled` 只做一次转换，因此任何游戏都不必自己做。
+</Callout>
+
+## 刹车是力（API 级别 2）
+
+`GSVehicleTunables` 中的 `brake_force` 和 `handbrake_force` 单位是牛顿，在每个车轮上按力乘以物理步长施加（`GSVehicleWheeled.step_seconds()`），因此质量和距离才有意义。在级别 2 之前，Godot 把它们当作每步的冲量读取，所以更早构建的资源包仍能编译运行，但它的刹车现在就是数字所表示的含义：请重新调校。`linear_damp` 以替换模式写到车体上，因此它就是全部阻尼，而不是叠加在项目阻尼之上。`handbrake_grip_fraction`（默认 1.0，无变化）可以让手刹打滑。`GSVehicleCommand.brake_then_reverse()` 是可选启用的单键操作，车还在动时刹车，之后倒车（低于 `STOPPED_BELOW` 时）。
+
+## 无人驾驶
+
+```gdscript
+var driver := GSVehicleDriver.new()
+driver.target_speed = 16.0
+driver.set_route(PackedVector3Array([checkpoint_a, checkpoint_b, depot]))
+
+jeep.autopilot = driver          # the spawner's tick drives it from here
+```
+
+它在载具自身的坐标系中转向（倾斜弯道上的车是侧倾的，世界偏航角是问错了问题），过弯前刹车而不只是松油门，到最后一个路点时减速，并能发现自己一直在给油却哪也没去，然后反打方向倒车脱困。
+
+它不做寻路：路线来自 [gs-npc](/learn/godot/addons/gs-npc) 的图、一条样条，或配置文件里的四个点。驾驶座上有人时永远以人为准；只有没人驾驶的载具才会征询自动驾驶。
+
+<Related>
+- [gs-player-controller](/learn/godot/addons/gs-player-controller)：交接时停止的控制器
+- [gs-npc](/learn/godot/addons/gs-npc)：路线可以来自哪里
+- [gs-physics](/learn/godot/addons/gs-physics)：载具碰撞所用的分层布局
+</Related>

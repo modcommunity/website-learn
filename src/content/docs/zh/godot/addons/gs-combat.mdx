@@ -1,0 +1,119 @@
+---
+title: "gs-combat"
+description: "面向 Godot 射击游戏的生命值、伤害与命中判定 — 解析式 hitbox、确定性散布、带延迟补偿的命中判定，以及一个按同一套规则把任意射击转成伤害的解析器。"
+navTitle: "gs-combat"
+order: 230
+keywords:
+  - "weapons"
+  - "damage"
+  - "health"
+  - "armour"
+  - "hitbox"
+  - "headshot"
+  - "spread"
+  - "recoil"
+  - "hit registration"
+  - "lag compensation"
+  - "friendly fire"
+source:
+  - dev02:godot/gs-combat/README.md
+  - dev02:godot/gs-combat/CLAUDE.md
+  - dev02:godot/gs-combat/docs/design.md
+---
+
+`gs-combat` 把一次射击解析为伤害：解析式 hitbox、确定性散布和延迟补偿，按同一套规则，只执行一次。武器决定射击*发生了*；这里决定它打中了什么。
+
+需要 `gs-core`。**它不再知道什么是武器**：玩家持有和使用的东西移到了 [`gs-weapon`](/learn/godot/addons/gs-weapon)，而 `GSShot` 自己描述伤害、射程和溅射，所以弓、投掷的炸药、陷阱、炮塔或环境危险都能像步枪一样产生射击。
+
+```gdscript
+# Once, on the server.
+var combat := GSCombatManager.new()
+combat.trace = GSTracePhysics.for_world(get_world_3d())
+combat.rules = GSDamageRules.strict()
+add_child(combat)
+
+# Per shootable entity.
+hitbox_set.register_with(combat, player_id)
+combat.register_health(player_id, health)
+
+# Per shot. Anything can build one; gs-weapon is what usually does.
+var shot := GSShot.make(&"rifle", player_id, tick, index)
+shot.origin = eye_position
+shot.direction = aim
+shot.damage = 25.0
+shot.max_range = 200.0
+shot.scatter()
+
+if is_server:
+    combat.resolve_shot(shot, client_view_tick)
+```
+
+无论射击由什么产生，它都在拥有者客户端和服务器上同样运行，两者从相同的输入得到相同的射击，因为散布是**射击的哈希**，而不是从随机流中抽取。
+
+`GSCombatManager.resolve_shot()` 在任何节点上都会追踪这些射击，但只在设置了 `is_authority` 的地方施加伤害。自己解析自己射击的客户端，就是一个决定谁死的客户端。
+
+## 围绕三种故障模式构建
+
+**与自身一致的射击。** 来自 `RandomNumberGenerator` 的散布，在预测射击的客户端、重新执行的服务器以及每次和解重放上给出不同的图案。`GSSpread` 是（射手、tick、射击、弹丸）的纯函数，所以三者一致。
+
+**穿墙射击。** 世界几何体和实体 hitbox 一起追踪，世界命中会缩短搜索，hitbox 与墙面打平时算墙赢。贴着掩体的玩家不会被隔墙击中。
+
+**泄漏的回溯。** 延迟补偿把关卡里所有 hitbox 移回过去。`resolve_shot()` 的每条退出路径都会还原它们，**包括拒绝路径** — 从未撤销的回溯会让世界永远停在过去，症状是所有人的射击开始悄悄打空。
+
+**挡在路上的队友。** 射击会穿过 hitbox 已经包住枪口的队友（车里的乘客、贴着射手站的人），否则射击会立刻打中他或被挡住。服务器 cvar `mp_teammate_passthrough` 可放宽这一点：`0` 队友被击中并挡住射击，`1`（默认）射击只穿过枪口处的队友，`2` 射击穿过射线上的所有队友。用 `GSCombatManager.bind_cvars` 注册它，它会实时保持 `GSDamageRules` 同步；`cvar_specs()` 以数据形式给出同样的 cvar，供自行注册的主机使用。用 gs-server 的 `FLAG_REPLICATED` 注册它，并在每个客户端的管理器上调用 `follow_cvars(source)`，这样客户端预测的就是服务器将解析的射击。如果游戏里“谁可以站在谁身体里”不是队伍问题，就赋值 `pass_through_fn`。
+
+**被忽略的注册会明确提示。** 使用实体 id 0（保留值；请在实体获得网络 id 后注册）或 null 节点调用 `register_hitboxes` 和 `register_health`，以前会悄无声息地消失；现在会通过 `GSLog` 记录警告并计数。
+
+## 游戏的接入点
+
+<Params>
+  <Param name="GSShot">
+    发射出的一个东西，自己描述伤害、射程和溅射。通常由 [`gs-weapon`](/learn/godot/addons/gs-weapon) 构建，任何其他会造成伤害的东西也可以构建。
+  </Param>
+  <Param name="GSHealth">
+    生命值、护甲、回复和出生保护，按 tick 计数以便可重放。`cannot_die` 只造成伤害不致死，用于管理员的 buddha 模式。
+  </Param>
+  <Param name="GSDamageType">
+    距离衰减、护甲分担、自伤和友伤倍率。游戏可以添加自己的。
+  </Param>
+  <Param name="GSHitGroup">
+    命名的身体部位及其倍率 — 是一张**表，而不是枚举**，所以带尾巴或四条腿的游戏不必 fork 任何东西。
+  </Param>
+  <Param name="GSDamageRules + GSDamageResolver.adjust" type="Callable">
+    友军伤害、自伤、命中组、衰减和钳制，按同一顺序只应用一次。`adjust` 在除最后对 `maximum` 和 `minimum` 钳制之外的所有规则之后运行；它通过 `team_of` 知道谁属于哪一方。
+  </Param>
+  <Param name="GSTrace 子类">
+    只需 `_world_ray`，**别的都不用** — hitbox 遍历、墙体平局裁决和还原都属于基类。真实世界用 `GSTracePhysics`，无头环境用 `GSTraceFlat`，两者并存正是整套东西拥有离线测试套件的原因。
+  </Param>
+  <Param name="GSCombatManager.rewind_fn / restore_fn" type="Callable">
+    两次赋值即可开启延迟补偿：
+
+    ```gdscript
+    combat.rewind_fn = func(view_tick: float) -> void:
+        net.history.rewind(net.registry.all(), int(view_tick), net.clock.tick)
+    combat.restore_fn = net.history.restore
+    ```
+
+    未设置时，射击按当前状态解析 — 对主机自己的射击是正确的，对任何有延迟的射手则是错误的。
+  </Param>
+  <Param name="GSHitbox / GSHitboxSet">
+    胶囊体、盒体和球体，直接对射线做解析检测，而不通过物理服务器。
+  </Param>
+  <Param name="GSCombatNetSync">
+    需要复制什么，且不指名任何 `gs-net` 类型。
+  </Param>
+  <Param name="信号">
+    `shot_resolved`、`shot_refused`、`damaged`、`damage_applied`、`healed`、`armour_changed`、`died`、`revived`、`entity_killed`。开火、换弹和弹药信号属于 [`gs-weapon`](/learn/godot/addons/gs-weapon)。
+  </Param>
+</Params>
+
+<Callout type="warning" title="最大幅度检查对半月形也会通过">
+`GSSpread.unit()` 曾把 63 位混合器输出右移 40 位再掩码 24 位，实际只剩 23 位 — 所以它从未返回大于 0.5 的值。每个霰弹图案都是瞄准点一侧的半月形，散布锥只达到标称角度的 1/√2。在这里看不出来，在 [`gs-2d`](/learn/godot/addons/gs-2d) 里却很明显，同一行代码把所有散射弹丸都放到了世界的一个角落。写散布测试时，请检查**象限**，而不是幅度。
+</Callout>
+
+<Related>
+- [`gs-weapon`](/learn/godot/addons/gs-weapon) — 发射射击的部分
+- [`gs-loadout`](/learn/godot/addons/gs-loadout) — 玩家带入的东西
+- [`gs-match`](/learn/godot/addons/gs-match) — 一次击杀值多少
+- [`gs-net`](/learn/godot/addons/gs-net) — `rewind_fn` 的来源
+</Related>

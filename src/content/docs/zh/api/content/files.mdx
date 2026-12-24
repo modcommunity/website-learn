@@ -1,0 +1,103 @@
+---
+title: "文件"
+description: "通过 API 上传文件：两种请求形式、大小限制，以及上传时附加到发布版本。"
+order: 40
+source:
+  - docs/api/public-content-api.md
+---
+
+```
+POST   /api/content/file        upload
+GET    /api/content/file/{id}   metadata + CDN URL
+PUT    /api/content/file/{id}   update title / description
+PATCH  /api/content/file/{id}   same as PUT
+DELETE /api/content/file/{id}   delete the object and its row
+```
+
+文件始终归密钥对应的用户所有，并存放在按用户划分的命名空间中。
+
+| 限制 | 标准账户 | Supporter 及以上 |
+| --- | --- | --- |
+| 单个文件 | 20 MB | 1 GB |
+| 每次请求的文件数 | 20 | 20 |
+
+这与浏览器上传器的额度相同。机制不同：浏览器为直传存储做预签名，而 **API 自己接收字节**，因此从不下发任何上传凭据。
+
+## multipart/form-data
+
+常规情况。无论字段名是什么，任何文件部分都会被接收：
+
+```bash
+curl -X POST https://api.moddingcommunity.com/api/content/file \
+  -H "Authorization: Bearer $TMC_TOKEN" \
+  -F "file=@dist/mod.zip" \
+  -F "file=@dist/readme.txt"
+```
+
+Multipart **总是返回数组**，即使只有一个文件：
+
+```json
+{
+  "data": [
+    {
+      "id": "…",
+      "key": "uploads/public/…/mod.zip",
+      "type": "FILE_ZIP",
+      "size": 1024,
+      "title": "mod.zip",
+      "description": null
+    }
+  ]
+}
+```
+
+当恰好只有一个文件部分时，还可以发送 `title` 和 `description` 字段。有多个文件时，每个文件保留自己的文件名作为标题（否则字段含义会有歧义），之后可用 `PUT /api/content/file/{id}` 设置。
+
+## 原始字节
+
+请求体**就是**文件本身。从 shell 脚本调用时开销最小：
+
+```bash
+curl -X POST "https://api.moddingcommunity.com/api/content/file?name=mod.zip" \
+  -H "Authorization: Bearer $TMC_TOKEN" \
+  -H "Content-Type: application/zip" \
+  --data-binary @dist/mod.zip
+```
+
+文件名来自 `x-file-name` 请求头或 `?name=`；`?title=` 和 `?description=` 可选。
+
+这种形式返回**单个对象**，而不是数组。这一差异并不是需要绕开的不一致，它让调用方知道自己用的是哪种形式。
+
+## 附加到发布版本
+
+传入 `releaseId`（两种编码下都可作为查询参数，multipart 下也可作为表单字段），在创建上传时即附加到发布版本：
+
+```bash
+curl -X POST "https://api.moddingcommunity.com/api/content/file?releaseId=42" \
+  -H "Authorization: Bearer $TMC_TOKEN" -F "file=@dist/mod.zip"
+```
+
+<Callout type="warning" title="附加到发布版本等于编辑父条目">
+发布版本属于某个内容条目，因此你需要对**父级资源、模组或服务器拥有写权限**，仅仅创建了该版本是不够的。权限会在任何数据到达存储*之前*检查。
+</Callout>
+
+另一种做法是先上传，再从发布版本关联中引用这些 id，当你要替换某个版本的全部文件时这样更合适：
+
+```bash
+curl -X PUT https://api.moddingcommunity.com/api/content/asset/10/releases \
+  -H "Authorization: Bearer $TMC_TOKEN" -H "Content-Type: application/json" \
+  -d '[{ "id": 5, "version": "1.0.1", "files": ["<file-id>"] }]'
+```
+
+## 读取文件
+
+`GET /api/content/file/{id}` 返回该记录以及基于 CDN 生成的 `url`；未配置 CDN 时为 `null`。
+
+## 存储不可用
+
+`503` 表示该部署未配置对象存储，问题不在你的请求。
+
+<Related>
+- [发布版本与文件](/learn/content/relations/releases)
+- [关联](/learn/api/content/relations)
+</Related>

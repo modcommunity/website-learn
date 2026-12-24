@@ -1,0 +1,124 @@
+---
+title: gs-platform
+description: "gs-auth、gs-user、gs-user-avatar を 1 つの入場フローにまとめ、gs-server に結び付けます。アカウント id がスコープ付きキーになる唯一の場所です。"
+navTitle: gs-platform
+order: 120
+keywords:
+  - "admission"
+  - "join flow"
+  - "scoped id"
+  - "onboarding"
+  - "entitlements"
+  - "hub"
+source:
+  - dev02:godot/gs-platform/README.md
+  - dev02:godot/gs-platform/CLAUDE.md
+  - dev02:godot/gs-platform/docs/design.md
+---
+
+`gs-auth` はあなたが誰かを示します。`gs-user` は私たちがあなたについて知っていることを示します。`gs-user-avatar` はあなたの見た目を示します。どれも他を知らないため 1 つずつ導入できますが、そのためそれらをつなぐものがありませんでした。これがつなぎます。
+
+`gs-core` と `gs-server` が必要です。
+
+`gs-core` と [`gs-server`](/learn/godot/addons/gs-server) が必要で、残りの 3 つは実行時に見つけます。**どの組み合わせでも動作し、何もなくても動きます。**
+
+```gdscript
+var hub := GSPlatformHub.new()
+add_child(hub)
+
+var admitted := await hub.admit(identity)
+var player: GSPlatformPlayer = admitted.value
+
+player.key()            # scoped id — what everything else uses
+player.display_name()   # from the profile, falling back to the identity
+player.avatar           # resolved, conformed, entitlement-checked
+```
+
+`gs-server` では代わりにモジュールを読み込むと、接続ごとにこれを行います。
+
+```gdscript
+server.modules.load_module("res://addons/gs_platform/gs_platform_module.gd")
+```
+
+`GSRegistry` を通じてハブを見つけ、認証された各クライアントを受け入れ、結果を `session.data["platform"]` に入れ、プロフィールの名前を適用し、退出時に状態を解放し、コンソールに `platform_status` と `platform_name` を追加します。
+
+`PROFILE` サインオン段階を持つ gs-server では、入場処理が**スポーンを止めます**。モジュールはハブが受け入れる間、認証済みの各プレイヤーをそこに留め、その後解放するため、ゲームは名前とアバターが解決済みのプレイヤーを席に着けます。必須の入場処理（`require_avatar` または `require_profile`）は完了するまで留め続けるか、その段階で `refuse_profile` によりプレイヤーを拒否します。任意のものは `admission_timeout_sec` の後にプレイヤーを入れ、裏で処理を終えます。サーバーはハンドラーが戻るとすぐに保留を確認するため、保留は gs-server 自身の `client_state_changed` の中で同期的に取得します。`gates_spawn()` は、モジュールの前にあるサーバーがその段階を持つかを返します。古い gs-server や、その段階を過ぎて引き継いだセッションでは、入場はスポーンの**後**に完了し、拒否はキックになります。
+
+入場はなお遅れて完了することがあるため、モジュールは `userid` と `peer_id` を持つ 3 つのサーバーイベントを宣言します。`player_admitted` はプロフィールとアバターの解決後に発生します（ゲートがある場合は通常スポーン前に発火するため、再描画ハンドラーは誰も着席していないのを見て何もしません）。`player_renamed` は、オペレーターの `platform_name` が接続中プレイヤーの名前を変えたときに発生します（セッションの表示名も設定します）。そして `player_avatar_changed` です。ゲームはこれらを `hook_post` し、すでに持つ経路で再描画します。クライアントには保留を知らせず、自身のサインイン段階で待ちます。
+
+## アイデンティティ層: `GSPlatformIdentity`
+
+かつては各ゲームが、コンテンツ配信、backbone への報告、プロフィール、アバター、ハブを依存順に組み立てるチェーンを自前で持っていました。そのうち 262 行と 215 行の 2 つは 1 行だけ違いました。`GSPlatformIdentity` はそのチェーンを 1 つにしたものです。ゲームはアバタースキーマと初期アバターの関数を渡します。
+
+```gdscript
+var identity := GSPlatformIdentity.new()
+identity.avatar_schema = MyAvatars.schema()            # optional: unset, the site's own schema is used
+identity.stock_avatar_fn = MyAvatars.stock_avatar      # what a first-time player wears
+identity.avatar_translate_fn = MyAvatars.from_site      # optional: the site's avatar, in this game's schema
+add_child(identity)
+await identity.setup()
+await server.modules.load_module("res://addons/gs_platform/gs_platform_module.gd")
+```
+
+[gs-game](/learn/godot/addons/gs-game) のモジュールは `_make_identity()` から 1 つ返し、最後の行は省きます。`GSGameModule` がプラットフォームモジュールを自分で読み込むためです。認証は含まれません。相手が誰かの証明は gs-server のハンドシェイクで行います。
+
+`gs_backbone_client` が登録されている場合（server-deploy は掲載用の認証情報から登録します）、アバターの保存先は、サイトが一切見ないローカルファイルではなく、**サイト**のアバタールートになり、読み取り専用です。`avatar_translate_fn` はサイトの `builtin` スキーマをゲームのものに変換します。未設定なら、メンバーはゲームの標準の見た目になります。
+
+プロフィールも同じルールです。`use_backbone_profiles` が有効（既定）で、統合用の認証情報を持つ backbone クライアントがある場合、サイトがキーを発行したプレイヤー（`scoped_key` クレーム）のプロフィールは、`GSPlatformUsers`（引き続き `GSUserManager` です）と `GSPlatformProfileStore` を通じてサイトから読み、サイトに保存します。ゲスト、ローカルアカウント、サーバー自身の秘密から派生したキーはサーバーのディスクに残ります。サイトはそのキーを発行しておらず、読み取りはすべて 404 になり、保存はすべて失敗するからです。サイトが拒否する認証情報（401 または 403。たとえばプロフィール権限が付く前に登録したもの）は、プロセスの残りの間ローカル保存に切り替わり、1 回だけ通知します。プロフィールがプレイヤーをどこまで追うかは認証情報のスコープで決まります。アプリに紐づく認証情報は、それを持つすべてのサーバーでプロフィールを共有し、サーバー固有の認証情報はそのサーバー内に留めます。
+
+## そのために存在する変換
+
+```
+identity.uid          "backbone:acc-1"     global; a server must never see this
+   -> profile.user_key  "sWrM4ym4beWFH0Nx"  scoped; what everything else keys on
+   -> avatar filed under the SAME scoped key
+```
+
+代わりにアカウント id でアバターを保存すると、テストでは完璧に動きますが、すべてのサーバー運営者に全プレイヤーのグローバルな識別子を静かに渡すことになります。この変換が行われるのは `GSPlatformHub` だけで、`GSPlatformPlayer.account_uid()` は呼び出し箇所で目立つように名付けています。
+
+## 任意のものはすべて任意のまま
+
+| インストール済み | 起きること |
+| --- | --- |
+| 3 つすべて | プロフィール、アバター、エンタイトルメント、オンボーディングフラグ |
+| `gs-user` のみ | プロフィールとスコープ付きキー。誰もアバターを持たず、何も要求しません |
+| どちらもなし | アイデンティティの名前を持ち、スコープ付きキーのないプレイヤー |
+| 壊れた保存先 | それでもプレイヤーは入れ、表示され、何も上書きされません |
+
+起動に 3 つすべてを要求するサンドボックスは、プロジェクトの初日には使えません。そして初日こそ、何かを採用するかを決める日です。
+
+## ゲームとの接続点
+
+<Params>
+  <Param name="GSPlatformModule">
+    `gs-server` に読み込めば入場処理が配線されます。参加フローを変えるには、
+    サブクラス化するか `GSPlatformHub.admit` を直接呼びます。
+  </Param>
+  <Param name="GSPlatformHub.entitlement_source" type="Callable">
+    「このプレイヤーが何を所有しているか」の出どころです。購入、シーズンパス、
+    サイトのグループなどです。未設定ならプレイヤーは何も所有せず、これは静かな
+    ではなく目立つ方の既定値です。
+  </Param>
+  <Param name="GSPlatformConfig">
+    タイムアウト、オンボーディングが必須かどうか、欠けているサブシステムの意味を
+    設定します。
+  </Param>
+  <Param name="シグナル">
+    `player_admitted`、`player_refused`、`player_released`、`avatar_changed`。
+  </Param>
+</Params>
+
+<Callout type="info" title="継ぎ目を実際に動かすとバグが見つかる">
+`seam_selftest` は、本物の RSA 鍵、本物のチケット、本物の保存先を使って 4 つの
+アドオンを 1 つのプロセスに通します。`sandbox_server` は本物の `GSServer` を起動し、
+モジュールを読み込み、本物のソケット越しに本物の `GSClientLink` を接続します。
+これにより初回実行で `gs-server` のバグが 2 つ見つかりました。**どちらもあらゆる構成で
+参加を不可能にするもの**で、gs-server 自身の 300 チェックのスイートからは
+どちらにも到達できませんでした。
+</Callout>
+
+<Related>
+- [`gs-auth`](/learn/godot/addons/gs-auth)
+- [`gs-user`](/learn/godot/addons/gs-user)
+- [`gs-user-avatar`](/learn/godot/addons/gs-user-avatar)
+</Related>

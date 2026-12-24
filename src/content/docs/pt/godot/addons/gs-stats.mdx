@@ -1,0 +1,97 @@
+---
+title: "gs-stats"
+description: "Estatísticas por jogador que um jogo declara uma vez (contadores, medidores, máximos e mínimos), enviadas ao backbone da TMC como deltas agregados, sob uma integração de aplicação ou de servidor."
+navTitle: "gs-stats"
+order: 400
+keywords:
+  - "statistics"
+  - "stats"
+  - "counters"
+  - "kills"
+  - "deaths"
+  - "telemetry"
+  - "deltas"
+  - "merge"
+source:
+  - dev02:godot/gs-stats/README.md
+  - dev02:godot/gs-stats/CLAUDE.md
+  - dev02:godot/gs-stats/docs/design.md
+---
+
+Uma tabela de classificação é um número por jogador, ordenado. A maior parte do que um jogo conta não é isso: abates, mortes, saltos, metros, segundos jogados, uma velocidade máxima, um nível. São muitos números por jogador, acumulados.
+
+Requer `gs-core`. O `gs-auth` é opcional e nunca é importado.
+
+**A única coisa em que todas as partes têm de concordar é como uma leitura nova se junta a uma antiga.** Por isso, uma estatística declara um *tipo* (somar, substituir, manter o maior, manter o menor), e essa regra é aplicada de forma idêntica pelo jogo que conta, pelo relator que agrega e pelo site que guarda.
+
+```gdscript
+var schema := GSStatsSchema.new()
+schema.define(&"kills").publish = true
+schema.define(&"top_speed", GSStatsDef.Kind.BEST, "Top speed").publish = true
+schema.define(&"level", GSStatsDef.Kind.GAUGE)          # kept, never reported
+
+var tracker := GSStatsTracker.new()
+tracker.schema = schema
+tracker.report_to_backbone = true
+tracker.reporter.client = backbone      # gs-auth's GSBackboneClient
+add_child(tracker)
+
+tracker.begin(player_key, display_name) # the SCOPED key, never the account id
+tracker.record(player_key, &"kills")
+tracker.record(player_key, &"top_speed", 41.2)
+tracker.end(player_key)
+```
+
+A cada 30 segundos, e mais uma vez ao encerrar, o rastreador envia o delta de cada jogador desde o último relatório. **O que atravessa a rede é um delta**, o que permite que dois servidores reportem um jogador sem que um sobrescreva o outro.
+
+## A outra superfície
+
+O próprio cliente de um jogador envia os seus valores, com o token do jogador e sem nenhuma credencial de integração por perto:
+
+```gdscript
+var mine := GSStatsClient.new()
+mine.schema = schema
+mine.client = auth_client        # gs-auth's GSAuthClient
+add_child(mine)
+
+mine.record(&"launches")
+var held := await mine.fetch_mine()
+```
+
+Ambos vão parar às **mesmas linhas**, porque um cliente envia sob a chave do membro para o âmbito próprio da aplicação. Mantenha no servidor tudo o que seja competitivo; esta superfície é para um diário.
+
+## Onde um jogo se liga
+
+<Params>
+  <Param name="GSStatsSchema / GSStatsDef">
+    Declare cada estatística uma vez: um id, um `Kind` (`COUNTER`, `GAUGE`, `BEST`, `LOWEST`), um nome a apresentar e `publish`. Uma estatística com `publish` desligado fica local e nunca é enviada.
+  </Param>
+  <Param name="GSStatsTracker">
+    A superfície do servidor. `begin`, `record`, `end` e um relator que aponta para um `GSBackboneClient`.
+  </Param>
+  <Param name="GSStatsClient">
+    A superfície do jogador, em `GSAuthClient`.
+  </Param>
+  <Param name="GSStatsValues">
+    O conjunto acumulado e a junção que `GSStatsDef.merge` define.
+  </Param>
+  <Param name="Sinais">
+    `recorded`, `refused`, `reported`.
+  </Param>
+</Params>
+
+Um servidor prestes a sair tem deltas por enviar. Um jogo em [gs-game](/learn/godot/addons/gs-game) envia-os quando o servidor termina de forma limpa; matar o processo salta isso. Um host que coloca o seu próprio `GSStatsBoards` faz `await` ao `drain()` dele antes de sair.
+
+<Callout type="warning" title="Recusa um id de conta como chave de jogador">
+Antes de sair do servidor. A chave tem de ser a derivação por âmbito; veja [`gs-user`](/learn/godot/addons/gs-user#o-problema-da-identidade-e-a-solução).
+</Callout>
+
+<Callout type="info" title="A regra de junção está duplicada de propósito">
+O `GSStatsDef.merge` no complemento e a junção do próprio site são a mesma função, de propósito: uma regra que só viva no jogo não pode ser aplicada pelo site a um lote, e qualquer divergência entre as duas é um número errado sem que nada falhe. Os dois lados testam-na diretamente.
+</Callout>
+
+<Related>
+- [`gs-leaderboard`](/learn/godot/addons/gs-leaderboard): a estatística é o facto; uma tabela é uma vista dele
+- [JSON do catálogo de estatísticas](/learn/godot/stats-deployment): mantenha as estatísticas publicadas no repositório e importe-as para o site
+- [API de integração](/learn/api/integration/stats)
+</Related>

@@ -1,0 +1,128 @@
+---
+title: "gs-chat"
+description: "服务器权威的文字聊天：带受众规则的频道、能挡住标记和不可见字符的清洗、频率与重复限制、命令前缀、回滚记录以及给新加入玩家的历史消息。"
+navTitle: "gs-chat"
+order: 190
+badge: new
+keywords:
+  - "chat"
+  - "text chat"
+  - "channels"
+  - "team chat"
+  - "whisper"
+  - "proximity"
+  - "sanitisation"
+  - "rate limit"
+  - "scrollback"
+  - "commands"
+source:
+  - dev02:godot/gs-chat/README.md
+---
+
+`gs-chat` 决定谁听到一行话、它能包含什么、旁边画什么名字。它不提供窗口和传输：`send_fn` 接收一个字典和一组 peer，结果由游戏绘制。
+
+需要 `gs-core`。[gs-moderation](/learn/godot/addons/gs-moderation) 可选：存在时其禁言无需接线即在此生效，因为路由器询问注册为 `gs_mute_source` 的对象，两个插件互不指名。
+
+## 为什么四件事都由服务器决定
+
+聊天是唯一让一个玩家把任意文本放到所有人面前的子系统，出错的总是这四样：
+
+- **标记。** 客户端若用开启 BBCode 的 `RichTextLabel` 画聊天，任何人都能往所有人窗口里塞颜色、图片或链接。
+- **不可见文本。** 零宽字符和方向覆盖会生成空消息，或读起来与实际不符的消息。
+- **归属。** 发送预格式化行的客户端在最不该做决定的机器上决定了名字和前缀，敲下服务器前缀即可冒充服务器。
+- **受众。** 传到对方队伍的队伍聊天是只会发布一次的 bug。
+
+## 用法
+
+```gdscript
+# Server: accept a line and let the router decide who gets it.
+var res := router.submit(peer, &"all", text_they_typed)
+if not res.ok:
+    link.rpc_id(peer, "chat_notice", res.error.message)
+```
+
+<Details title="示例：两端接线">
+
+服务器端：
+
+```gdscript
+var router := GSChatRouter.new()
+
+router.peers_fn = func() -> PackedInt32Array: return server.peer_ids()
+router.name_fn  = func(peer: int) -> String: return server.session_of(peer).name
+router.key_fn   = func(peer: int) -> String: return server.session_of(peer).uid
+router.team_fn  = func(peer: int) -> StringName: return game.team_of(peer)
+router.send_fn  = func(wire: Dictionary, to: PackedInt32Array) -> void:
+    for peer in to:
+        link.rpc_id(peer, "chat_line", wire)
+
+add_child(router)
+```
+
+客户端：
+
+```gdscript
+var chat := GSChatClient.new()
+chat.channels = [GSChatChannel.everyone(), GSChatChannel.team()]
+chat.send_fn = func(text: String, channel: StringName) -> void:
+    link.rpc_id(1, "chat_say", String(channel), text)
+chat.message_received.connect(func(m: GSChatMessage, _c: StringName) -> void:
+    log_label.append_text(GSChatFormat.line(m, chat.channel(m.channel)) + "\n"))
+add_child(chat)
+```
+
+这就是可用的聊天系统：全体、队伍、私聊、`/me`、频率限制、重复限制、转义、回滚记录以及给下一位加入者的历史。
+
+</Details>
+
+## 频道就是受众规则
+
+`EVERYONE`、`TEAM`、`RADIUS`（就近）、`DIRECT`（私聊）和 `MEMBERS`（战队、死者、管理员；宿主回答 `membership_fn`）。
+
+```gdscript
+var proximity := GSChatChannel.make(&"near", "Nearby", GSChatChannel.Scope.RADIUS)
+proximity.radius = 20.0
+router.add_channel(proximity)
+```
+
+半径频道还可以问宿主，半径内的听者是否真的听得见：`router.can_hear_fn(listener, speaker, listener_at, speaker_at)` 在距离判定后调用，路由器仍对墙一无所知，由关卡决定。未设置时半径即全部答案。
+
+**队伍（party）聊天是分组的 members 频道**，不是普通频道。`membership_fn` 从不告知发言者，基于它的队伍频道会传给服务器上每个组队成员。分组频道是一个频道 id、每个队伍一段对话，一行只传给*发送者*队伍里的人：
+
+```gdscript
+router.add_channel(GSChatChannel.group(&"party", "Party"))
+router.group_fn = func(peer: int, _channel: StringName) -> StringName:
+    return StringName(parties.party_of(uid_of(peer)))   # "" for nobody's party
+```
+
+未组队者只能传给自己，没有 `group_fn` 的分组频道传不到任何人。
+
+成员关系靠询问、从不存储：peer 在哪队是游戏掌握并每回合变化的事实，第二份副本就是会过时的那份。
+
+## 命令
+
+以 `!` 或 `/` 开头的行不会广播。它作为信号到达，无人认领就丢弃，除非开启 `GSChatRules.broadcast_unknown_commands`：
+
+```gdscript
+router.command_entered.connect(func(peer, command, args, raw):
+    if command == "rtv":
+        router.claim_command()
+        vote.rock_the_vote(peer))
+```
+
+游戏由此把 `!rtv` 交给 [gs-vote](/learn/godot/addons/gs-vote)，两个插件互不知晓。[gs-server](/learn/godot/addons/gs-server) 自己的命令不经过这里：其聊天管理器在行到达本路由器前就把带前缀的行变成控制台命令，因此两者都用的游戏还要挂接 gs-server 的 `player_command` 事件。
+
+## 只为自己屏蔽某人
+
+`GSChatSelfMute` 是玩家自己的屏蔽列表，在控制台输入 `sm` 或在聊天输入 `!sm` / `/sm`：`sm` 带编号列出在场者；`sm 2`、`sm ada` 或 `sm #14`（userid）切换某人。它是偏好，从不过网：聊天框在发送前吞掉这行，被屏蔽者无从察觉，服务器没有可泄露的列表。这与管理员禁言不同，后者属于服务器、对所有人生效。
+
+`GSChatClient` 在进入历史（含积压消息）前丢弃被屏蔽者的 say、action 和私聊行；加入与离开提示保留。语音同样静音：列表绑定 [gs-voice](/learn/godot/addons/gs-voice) 以 `gs_voice_client` 发布的管理器（或任何带 `set_local_mute(peer, muted)`、传给 `attach_voice()` 的对象），两者互不加载。
+
+每个进程一份列表，在注册表中为 `gs_self_mute`（`GSChatSelfMute.shared()`），保存在 `user://gs_self_mute.json`，使 shell 切换到的游戏能找到同一份。键是服务器记分板上每位玩家的 `key`，它能跨重连保留（会话 userid 不能），服务器没有时回退到名字。发送者键只有名字一致时才匹配名单行，避免以自身玩家编号作聊天键的游戏被别人的行决定。
+
+<Related>
+- [gs-moderation](/learn/godot/addons/gs-moderation)：禁言及其适用对象
+- [gs-voice](/learn/godot/addons/gs-voice)：同样的受众问题，用语音
+- [gs-server](/learn/godot/addons/gs-server) · [gs-vote](/learn/godot/addons/gs-vote)
+- [gs-team](/learn/godot/addons/gs-team)：队伍频道答案的来源
+</Related>

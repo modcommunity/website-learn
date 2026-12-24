@@ -1,0 +1,110 @@
+---
+title: "gs-2d"
+description: "Een deterministische, commandogestuurde 2D-bewegings- en wereldlaag: drie bewegingsgevoelens, een ruimtelijke hash voor duizenden entiteiten, deterministische strooivelden en Vector2-replicatiespecs."
+navTitle: "gs-2d"
+order: 310
+keywords:
+  - "2D"
+  - "top-down"
+  - "twin stick"
+  - "grow by eating"
+  - "blob"
+  - "mass"
+  - "spatial hash"
+  - "grid"
+  - "scatter"
+  - "arena"
+source:
+  - dev02:godot/gs-2d/README.md
+  - dev02:godot/gs-2d/CLAUDE.md
+  - dev02:godot/gs-2d/docs/design.md
+---
+
+De 2D-tegenhanger van [`gs-player-controller`](/learn/godot/addons/gs-player-controller), met hetzelfde contract: **de simulatie is een pure functie van een `GS2DCommand`.** Geen apparaat, klok, node of toeval. Een client die voorspelt, een server die opnieuw uitvoert en een reconciliatie-replay komen op dezelfde positie uit.
+
+Vereist `gs-core`.
+
+```gdscript
+var arena := GS2DArena.new()
+arena.bounds = Rect2(Vector2(-2000, -2000), Vector2(4000, 4000))
+add_child(arena)
+
+var player := GS2DController.new()
+player.tunables = GS2DTunables.blob()
+add_child(player)
+player.attach(arena, session_id)
+
+player.simulate_tick(tick, 1.0 / 60.0)
+arena.sync_grid()
+
+for id in arena.overlapping(state.position, state.radius, my_id):
+    ...
+```
+
+<Callout type="info" title="De aanwijzer wordt opgelost vóór hij het netwerk op gaat">
+Een schermpositie betekent niets op een server zonder venster en camera, dus maakt `GS2DSampler` er **een richting en een wereldafstand** van. Die ene keuze maakt een groeien-door-eten-spel voorspelbaar, en een *punt* sturen in plaats van een richting laat de stukken van een gesplitste speler naar elkaar toe sturen en samensmelten, wat een richting alleen nooit kan.
+</Callout>
+
+## Wat erin zit
+
+| | |
+| --- | --- |
+| `GS2DCommand` | Wat een speler vroeg. Opgeschoond tegen alles wat een vijandige client stuurt. |
+| `GS2DState` | Positie, snelheid, richting, straal, massa. Te snapshotten en herhalen. |
+| `GS2DTunables` | Hoe het beweegt. `topdown()`, `thrust()` of `blob()`. |
+| `GS2DMassRules` | Hoe massa grootte, snelheid en het recht iemand te eten wordt. |
+| `GS2DAdminModifiers` | Noclip, bevriezen en een snelheidsstap, in de state zodat de client ze ook voorspelt. |
+| `GS2DMotor` | De simulatie. Puur, deterministisch, zonder node. |
+| `GS2DBody` | Waartegen gebotst wordt. `Flat` voor een begrensde arena, `Physics` voor de rest. |
+| `GS2DGrid` | Een uniforme ruimtelijke hash. Tweeduizend entiteiten, lokale queries. |
+| `GS2DScatter` | Pelletvelden uit een seed, per tick met een budget bijgevuld. |
+| `GS2DArena` | De wereld: grenzen, raster, interesserechthoeken, spawnposities. |
+| `GS2DController` | Bestuurt één entiteit. Lokaal, met commando's of op afstand. |
+| `GS2DSampler` | Van apparaten naar commando's. De enige plek waar invoer wordt gelezen. |
+| `GS2DCameraRig` | Volgt, zoomt met de grootte, blijft in de wereld. |
+| `GS2DNetSync` | Wat te repliceren, zonder een `gs-net`-type te noemen. |
+| `GS2DConfig` | Alles, gelaagd, met `apply_to_controller` / `apply_to_scatter`. |
+
+## De drie verhoudingen waarop een blobspel balanceert
+
+`GS2DMassRules` houdt ze op één plek, omdat ze moeten kloppen: een blob waarvan de getekende straal en de eetstraal uit verschillende formules komen overlapt zichtbaar dingen die hij niet kan eten.
+
+- **De straal groeit als massa^0,5.** Oppervlak is straal in het kwadraat, dus dubbele massa is √2 keer zo breed, waardoor twee kleine blobs gelijk zijn aan één grote.
+- **De snelheid daalt als massa^-0,44, met een ondergrens.** Zonder ondergrens staat de grootste blob op een lang draaiende server zowat stil, geen uitdaging maar een speler die gestopt is.
+- **Eten vraagt een verhouding *en* een overlap.** `can_eat` controleert beide in één aanroep, want een spel dat ze apart controleert doet er uiteindelijk maar één, en meestal wordt de afstand vergeten: eten op elke afstand.
+
+## Waar een game inplugt
+
+<Params>
+  <Param name="GS2DTunables">
+    Drie presets en elk getal erachter. Versnelling, weerstand, draaisnelheid, topsnelheid en welk van de drie gevoelens de motor uitvoert.
+  </Param>
+  <Param name="GS2DMassRules">
+    Groei, snelheidsafname, eetverhouding, verval, splits- en samenvoegregels. Massa uitwerpen is een commandoknop (`BUTTON_EJECT`); wat die doet is aan het spel. De preset voor groeien door eten is `GS2DMassRules.cell_eating()`; de oudere naam werkt nog als verouderde alias.
+  </Param>
+  <Param name="Subklasse van GS2DBody">
+    `move`, `overlaps`, `describe`. **`GS2DBodyFlat` is de productiebackend**: een arena is een rechthoek, analytisch goedkoper dan in de physicsserver, en geeft op client en server bit-identieke antwoorden, wat een physicsquery nooit kan. `GS2DBodyPhysics` is voor niet-voorspelde entiteiten en singleplayer, en zegt dat ook.
+  </Param>
+  <Param name="GS2DSampler">
+    Of bouw zelf een `GS2DCommand`, voor een bot of replay.
+  </Param>
+  <Param name="GS2DScatter.adopt()">
+    Een ontvangende peer moet de gekregen index **overnemen** in plaats van er een toe te wijzen, anders leggen twee machines verschillende velden uit. `reseed()` wijst monotone indices toe, dus de ids van een nieuw veld staan *naast* die van het oude en de aanroeper moet de oude verwijderen.
+  </Param>
+  <Param name="GS2DConfig">
+    `apply_to_controller` en `apply_to_scatter` zetten de gedocumenteerde velden op hun plek.
+  </Param>
+  <Param name="Signalen">
+    `simulated`, `collided`, `mass_changed`, `entity_registered`, `entity_forgotten`.
+  </Param>
+</Params>
+
+<Callout type="warning" title="Groeien is bewegen">
+Een cel tegen een muur die een pellet eet wordt breder en zijn rand komt buiten de arena, omdat de motor alleen een *bewegende* cel begrenst. Gemeten: 2,8 eenheden voorbij de muur.
+</Callout>
+
+<Related>
+- [`gs-player-controller`](/learn/godot/addons/gs-player-controller)
+- [`gs-net`](/learn/godot/addons/gs-net)
+- [game-hungario](/learn/godot/games#game-hungario): waarvoor dit gebouwd is
+</Related>

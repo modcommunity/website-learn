@@ -1,0 +1,145 @@
+---
+title: gs-props
+description: "Слой песочницы: каталог создаваемых пропов, бюджеты на игрока и стек отмены, физическая пушка, которая держит и замораживает, и гравитационная пушка, которая отшвыривает."
+navTitle: gs-props
+order: 380
+keywords:
+  - "sandbox"
+  - "props"
+  - "spawn menu"
+  - "physics gun"
+  - "gravity gun"
+  - "gmod"
+  - "undo"
+  - "budget"
+  - "cleanup"
+source:
+  - dev02:godot/gs-props/README.md
+  - dev02:godot/gs-props/CLAUDE.md
+  - dev02:godot/gs-props/docs/spawning.md
+---
+
+Создаваемые пропы, ограничения, которые не дают серверу умереть, и инструменты, которые двигают пропы.
+
+Требуется `gs-core`.
+
+## Решает сервер, без предсказания
+
+Физика твёрдых тел не воспроизводится на разных машинах (различаются порядок итераций решателя и последние биты каждого float), поэтому предсказанный проп — это проп, который постоянно исправляют. **Сервер владеет каждым пропом; клиент рисует то, что ему сообщают; инструменты отправляют намерения.**
+
+```gdscript
+var spawner := GSPropSpawner.new()
+spawner.authoritative = true                  # on the server only
+spawner.catalogue = GSPropCatalogue.load_json("res://props.json").value
+spawner.limits = GSPropLimits.new()
+spawner.world_ref = GSNodeRef.of_path(^"../World")
+add_child(spawner)
+
+spawner.refused.connect(func(player, prop, reason): tell(player, reason))
+
+spawner.advance(delta)
+spawner.spawn(&"crate", player_id, aim_point, Basis.IDENTITY)
+```
+
+```json
+{
+  "format": 1,
+  "props": [
+    {"id": "crate", "name": "Crate", "category": "props",
+     "scene": "res://props/crate.tscn", "mass": 20},
+    {"id": "safe", "category": "props",
+     "scene": "res://props/safe.tscn", "mass": 900, "cost": 8},
+    {"id": "pillar", "category": "scenery",
+     "scene": "res://props/pillar.tscn", "can_grab": false}
+  ]
+}
+```
+
+## Инструменты
+
+```gdscript
+var gun := GSPhysGun.new()
+gun.spawner = spawner
+gun.wielder = player_id
+
+gun.grab(space_state, eye_position, aim_direction, view_basis)
+gun.hold(eye_position, aim_direction, view_basis, delta)   # every physics tick
+gun.push(scroll_amount, delta)
+gun.release()
+gun.freeze_held()
+```
+
+```gdscript
+var grav := GSGravGun.new()
+grav.pull(space_state, eye_position, aim_direction)
+grav.carry(eye_position, aim_direction, delta)
+grav.punt(space_state, eye_position, aim_direction)
+```
+
+Физическая пушка держит **пружиной**, а не преобразованием: задать преобразование твёрдому телу — значит бороться с решателем и получить проп, который дрожит и расталкивает всё, к чему прикасается.
+
+## Разбить проп и встать на него
+
+`GSPropDamage` хранит очки прочности пропов и никому не наносит урона. Числа лежат в `GSPropDef` (`max_health` и `break_impact_speed`), поэтому определение можно проверить, не загружая его сцену; состояние привязано к id экземпляра, так что разрушаемый проп остаётся обычной сценой с `RigidBody3D` в корне. `break_impact_speed` — это скорость, а не урон, потому что ящик должен выдержать, когда в него входят пешком, и не должен выдержать автобус. `max_health = 0` означает неразрушимый, поскольку каждый проп, написанный до появления поля, декодируется в ноль. Когда что-то взрывается, описывается взрыв и расталкиваются другие пропы; что это делает с человеком, решает [gs-combat](/learn/godot/addons/gs-combat). Сигналы: `damaged`, `broken`, `exploded`.
+
+`GSPropCarry` превращает ящик из декорации в предмет: двигатель персонажа выполняет sweep формы и скользит, поэтому без этого ящик ровно так же твёрд и неподвижен, как пол. `stand()` давит весом игрока на проп под ним, `ride()` несёт его вместе с ним (включая угловую скорость, иначе игрок на вращающемся ящике сползает к середине), а `push()` толкает. Он читает `ground_id` двигателя — локальный дескриптор, намеренно не входящий в симуляцию.
+
+## Пропы из папки с моделями
+
+`GSPropFolder.load_into()` превращает папку с файлами `.glb` и `.gltf` в пропы каталога без кода: модель, появившаяся в сканируемом каталоге, — это проп, подпапка — его категория, а `props.json` или JSON-файл рядом с моделью (и миниатюра `.png`) задаёт остальное, например имя, категорию или автора. `GSPropModel` — это файл модели как изображение, оболочка и масса тела. Коллизия повторяет форму модели, поэтому проп не является коробкой вокруг своих границ. `GSPropCatalogue.follow_content()` в одиночном режиме перечисляет пропы Workshop, на которые подписан игрок; в сети их нет, а собственные id игры имеют приоритет.
+
+## Игрушки
+
+Игрушки — это сетевые физические игрушки и интерактивные объекты, которые карта размещает данными: мячи, качели-балансир, карусель, батут, колокол. Их хранит `GSPropToyBox`. Сервер симулирует, а клиенты рисуют то, что он присылает.
+
+- **Выстрелы и взрывы.** `shot(collider, point, direction, damage)` превращает урон хитскана в толчок и возвращает индекс игрушки (или -1, если это была не она). `shot_along(origin, direction, reach, damage, wall_mask)` — для игры, чья собственная трассировка никогда не встречает игрушку, потому что её след никогда не находится в физическом пространстве. `blast(at, radius, speed)` отбрасывает игрушки с одинаковой скоростью независимо от веса, а колокол, в который попали, звонит.
+- **Перенос.** Карусель через `GSPropCarry.toys` катает стоящих на ней вокруг оси.
+- **Cvar-ы.** `sv_toys` отключает их, `sv_toys_awake` ограничивает число одновременно симулируемых, а `sv_toys_push` задаёт, с какой силой их толкает идущий игрок. `GSPropToyCatalogue.merge_json()` добавляет игрушки или перенастраивает их.
+
+## Где подключается игра
+
+<Params>
+  <Param name="GSPropCatalogue / GSPropDef">
+    То, что можно создать. Id, имя, категория, сцена, масса, стоимость,
+    `can_grab`, здоровье и словарь `meta`. Доставленный проп несёт `content_id`,
+    а `ensure_content()` загружает паки, в которых лежат пропы каталога.
+  </Param>
+  <Param name="GSPropDef.meta.script" type="a PATH">
+    Проп с кодом. **Путь, а не `class_name`**: смонтированный `.pck` не может
+    регистрировать глобальные `class_name`, поэтому путь — единственная форма для
+    доставляемого пропа. См.
+    [game-playlot](/learn/godot/games#game-playlot).
+  </Param>
+  <Param name="GSPropLimits">
+    Количество на игрока, количество замороженных на игрока, задержка между
+    созданиями, глубина отмены, общий лимит и ограничения массы для захвата.
+    Каждое защищает от конкретного способа, которым умирает сервер-песочница.
+  </Param>
+  <Param name="Подкласс GSPropTool">
+    `effective_reach`, `target`, `may_act_on`. Новый инструмент песочницы или
+    оружие. В комплекте идут `GSPhysGun` и `GSGravGun`.
+  </Param>
+  <Param name="Сигналы">
+    `spawned`, `removed`, `refused` у спаунера; `grabbed`, `released`,
+    `freeze_changed` у `GSPhysGun`.
+  </Param>
+</Params>
+
+<Callout type="warning" title="Владение и отмена — два разных списка">
+Когда это был один список, обрезка до глубины отмены убирала пропы не только из
+истории, но и со *счёта* владельца: игрок мог держать `undo_depth` пропов в
+бюджете и сколько угодно сверх того бесплатно, а `clear_player` оставлял остальные
+в мире.
+</Callout>
+
+<Callout type="warning" title="`GSPropDef.mass` должна дойти до тела">
+Каталог, где указано 900 кг поверх сцены, сохранённой с 20 кг, даёт проп, который
+физическая пушка отвергает как слишком тяжёлый, а гравитационная бросает как
+пляжный мяч. Это проявляется, как только игра выпускает одну сцену на дюжину
+пропов — а это и есть дешёвый способ.
+</Callout>
+
+<Related>
+- [`gs-player-controller`](/learn/godot/addons/gs-player-controller)
+- [game-playlot](/learn/godot/games#game-playlot)
+</Related>

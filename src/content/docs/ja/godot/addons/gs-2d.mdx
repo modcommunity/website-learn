@@ -1,0 +1,110 @@
+---
+title: "gs-2d"
+description: "決定的でコマンド駆動の 2D 移動・ワールド層。3 つの操作感、数千エンティティ向けの空間ハッシュ、決定的な散布フィールド、Vector2 の複製 spec。"
+navTitle: "gs-2d"
+order: 310
+keywords:
+  - "2D"
+  - "top-down"
+  - "twin stick"
+  - "grow by eating"
+  - "blob"
+  - "mass"
+  - "spatial hash"
+  - "grid"
+  - "scatter"
+  - "arena"
+source:
+  - dev02:godot/gs-2d/README.md
+  - dev02:godot/gs-2d/CLAUDE.md
+  - dev02:godot/gs-2d/docs/design.md
+---
+
+[`gs-player-controller`](/learn/godot/addons/gs-player-controller) の 2D 版で、同じ契約を守ります。**シミュレーションは `GS2DCommand` の純関数です。** デバイスも時計もノードも乱数もありません。移動を予測するクライアント、再実行するサーバー、照合のリプレイはすべて同じ位置に到達します。
+
+`gs-core` が必要です。
+
+```gdscript
+var arena := GS2DArena.new()
+arena.bounds = Rect2(Vector2(-2000, -2000), Vector2(4000, 4000))
+add_child(arena)
+
+var player := GS2DController.new()
+player.tunables = GS2DTunables.blob()
+add_child(player)
+player.attach(arena, session_id)
+
+player.simulate_tick(tick, 1.0 / 60.0)
+arena.sync_grid()
+
+for id in arena.overlapping(state.position, state.radius, my_id):
+    ...
+```
+
+<Callout type="info" title="ポインターは送信前に解決する">
+ウィンドウもカメラもないサーバーで画面座標は無意味なので、`GS2DSampler` は**方向とワールド距離**に変換します。この決定があるからこそ食べて大きくなるゲームは予測可能になります。さらに方向ではなく*点*を送ることで、分裂したプレイヤーの破片が互いに向かって合体できます。方向だけでは不可能です。
+</Callout>
+
+## 中身
+
+| | |
+| --- | --- |
+| `GS2DCommand` | プレイヤーの要求。敵対クライアントの送る値すべてに対して無害化。 |
+| `GS2DState` | 位置、速度、向き、半径、質量。スナップショットと再生が可能。 |
+| `GS2DTunables` | 動き方。`topdown()`、`thrust()`、`blob()`。 |
+| `GS2DMassRules` | 質量が大きさ、速度、他者を食べる権利になる規則。 |
+| `GS2DAdminModifiers` | ノークリップ、凍結、速度段階。クライアントも予測できるよう状態に保持。 |
+| `GS2DMotor` | シミュレーション。純粋、決定的、ノード不要。 |
+| `GS2DBody` | 衝突相手。囲まれたアリーナは `Flat`、それ以外は `Physics`。 |
+| `GS2DGrid` | 一様な空間ハッシュ。2,000 エンティティ、局所クエリ。 |
+| `GS2DScatter` | シードから配置し、ティックごとの予算で補充するペレット場。 |
+| `GS2DArena` | ワールド：境界、グリッド、関心矩形、出現位置。 |
+| `GS2DController` | 1 体を駆動。ローカル、コマンド、リモート。 |
+| `GS2DSampler` | デバイスからコマンドへ。入力を読む唯一の場所。 |
+| `GS2DCameraRig` | 追従し、大きさに応じてズームし、ワールド内に留まる。 |
+| `GS2DNetSync` | 何を複製するか。`gs-net` の型は名指ししない。 |
+| `GS2DConfig` | 全設定を階層化。`apply_to_controller` / `apply_to_scatter` 付き。 |
+
+## blob ゲームが釣り合う 3 つの関係
+
+`GS2DMassRules` は 3 つを一か所に置きます。一致していなければ、描画半径と捕食半径が別の式から来る blob が、食べられないものに目に見えて重なるからです。
+
+- **半径は 質量^0.5 で増える。** 面積は半径の 2 乗なので、質量 2 倍は幅 √2 倍。小 2 つが大 1 つに等しくなります。
+- **速度は 質量^-0.44 で下がり、下限がある。** 下限がないと長時間稼働のサーバーの最大の blob はほぼ静止し、それは挑戦ではなく遊ぶのをやめたプレイヤーです。
+- **捕食には比率*と*重なりが必要。** `can_eat` は両方を 1 回で調べます。別々に調べるゲームはやがて片方だけになり、忘れがちな距離を落とすとどこからでも食べられます。
+
+## ゲームの接続点
+
+<Params>
+  <Param name="GS2DTunables">
+    3 つのプリセットとその裏の全数値。加速、抵抗、旋回率、最高速度、3 つの操作感のどれを動かすか。
+  </Param>
+  <Param name="GS2DMassRules">
+    成長、速度低下、捕食比率、減衰、分裂・合体の規則。質量の射出はコマンドボタン（`BUTTON_EJECT`）で、動作はゲーム次第。食べて大きくなるプリセットは `GS2DMassRules.cell_eating()` で、旧名も非推奨の別名として使えます。
+  </Param>
+  <Param name="GS2DBody のサブクラス">
+    `move`、`overlaps`、`describe`。**本番バックエンドは `GS2DBodyFlat`** です。アリーナは矩形なので物理サーバーより解析計算が安く、クライアントとサーバーでビット単位に一致します。物理クエリには不可能です。`GS2DBodyPhysics` は予測しないエンティティと 1 人用のためのもので、そう明記しています。
+  </Param>
+  <Param name="GS2DSampler">
+    ボットやリプレイ用に `GS2DCommand` を自分で組むこともできます。
+  </Param>
+  <Param name="GS2DScatter.adopt()">
+    受信側は自分で割り当てず、渡されたインデックスを**採用**する必要があります。さもないと 2 台が違う場を配置します。`reseed()` は単調なインデックスを割り当てるので、新しい場の id は古い場の*隣*に並び、呼び出し側が古いものを消す必要があります。
+  </Param>
+  <Param name="GS2DConfig">
+    `apply_to_controller` と `apply_to_scatter` が文書化されたフィールドを適切な場所に入れます。
+  </Param>
+  <Param name="シグナル">
+    `simulated`, `collided`, `mass_changed`, `entity_registered`, `entity_forgotten`.
+  </Param>
+</Params>
+
+<Callout type="warning" title="成長は移動である">
+壁際の細胞がペレットを食べると幅が広がり、端がアリーナの外に出ます。モーターは*動いている*細胞しかクランプしないためです。壁を 2.8 単位超えると実測されました。
+</Callout>
+
+<Related>
+- [`gs-player-controller`](/learn/godot/addons/gs-player-controller)
+- [`gs-net`](/learn/godot/addons/gs-net)
+- [game-hungario](/learn/godot/games#game-hungario)：このために作られました
+</Related>

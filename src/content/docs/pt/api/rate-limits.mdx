@@ -1,0 +1,198 @@
+---
+title: Limites de requisições
+description: Os orçamentos de cada superfície, os cabeçalhos que os informam e o que acontece quando o próprio contador está indisponível.
+order: 30
+keywords:
+  - "throttle"
+  - "throttling"
+  - "429"
+  - "quota"
+  - "too many requests"
+  - "backoff"
+  - "retry-after"
+source:
+  - docs/api/public-content-api.md
+  - docs/api/integration-api.md
+---
+
+Todas as superfícies são medidas, e toda requisição — inclusive as rejeitadas — é
+registada.
+
+## Chaves de conteúdo autenticadas
+
+Duas **janelas móveis**, e ambas precisam ter orçamento, senão a requisição é rejeitada:
+
+| Janela | Configuração | Padrão |
+| --- | --- | --- |
+| 5 horas | `api.rate.5h` | 300 requisições |
+| 7 dias | `api.rate.week` | 2000 requisições |
+
+Ambas são **por cargo**: um operador define um valor base para todos e o
+substitui nos cargos que recebem mais. Isso substituiu um par de variáveis de ambiente
+por janela — uma para membros e outra para apoiadores — que fixava os níveis
+em "apoiador ou não" e não conseguia dar a um moderador um número próprio.
+
+A cota é contada contra o **utilizador**, não contra cada chave, então uma segunda
+chave não compra um segundo orçamento.
+
+O uso em tempo real das duas janelas aparece em **Dashboard → API keys**, junto de um
+log de auditoria com o método, o caminho, o status e o endereço de cada requisição e o item que
+ela tocou.
+
+### Cache de listagens e limites
+
+| Configuração | Padrão | |
+| --- | --- | --- |
+| `api.list.limitDefault` | 500 | O tamanho da página quando não pede nenhum |
+| `api.list.limitMax` | 1000 | O teto. Por cargo |
+| `api.list.cacheSec` | 30s | Por quanto tempo uma resposta de listagem idêntica é servida do cache |
+
+Um `limit` acima do teto é **reduzido ao teto em vez de recusado**, então quem
+pede mil recebe uma página e um bloco `pagination` informando o que
+realmente veio.
+
+## Leituras anônimas
+
+Por **endereço de origem**, em duas janelas, e ambas precisam ter orçamento:
+
+| Configuração | Padrão | Janela |
+| --- | --- | --- |
+| `api.anon.rateMin` | 30 | por minuto |
+| `api.anon.rateDay` | 2000 | por dia |
+
+Os números são pequenos de propósito. Um endereço é uma casa, um escritório ou um
+NAT de operadora, então um orçamento generoso por IP é um orçamento generoso para uma botnet com
+um nó atrás de cada endereço.
+
+**A resposta para querer mais é uma chave** — que é gratuita, atribuível e
+revogável, o que um endereço não é.
+
+### Cabeçalhos
+
+Toda resposta a uma requisição anónima traz `x-ratelimit-limit`, `x-ratelimit-remaining` e
+`x-ratelimit-reset` (além das variantes `-day`) e `x-ratelimit-backend`. Um `429`
+traz `retry-after`. As respostas ficam em cache por 60 segundos por predefinição e trazem
+`x-cache: HIT|MISS`.
+
+### Ele degrada em vez de recusar
+
+A regra é que uma requisição anónima que não pode ser contada é um endpoint público
+ilimitado. Mas "não dá para contar no cache" não é "não dá para
+contar":
+
+<Params>
+  <Param name="Sem cache disponível">
+    A cota é contada na memória do próprio processo da aplicação
+    (`x-ratelimit-backend: memory`). O limite sobrevive; a exatidão não
+    — um deploy com *N* processos passa a permitir até *N* vezes o orçamento,
+    e a janela diária zera a cada deploy. Requisições além dele continuam sem custar nenhuma
+    consulta ao banco de dados.
+  </Param>
+  <Param name="Sem endereço de origem legível">
+    Todas essas requisições contam contra um balde partilhado, e o `429` informa isso.
+    É um erro de configuração do proxy, registado uma vez por minuto em vez de por
+    requisição.
+  </Param>
+</Params>
+
+<Callout type="info" title="Uma correção, caso tenha integrado com o comportamento antigo">
+Os dois casos acima eram respondidos com `429 rate_limited` e *"Unauthenticated
+requests are temporarily unavailable"*. Como o cache é opcional e todos os outros
+consumidores tratam um cache ausente como falha de cache, um deploy que nunca
+configurou um parecia totalmente saudável enquanto recusava 100% do tráfego anónimo,
+permanentemente — com um código de status que levava os integradores a examinar a própria
+frequência de chamadas.
+
+**Agora um `429` só significa um `429`.**
+</Callout>
+
+## Integrações
+
+Dois orçamentos, ambos aplicados e configuráveis pelo operador:
+
+| Orçamento | Escopo | Configuração |
+| --- | --- | --- |
+| Por credencial | Esta integração | `integration.rate.max` |
+| Por endereço de origem | Todas as integrações que reportam de um mesmo host | `integration.rate.perIp` |
+
+Escolhe o valor por credencial na criação (600 por minuto por predefinição, 6.000 no teto padrão do site e nunca acima de 60.000), e ele é **limitado ao teto atual do operador no momento da requisição** — assim,
+transferir o teto contém credenciais criadas sob um teto maior em vez de
+preservar direitos antigos.
+
+O orçamento por endereço (12.000 por minuto por predefinição, somando todas as integrações de um host) é o que limita uma fazenda de tokens vazados: quem tem
+cinquenta credenciais ainda recebe apenas o orçamento de um endereço.
+
+Passar de qualquer limite é um `429` pelo resto do minuto. Recue; não tente de novo
+imediatamente.
+
+Há também um máximo de integrações que podem existir ao mesmo tempo para um item de conteúdo
+(10 por predefinição). As revogadas não contam.
+
+O `429` que uma integração recebe traz o mesmo corpo `Unauthorized.` de qualquer outra recusa e nenhuma dica de nova tentativa, então espere o minuto passar. O único `429` com `retryAfter` é o orçamento diário de criação de parties, e as rotas de inscrição respondem o delas com um cabeçalho `Retry-After`.
+
+### Orçamentos de linhas são separados
+
+Os limites acima restringem com que **frequência** pode reportar. Não dizem nada sobre quanto
+cada relatório deixa para trás, e nos endpoints que acrescentam em vez de
+sobrescrever é isso que importa — um relator dentro do orçamento de requisições
+ainda pode gravar milhões de linhas por dia.
+
+Esses tetos, e o facto de que todos eles **degradam em vez de
+recusar**, estão documentados em [Reportar estatísticas
+do servidor](/learn/servers/reporting#orçamentos-de-linhas) e [API de integração —
+parties](/learn/api/integration/parties#orçamentos-de-linhas).
+
+## A API da aplicação
+
+Os limites são por endpoint. Os dois do fluxo de login por dispositivo são **persistentes** —
+contados no banco de dados, e não só no cache — porque essa é a
+porta da frente, e uma queda do cache não pode transformá-la numa fábrica de linhas sem medição.
+
+| Endpoint | Limite |
+| --- | --- |
+| `POST /auth/device` | 10 por minuto |
+| `POST /auth/token` | 60 por minuto — um cliente bem-comportado consulta cerca de 12 vezes por minuto |
+| `POST /auth/handoff` | 20 por minuto, também persistente — ele emite credenciais |
+| `POST /auth/refresh` | 30 por minuto, persistente |
+| `POST /auth/revoke` | 20 por minuto |
+| `GET /version` | 60 por minuto |
+| `POST /report` | 10 por hora, persistente |
+| `POST /reviews/write` | 10 por minuto, persistente; `DELETE` 20 a cada 5 minutos; `PUT` 60 por minuto |
+| `GET /me` | 120 por minuto |
+| `PATCH /me` | 30 por minuto, persistente |
+| `GET /apps`, `GET /apps/{id}/build`, `GET /facets` | 120 por minuto |
+| `GET /browse` | 300 por minuto |
+| `GET /content/{kind}/{id}` | 300 por minuto |
+| `GET /servers/lookup` | 30 por minuto |
+| `GET /subscriptions`, `GET /installs` | 120 por minuto |
+| `POST /subscriptions`, `POST /subscriptions/prefs` | 60 por minuto, persistente |
+| `POST /installs` | 20 a cada 5 minutos, persistente; `PATCH` 60 por minuto; `DELETE` 30 a cada 5 minutos |
+| `POST /installs/items` | 120 por minuto, persistente; `PATCH` 240 por minuto; `DELETE` 120 por minuto |
+| `GET /downloads` | 120 por minuto |
+| `POST /downloads` | 600 a cada 5 minutos; `DELETE` 60 a cada 5 minutos |
+| `GET /reviews` | 120 por minuto |
+| `POST /play/launch` | 120 a cada 5 minutos |
+| `GET /play/page`, `GET /play/playable` | 240 a cada 5 minutos |
+| `POST /play/quick-match` | 60 a cada 5 minutos |
+| `POST /play/scope-key` | 30 por minuto |
+| `GET /avatar` | 60 por minuto; `PUT` 20 por minuto |
+| `POST /packs` | 60 por minuto; `claim` também 10 por minuto, persistente |
+| `POST /stats/submit` | 30 por minuto |
+| `GET /stats/me`, `GET /stats/top`, `GET /stats/defs` | 60 por minuto |
+| `GET /workshop`, `POST /workshop/scope` | 60 por minuto (a rota de scope é persistente) |
+| `POST /presence` | 60 por minuto; `GET` 120 por minuto |
+| Amigos: `GET /friends`, `GET /friends/requests` | 120 por minuto |
+| Amigos: solicitar, responder, cancelar, remover | 20, 60, 20 e 30 a cada 5 minutos, persistente |
+| Parties | Por rota, a cada 5 minutos, listados na [página de parties](/learn/api/app/social#parties); `GET /party/mine` é 600 e `GET /party/invites` 240 |
+| `POST /releases`, `GET /update/…` | Nenhum |
+
+Acima de um limite vem um `429` com `rate_limited`, um `retryAfter` e um cabeçalho `Retry-After`. Uma requisição cujo endereço de origem não pode ser determinado é recusada com `429 unidentified`.
+
+Sempre que há um token, é contra ele que o limite é contado — por isso
+`/apps` aceita um bearer mesmo sem precisar: a alternativa é cobrar de uma
+casa inteira atrás de um endereço como se fosse um único chamador.
+
+<Related>
+- [Erros](/learn/api/errors)
+- [Autenticação](/learn/api/authentication)
+</Related>

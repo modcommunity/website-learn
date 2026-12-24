@@ -1,0 +1,314 @@
+---
+title: gs-core
+description: "De gedeelde basis van elke GameSpice-addon — resultaattypes, capaciteitsdetectie, node-referenties, gelaagde configuratie, jobs met framebudget, verwisselbare transports, HTTP en logging."
+navTitle: gs-core
+order: 10
+badge: updated
+keywords:
+  - "GSResult"
+  - "GSError"
+  - "GSPlatform"
+  - "GSNodeRef"
+  - "GSConfig"
+  - "GSScheduler"
+  - "GSTransport"
+  - "GSHttp"
+  - "GSRegistry"
+  - "GSRandomStream"
+  - "random"
+  - "randomness"
+  - "seed"
+  - "deterministic"
+  - "loot table"
+  - "pity"
+  - "foundation"
+  - "GSAddonApi"
+  - "GSContent"
+  - "requires.json"
+  - "api level"
+  - "CODE_CONFLICT"
+source:
+  - dev02:godot/gs-core/README.md
+  - dev02:godot/gs-core/CLAUDE.md
+  - dev02:godot/gs-core/docs/addon-api.md
+  - dev02:godot/gs-core/docs/transports.md
+  - dev02:godot/gs-core/docs/randomness.md
+  - dev02:godot/gs-core/docs/engine-traps.md
+---
+
+**Wat het is.** De gemeenschappelijke laag onder al het andere, en **de enige harde afhankelijkheid in de
+collectie**: een resultaattype voor bewerkingen die kunnen mislukken, logging, configuratie die bestand, omgeving en opdrachtregel op elkaar stapelt, transports, HTTP, paden en hashing.
+
+**Wanneer je het gebruikt.** Altijd: kopieer het eerst, wat je verder ook meeneemt. Je kunt het ook los gebruiken, als een set kleine hulpmiddelen voor elk soort Godot-project.
+
+**Kleinste gebruik.** Geef een `GSResult` terug in plaats van null, en vertak op de code, niet op de melding:
+
+```gdscript
+func load_save(path: String) -> GSResult:
+    if not FileAccess.file_exists(path):
+        return GSResult.fail(GSError.CODE_IO, "no save at %s" % path)
+    return GSResult.success(FileAccess.get_file_as_string(path))
+
+var res := load_save("user://save.json")
+if res.ok:
+    print(res.value)
+elif res.error.code == GSError.CODE_IO:
+    start_new_game()
+```
+
+Iets uitgebreider: het richt zich met één codebase op desktop, mobiel en de
+browser, en legt de beperkingen van de browser vast in plaats van te doen alsof ze
+niet bestaan.
+
+```bash
+cp -r gs-core/addons/gs_core my-game/addons/
+godot --headless --path . res://examples/capability_report.tscn
+```
+
+## Wat erin zit
+
+| | |
+| --- | --- |
+| `GSResult` / `GSError` | Het retourtype van alles wat kan mislukken. Stabiele `CODE_*`-waarden waarop aanroepers vertakken; `.value` lezen bij een mislukking geeft een fout in plaats van een standaardwaarde. |
+| `GSPlatform` | Gecachete capaciteitsdetectie — threads, UDP, luisteren, packs mounten, opslagfamilie, unieke id. Vraag naar capaciteiten, niet naar platformnamen. |
+| `GSNodeRef` | Een in de inspector bewerkbare beschrijving van *welke node*: relatief, absoluut, groep, registry, voorouder of nakomeling op type, of aanmaken als hij ontbreekt. |
+| `GSConfig` | Gelaagde configuratie: geëxporteerde standaardwaarden < bestand < omgeving < opdrachtregel, met reflectieve sleuteldetectie en bescherming van geheime sleutels. |
+| `GSRegistry` / `GSRegistryBus` | Opzoeken op naam, en de signalen die een statische klasse niet kan declareren. |
+| `GSScheduler` / `GSJob` | Lang werk in plakjes. Workerthreads waar ze bestaan, een tijdbudget per frame waar niet. |
+| `GSTransport` | Verwisselbaar multiplayertransport. `GSTransportDual` bedient browsers via WebSocket en native clients via ENet in één server; `GSTransportAuto` kiest voor een client een van beide en logt waarom. |
+| `GSHttp` | Een client op basis van `HTTPRequest` met retries, backoff met jitter, `Retry-After`, met ranges hervatte downloads en connection pooling. |
+| `GSLog` / `GSLogBus` / `GSLogSink` | Logging met niveaus en kanalen, gestructureerde velden, roterende bestanden en UDP-doorsturen. [`gs-log`](/learn/godot/addons/gs-log) is de sinklaag voor alles wat verder gaat dan een bestand. |
+| `GSPaths` | Padcontrole die traversal *weigert* in plaats van op te schonen, atomaire schrijfacties en het flushen van het webbestandssysteem. |
+| `GSHash` / `GSHashJob` | SHA-256, HMAC, vergelijking in constante tijd, base64url, CSPRNG-tokens. |
+| `GSRateLimiter` | Een token bucket, gebruikt op elk pad dat een client kan aansturen. |
+| `GSSemVer` | Versievergelijking, voor minimumversies van content en engine. |
+| `GSWeb` | De aanroepen die alleen in de browser bestaan: bestandssysteemsync, detectie van een secure context, opslagschattingen. |
+| `GSRandomStream` / `GSRandomTable` / `GSRandomSchedule` | Willekeur die een tweede machine kan reproduceren. Zie hieronder. |
+| `GSContent` | De ene plek waar de familie om downloadbare content vraagt. Zie hieronder. |
+| `GSAddonApi` | Het API-niveau van elke addon, en de controle van de `requires.json` van een pack daartegen. Zie hieronder. |
+| `GSRenderWarmup` | Tekent de meshes en materialen van een scène één keer buiten beeld, zodat hun shaders onder een laadscherm compileren in plaats van bij het eerste schot. Het haalt de meeste haperingen bij eerste gebruik weg, niet allemaal (een licht dat later verschijnt, voegt varianten toe die niemand heeft getekend). Eindigt na `timeout_sec`, ook als er niets getekend kan worden (headless). |
+| `GSCollisionAudit` | `audit(root)` somt de zichtbare geometrie onder een node op waar niets mee botst: de leveldelen waar een speler dwars doorheen loopt. |
+
+## Waar een game inplugt
+
+<Params>
+  <Param name="Subklasse van GSTransport">
+    `_create_server`, `_create_client`, `_transport_name`, `_is_available`,
+    `supports_web_clients`, `scheme`. Beschikbaarheid wordt *vóór* gebruik
+    gecontroleerd, dus een onbruikbaar transport faalt bij het opstarten met een
+    reden in plaats van drie aanroepen later als null-peer.
+  </Param>
+  <Param name="Subklasse van GSJob">
+    `_step` (een begrensd plakje; geef true terug als er meer over is),
+    `_progress`, `_setup`, `_teardown`, `is_thread_safe`. Hash een blok, niet een
+    bestand — de scheduler kan stoppen met `_step` aanroepen, maar kan er geen
+    onderbreken.
+  </Param>
+  <Param name="Subklasse van GSConfig">
+    `env_prefix()`, `cli_prefix()`, `sensitive_keys()`, `validate()`. Declareer
+    `@export`-properties, en de gelaagdheid, de reflectie en het
+    instellingenscherm volgen vanzelf.
+  </Param>
+  <Param name="GSLogSink, of GSLog.add_sink(callable)">
+    Waar records naartoe gaan. De `Callable`-vorm is één regel; de klasse regelt
+    bestanden, rotatie en doorsturen.
+  </Param>
+  <Param name="GSNodeRef op elk component">
+    Het antwoord van de hele collectie op ‘welke node’. De node van elke addon
+    exporteert er minstens één.
+  </Param>
+</Params>
+
+## `GSResult` is geen vrijblijvende beleefdheid
+
+```gdscript
+var res := await cloud.acquire(url)
+if not res.ok:
+    if res.error.code == GSError.CODE_RATE_LIMITED:
+        retry_after(res.error.retry_after)
+    return
+var scene_path: String = res.value
+```
+
+Vertak op `GSError.CODE_*`, nooit op de melding. `res.wrap(...)` voegt context toe
+zonder de oorzaak weg te gooien, zodat een fout drie lagen dieper op elk niveau nog
+zegt waar die mee bezig was.
+
+`CODE_CONFLICT` betekent dat twee verschillende dingen één identiteit claimen —
+bijvoorbeeld een pack dat een uid wil die een ander pack al heeft. Het is niet
+`CODE_STATE` (‘nog niet gedownload’) en niet `CODE_INTEGRITY` (bytes die niet met
+een hash overeenkomen), en het is niet opnieuw te proberen: opnieuw proberen geeft
+hetzelfde conflict, dus de aanroeper moet veranderen waar hij om vraagt.
+
+## `GSScheduler` en de browser
+
+`GSScheduler` draait jobs op workerthreads waar de build die heeft en verdeelt ze
+op de hoofdthread binnen een framebudget waar niet — want een webexport heeft geen
+threads tenzij de template daarvoor is gebouwd, en `GSPlatform.has_threads()` is de
+vraag die je moet stellen, niet `OS.get_name()`.
+
+<Callout type="warning" title="Het `finished`-signaal van een job komt altijd op de hoofdthread aan">
+Ooit niet: `await` ging verder op een workerthread en de volgende regel raakte de
+scene tree buiten de hoofdthread aan. `_teardown` draait op de thread die de job
+heeft afgerond en is alleen voor threadveilige API’s; alles wat de tree aanraakt,
+hoort in een `finished`-handler.
+</Callout>
+
+## Reproduceerbare willekeur
+
+De module `random/` van `gs-core` vervangt `RandomNumberGenerator` door benoemde
+streams waarvan de trekkingen een zuivere functie van `(key, index)` zijn. Het
+verscheen als losse addon, `gs-randomness`, en is hier samengevoegd: elke andere
+addon die determinisme wilde, moest hem meenemen, wat hem tot een tweede harde
+afhankelijkheid maakte in een collectie die er precies één heeft.
+
+Andere addons vinden hem nog steeds via
+[`GSRegistry`](/learn/godot/conventions#gsregistry-in-plaats-van-autoloads) onder
+`gs_random_source` en roepen `stream(name)` aan, dus alles met die methode kan
+ervoor invallen.
+
+```gdscript
+var world := GSRandomStream.new(seed)
+var spread := world.stream(&"spread")
+var loot := world.stream(&"loot")
+
+spread.at(tick)             # the same number on every machine, for ever
+loot.next_range_i(1, 6)     # and drawing it does not move `spread`
+```
+
+`at()` schuift niets op, dus een client kan weten wat de server gaat doen op een
+tick die hij niet heeft gesimuleerd, en een replay kan achteruit worden gespoeld.
+
+Eén gedeelde generator is muteerbare toestand die elke aanroeper opschuift, wat in
+een netwerkgame drie bugs zijn:
+
+- **Twee peers die in een andere volgorde trekken, lopen uiteen.** Een server die
+  wapenspreiding en daarna een lootdrop rolt, en een client die het schot
+  voorspelt en de loot nooit ziet, liggen de rest van de sessie één trekking uit
+  elkaar — en het zichtbare symptoom is dat het *schieten* niet meer klopt, wat
+  naar de netcode wijst.
+- **Een feature toevoegen verandert het verleden.** Eén extra trekking schuift elk
+  later getal op, dus de replay van gisteren speelt anders af en een gedeelde seed
+  produceert niet meer de wereld waarvoor hij gedeeld werd.
+- **Een stream die niemand kan hervatten.** Een ontvangende peer moet een index
+  *overnemen*, niet er een toewijzen.
+
+<Callout type="info" title="Een seed is geen geheim">
+Hij is bedoeld om te delen, en een client kan elk getal berekenen dat een server
+zal berekenen. Alles wat voor een speler verborgen moet blijven, hoort achter een
+waarde die de client niet heeft.
+</Callout>
+
+### Tabellen
+
+`GSRandomTable` trekt id’s en weet niet wat ze zijn, dus een loottabel valideert en
+trekt op een server zonder de content.
+
+| | |
+| --- | --- |
+| `WITH_REPLACEMENT` | Onafhankelijke trekkingen. De eerlijke variant, en degene die een speler na veertig geopende kisten doet besluiten dat de game kapot is. |
+| `WITHOUT_REPLACEMENT` | Een geschud deck, opnieuw geschud als het leeg is. Wat een rotatie en een kaartspel willen; geen loottabel, want een speler kan meetellen. |
+| `PITY` | Het gewicht stijgt bij een misser en wordt teruggezet bij een treffer, wat de lange staart afsnijdt. |
+
+<Callout type="warning" title="`pity_after` is niet optioneel">
+Gemeten door de eigen suite van deze addon: een **item van 2% waarvan het gewicht
+vanaf de eerste misser stijgt, komt uit op 14,5%**, omdat de meeste droge periodes
+kort zijn en de helling ze allemaal opblies. Begin de helling voorbij het genoemde
+gemiddelde interval en het gewone geval blijft onaangeroerd.
+
+Zelfs dan ligt de werkelijke kans boven de basis — de staart van een verdeling
+weghalen verhoogt het gemiddelde —, en `measure_rate()` is de enige eerlijke manier
+om te weten hoeveel.
+</Callout>
+
+### Gebeurtenissen in ticks
+
+```gdscript
+var s := GSRandomSchedule.new()
+s.mean_interval_ticks = 64 * 30     # about every thirty seconds at 64 Hz
+s.min_gap_ticks = 64 * 8            # never two in eight seconds
+s.max_gap_ticks = 64 * 90           # and never a gap longer than ninety
+
+if s.fires_at(stream, tick, last_fired_tick):
+    ...
+```
+
+`fires_at` is zuiver, dus het antwoordt voor tick N zonder de ticks 0..N-1 te
+hebben gedraaid — waardoor een client op de server kan vooruitlopen, een replay kan
+spoelen en een herstarte server op het schema landt dat hij al volgde. Een
+aftelklok met toestand kan niets daarvan, en zijn faalwijze blijft hangen: een
+verschuldigde gebeurtenis die tijdens een cooldown wordt weggegooid, en nooit meer
+wordt aangeboden.
+
+## Downloadbare content: `GSContent`
+
+Elke addon waarmee een ontwikkelaar iets kan leveren — een avataronderdeel, een
+prop, een NPC, een voertuig, een item, een map — declareert een `content_id`.
+`GSContent` is de ene gedeelde aanroeper die het ophaalt: `client()`,
+`available()`, `ensure()`, `ensure_all()` en `resolve()`, met duck typing via
+`GSRegistry`, zodat geen addon een afhankelijkheid van
+[`gs-cloud`](/learn/godot/addons/gs-cloud) krijgt en een build die al zijn content
+meelevert nog steeds werkt.
+
+<Callout type="warning" title="Terugvallen is het bedoelde gedrag, daarom viel het niemand op">
+Hiervoor haalde alleen `gs-map` ooit zijn content op. De andere addons
+declareerden de id, zetten hem op de lijn en zochten hem op in content die niets
+had gedownload — dus vielen ze voor altijd terug, en terugvallen is precies wat
+content die nog niet is aangekomen *hoort* te doen. Niets gaf een fout, niets
+waarschuwde en geen suite kon het zien.
+</Callout>
+
+## API-niveaus van addons: `GSAddonApi`
+
+De scripts van een geleverd pack compileren tegen de addons van de **host**. Een
+pack dat tegen een nieuwere `gs-net` is gebouwd dan de client of server heeft,
+faalt niet met een zin — het faalt tijdens het parsen, midden in het laden, met een
+identifier die ‘not declared in the current scope’ is. `GSAddonApi` maakt daarvan
+*"This game needs gs-net API level 3 or newer; this server has level 2."*, gevraagd
+voordat er ook maar één script in het pack wordt geladen (`gs-cloud` vraagt het
+tussen downloaden en mounten).
+
+- **Elke addon mag `addons/<addon>/<addon>_api.gd` meebrengen** met `const LEVEL`
+  en `const OLDEST`. Verhoog `LEVEL` wanneer je iets **toevoegt** dat een game zou
+  kunnen aanroepen; trek `OLDEST` daarnaartoe wanneer je iets **verwijdert of
+  wijzigt**, omdat elk eerder gebouwd pack dan niet meer compileert. Een addon
+  zonder api-bestand is niveau 1.
+- **Een pack meldt wat het nodig heeft in `requires.json`** in zijn root —
+  `{"format": 1, "addons": {"gs_net": 3}}` — en niemand schrijft het met de hand:
+  `addons/gs_core/tools/gs_requires.gd` leidt het af uit de eigen bestanden van de
+  game op de niveaus van de checkout die het bouwde, en ci schrijft het in het
+  pack. Een game die zijn eigen bestand commit, wordt in plaats daarvan
+  gecontroleerd.
+
+<Callout type="info" title="Een API-niveau, niet de releaseversie">
+De `plugin.cfg` van een ontwikkelaarscheckout zegt 0.1.0 wat er ook in zit, een
+export neemt `plugin.cfg` helemaal niet mee, en een tag verschuift voor fixes die
+geen API wijzigen — dus ‘needs 0.4.1’ zou een 0.4.0-host weigeren die het pack
+prima draait. Een niveau dat in de eigen broncode van de addon is gecommit, is
+overal hetzelfde getal, omdat het code is.
+</Callout>
+
+## Transports
+
+- **Een browser heeft geen UDP**, en `ENetMultiplayerPeer` ontbreekt in de
+  webtemplate — daarom bereikt `GSTransportENet` ENet via `ClassDB.instantiate` en
+  `Object.call`, nooit op naam. Een script dat de identifier alleen al *noemt*,
+  compileert niet in een webexport.
+- **Eén luisterende socket spreekt één protocol, dus een server voor beide doelgroepen luistert twee keer.** `GSTransportDual` zet WebSocket op TCP en ENet op UDP (standaard hetzelfde poortnummer) achter één `MultiplayerPeer`, zodat browsers en native clients in dezelfde match spelen en niets boven het transport weet waarlangs een peer binnenkwam. Het is de standaard van gs-server. Heeft deze build geen ENet of is de UDP-poort bezet, dan bedient hij alleen WebSocket en logt een waarschuwing in plaats van niet te starten.
+- **Een TLS-hello bij een onversleutelde WebSocket-listener wordt meteen gesloten.** Een native client probeert bij een publieke `host:port` eerst `wss://`; zonder filter kostte elke verkeerde gok tegen een server zonder certificaat de client zijn TLS-time-out. `GSTcpScreen` leest de eerste byte, sluit alles wat geen HTTP-verzoek is en stuurt de rest via loopback door naar de WebSocket-server. Voor een listener die aan loopback is gebonden (de backend van een TLS-terminator) wordt hij overgeslagen, en hij kost een beetje scripttijd per drukke verbinding.
+- **De UDP-poort kan met de queryprotocollen worden gedeeld.** A2S en DQP antwoorden ook op de gamepoort, en ENet kan geen socket met ze delen, dus `GSUdpDemux` bezit de poort: een query gaat naar zijn handler en al het andere wordt via loopback naar ENet doorgestuurd, waarbij het echte adres van de client behouden blijft voor bans en snelheidslimieten.
+- **Een client gebruikt één transport.** `GSTransportAuto` kiest WebSocket in een browser en wanneer `require_web_clients` aanstaat (de standaard, voor projecten die niet hebben gekozen); de clientverbinding van gs-server probeert op een native build eerst ENet en valt terug op WebSocket.
+
+<Callout type="info" title="`GSWeb.is_secure_context()` is niet &quot;de pagina is HTTPS&quot;">
+Een browser behandelt `http://localhost` en `http://127.0.0.1` als betrouwbare
+origins, dus het is true op een gewone HTTP-pagina — terwijl mixed-content
+blocking, de regel die werkelijk bepaalt of `ws://` is toegestaan, precies die
+origins uitzondert. Upgraden op basis van de verkeerde vraag is de reden dat hier
+nooit iets in een browser was geladen.
+</Callout>
+
+<Related>
+- [Conventies](/learn/godot/conventions) — het grootste deel van deze pagina als regels
+- [Uitbreidingspunten](/learn/godot/extending)
+- [`gs-cloud`](/learn/godot/addons/gs-cloud), [`gs-net`](/learn/godot/addons/gs-net)
+</Related>

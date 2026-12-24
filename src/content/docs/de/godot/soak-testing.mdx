@@ -1,0 +1,74 @@
+---
+title: "Soak-Tests mit Bots"
+description: "Die Bots eines Spiels headless über N simulierte Minuten laufen lassen und den Lauf bewerten (festhängende, herausgefallene und unerreichbare Mover, Kills, Tick-Kosten und Speicherwachstum), mit ./game.sh soak und GSBotSoak aus gs-bot."
+navTitle: "Soak-Tests mit Bots"
+order: 55
+badge: new
+keywords:
+  - "soak"
+  - "bot soak"
+  - "GSBotSoak"
+  - "GSBotSoakConfig"
+  - "game.sh soak"
+  - "stuck"
+  - "memory leak"
+  - "tick cost"
+  - "SOAK"
+source:
+  - dev02:godot/gs-bot/docs/soak.md
+  - dev02:godot/game-fatal-contact/game.sh
+---
+
+Ein kurzer Test zeigt, dass ein Spiel startet und eine Runde endet. Er zeigt keinen Bot, der sich nach vier Minuten in einer Ecke verkeilt, keinen Mover, der aus der Welt fällt, und keine Objektzahl, die jede Runde steigt. Ein **Soak** lässt die Bots des Spiels headless über eine Anzahl simulierter Minuten laufen und beantwortet eine Frage: Ist etwas schiefgegangen, das ein kurzer Test nicht zeigen würde?
+
+## Einen ausführen
+
+In einem Referenzspiel:
+
+```bash
+./game.sh soak                  # the default map, the default length
+./game.sh soak some_map 10      # a map and a number of minutes
+```
+
+Er führt `tools/soak.tscn` des Spiels aus, gibt die `SOAK`-Zeilen und alle Fehler aus, schreibt den Bericht nach `.godot/test-logs/soak-<map>.json` und beendet sich mit einem Code ungleich null, wenn der Lauf fehlschlug. Ein Spiel ohne `tools/soak.tscn` sagt das. Wie jeder Headless-Lauf ist er durch `--timeout` begrenzt.
+
+## Was er misst und was einen Lauf scheitern lässt
+
+`GSBotSoak` misst alle `sample_sec`, bewertet den Lauf am Ende gegen Schwellenwerte und gibt einen Bericht mit `ok` und einer Liste von `reasons` zurück.
+
+| Prüfung | Grund-Präfix | Standard |
+| --- | --- | --- |
+| ein Mover mit Ziel, der nicht vorankommt | `stuck:` | 10 s (`max_stuck_sec`) |
+| ein Mover, der aus der Welt gefallen ist | `fell_out:` | keiner erlaubt |
+| Mover abseits des Navigationsnetzes oder ohne Weg zu einem Spieler | `off_nav:`, `unreachable:` | aus, bis du ein Limit setzt |
+| Wachstum von Objektzahl und statischem Speicher nach dem Aufwärmen | `leak:` | 25 % und 50 % |
+| ein langsamer Tick | `tick cost:` | p95 über 16 ms |
+| ein langer Lauf ganz ohne Kills | `combat:` | nach 120 s |
+
+Die Schwellenwerte sind eine `GSBotSoakConfig`, also eine [`GSConfig`](/learn/godot/addons/gs-core): Standardwerte, eine JSON-Datei, `GS_SOAK_*`-Umgebungsvariablen, dann `--soak-*` auf der Kommandozeile. Das Wachstum wird ab der ersten Messung nach dem Aufwärmen gezählt, sodass das Laden der Map nicht als Leck gilt.
+
+## Ein Spiel anbinden
+
+Ein Spiel besitzt `tools/soak.tscn`, das seine normale Headless-Welt mit Bots aufbaut und den Harness ausführt. `gs-bot` braucht nur `gs-core`; die Erkennung von festhängenden, herausgefallenen und unerreichbaren Movern stammt aus `GSSpawnWatch` von `gs-spawn`, wird per Duck Typing übergeben und ohne sie übersprungen (der Bericht nennt `"watch": false`).
+
+```gdscript
+var soak := GSBotSoak.new(cfg)   # cfg = GSBotSoakConfig.new(), cfg.apply_cli()
+soak.movers_fn = func() -> Array: return world.bots_as_movers()   # {id, position, kind, has_goal}
+soak.stats_fn = world.combat_totals                               # {kills, deaths, damage}
+var report := await soak.run(get_tree())
+print(GSBotSoak.summary(report))
+print(GSBotSoak.report_line(report))                             # one SOAK {...} line for CI to grep
+get_tree().quit(0 if report["ok"] else 1)
+```
+
+Ein Host, der seine eigene Welt weiterschaltet, setzt `step_fn` und ruft `advance(tick)` in einer Schleife auf. Optionale Hooks sind `players_fn`, `object_count_fn`, `tick_cost_fn` und `describers`, deren `describe_lines()`-Ausgabe in den Bericht kopiert wird.
+
+<Callout type="info" title="Die Detektoren beweisen, bevor du einem Bestanden traust">
+`examples/soak_selftest.tscn` in gs-bot übt jeden Detektor und das Berichtsschema gegen eine triviale Arena mit Schein-Movern. Ein Soak, der besteht, weil ein Detektor abgeschaltet ist, sieht genauso aus wie ein guter.
+</Callout>
+
+<Related>
+- [gs-bot](/learn/godot/addons/gs-bot)
+- [Dein erstes Spiel bauen](/learn/godot/build-a-game)
+- [gs-core](/learn/godot/addons/gs-core)
+</Related>

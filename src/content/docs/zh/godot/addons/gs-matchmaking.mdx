@@ -1,0 +1,149 @@
+---
+title: gs-matchmaking
+description: "谁和谁对战：按队列计算的 Glicko-2 评分、容差从严格开始并随等待时间放宽的播放列表、整队安排的队伍、均衡的对阵双方、保留每个人排队位置的确认步骤，以及由网站计算的评分。"
+navTitle: gs-matchmaking
+order: 196
+badge: new
+keywords:
+  - "matchmaking"
+  - "matchmaker"
+  - "queue"
+  - "playlist"
+  - "skill rating"
+  - "mmr"
+  - "elo"
+  - "glicko"
+  - "glicko-2"
+  - "ranked"
+  - "team balance"
+source:
+  - dev02:godot/gs-matchmaking/README.md
+  - dev02:godot/gs-matchmaking/CLAUDE.md
+  - dev02:godot/gs-matchmaking/docs/design.md
+  - dev02:godot/gs-matchmaking/docs/backbone-contract.md
+  - ../website-city/docs/api/integration-api.md
+---
+
+网站的[匹配](/learn/parties/matchmaking)是为队伍找一台**服务器**。它里面没有玩家
+队列，在为本插件添加评分路由之前，也完全没有技术评分。因此 `gs-matchmaking` 就是
+整个玩家队列这一半：谁和谁对战、在哪台服务器上，以及结果如何改变每个人的评分。
+
+需要 `gs-core`。[gs-party](/learn/godot/addons/gs-party) 不是依赖项——一个队伍
+就是一张带有多个 id 的匹配票——gs-auth 的 backbone 客户端通过鸭子类型访问。
+
+```gdscript
+var fives := GSMmPlaylist.of(&"ranked5", 2, 5)     # two sides of five
+fives.max_party_size = 3                             # no full five-stacks against strangers
+
+var mm := GSMatchmaker.new()
+mm.playlists = [GSMmPlaylist.of(&"duel", 2, 1), fives]
+mm.allocator = my_servers                            # anything with allocate(match)
+add_child(mm)
+
+mm.enqueue("t-81", &"ranked5", PackedStringArray(["ada", "bo"]),
+        [{"eu": 31, "na": 110}, {"eu": 44}], party_id)
+mm.match_found.connect(func(m, deadline): show_accept_prompt(m, deadline))
+mm.match_ready.connect(func(m): send_everyone_to(m.allocation["address"]))
+```
+
+`GSMatchmaker` 不持有任何套接字，因此可以运行在大厅服务器、中枢进程或任何能听到
+客户端的东西里。
+
+## 评分：按队列的 Glicko-2
+
+只用一个数字，就等于说同一数值的新手和打过一千局的老手是同一个玩家。Glicko-2
+保存三个值——**评分**、**偏差**（我们有多确定）和**波动率**。偏差随每局缩小，
+长时间不玩又会变大，因此新手和回归玩家变动快，常客变动慢。
+
+- **完全按公开的算法一步步实现**，并对照 Glickman 论文中的算例验证，与精确值相差
+  不超过 0.001（论文印出的数值来自取整后的中间结果）。
+- **评分属于某一个队列。** 2 对 2 的水平和 12 人混战的水平是两回事。
+- **排行榜显示评分减去两倍偏差**（`GSMmRating.conservative()`），这样两场侥幸的
+  胜利不会让人登顶。
+- **团队比赛偏移的是对手，而不是玩家。** 每名玩家以
+  `other_mean - (own_mean - player)` 为对手评分：同一方的所有人看到的是两个平均值
+  预测出的期望，并按各自的偏差变动。处在一队 1000 分玩家中的 2000 分玩家，在意料
+  之中的失败后大约掉 6 分，而不是想当然的 20 分。
+- **中途退出者按输掉计算**，全额扣分。否则退出必输的比赛就毫无代价。参与时间不足
+  比赛四分之一的玩家完全不计分。
+
+## 队列随等待时间放宽
+
+<Params>
+  <Param name="最早的匹配票优先">
+    每一轮都围绕等待最久的人组局——这是唯一不会让任何人永远排不到的顺序。他的
+    技术窗口（`skill_window`、`skill_window_growth`、`skill_window_max`）和质量
+    下限（`min_quality`、`min_quality_decay`）是放宽后的值。
+  </Param>
+  <Param name="每张票各自的延迟">
+    候选者按**自己的**延迟上限判断（`max_latency_ms`，逐步增长到
+    `max_latency_cap_ms`）。长时间等待让等待者接受更差的对局，而不是让新来的人
+    多承受八十毫秒。
+  </Param>
+  <Param name="队伍绝不拆分">
+    一个队伍就是一张票。它到某个区域的延迟取最差成员的值，匹配评分从平均值向最强
+    玩家倾斜（`party_skill_blend`、`premade_bonus`），因为强者会带动全队。
+  </Param>
+  <Param name="均衡的双方">
+    对两方对阵，`GSMmBalance` 在十六张票以内尝试所有分法，超过则用贪心加交换，
+    始终整队移动。结果是确定性的。
+  </Param>
+  <Param name="确认步骤">
+    拒绝或超时只对责任人施加冷却（`decline_cooldown_sec`）并丢弃其票——整个队伍，
+    因为让其余人重新排队会拆散队伍。**其他所有人按最初排队的时间回到队列。** 没有
+    空闲服务器的对局直接作废，没有任何人被冷却。
+  </Param>
+</Params>
+
+## 评分由网站计算
+
+评分决定别人要和谁对战，因此在 TMC **由网站而不是游戏服务器计算评分**。
+`GSMmBackbone` 把*结果*（双方、名次、参与度、退出者）发送到
+[技术评分路由](/learn/api/integration/ratings)，并保存返回的评分：
+
+```gdscript
+var bb := GSMmBackbone.new()
+bb.client = backbone     # gs-auth's GSBackboneClient: get_integration / post_integration
+bb.store = mm.store
+await bb.define(mm.playlists, mm.config)               # POST rating/define, once at boot
+await bb.submit(&"ranked5", match_id, sides, placements)  # POST rating/submit, per match
+```
+
+和 gs-stats 的合并规则一样，算法有意在网站中复制了一份，两端测试同样的两个数值。
+没有这些路由时（自托管服务器则永远如此），匹配器在本地评分，写入
+`user://matchmaking/ratings.json`。
+
+<Callout type="warning" title="评分来自存储，绝不来自客户端">
+`enqueue` 接收的是玩家 id，不是评分。能发送自己评分的客户端就能发送任意评分。
+出于同样的原因，发送给网站的玩家 id 是按作用域生成的化名：形如 `backbone:…` 的
+id 在离开服务器之前就会被拒绝。
+</Callout>
+
+<Callout type="warning" title="网站会拒绝的结果会丢失，所以在这里就拒绝">
+被网站拒绝的请求体会返回 `400`，而 `400` 不会重试——这场比赛就此消失。因此
+`GSMmPlaylist.validate()` 在该队列进行任何比赛之前就套用网站的 id 规则
+（`A-Za-z0-9._:-` 中的 1-64 个字符，以字母或数字开头），`submit` 检查网站的限制
+（2-64 方、每方一个名次、玩家不重复、最多 128 人），不通过则带原因失败。
+`define` 每次发送 25 个队列，`refresh` 每次读取 100 名玩家，因为多一个就会导致
+整个请求被拒绝。
+</Callout>
+
+<Callout type="info" title="网站按你设置的同一套规则评分">
+`define(playlists, config)` 发送每个队列的 τ、不活跃周期、参与度下限和退出判负设置（`tau`、`ratingPeriodDays`、`minParticipation`、`leaverTakesLoss`），并在发送前拒绝超出网站限制的 `GSMatchmakingConfig`——因此排位队列离线和在线都按同一规则评分。此改动之前的网站会忽略这四个键。
+</Callout>
+
+网站没听说过的队列的结果（它返回 `404` "No playlist"）会重新声明该队列并再提交一次结果。因格式问题被网站拒绝的结果**不会保留**：`flush` 发出警告后放弃它，计入 `refused` 并继续处理，这样一条坏结果就不会卡在队首挡住后面的所有结果。缺少凭据或路由仍会停止刷新并保留全部内容。
+
+<Callout type="info" title="暂未实现">
+向进行中的比赛补人、长时间等待后的缺员比赛、按角色排队，以及按需启动服务器的
+编排器。`allocator` 只有一个方法；`GSMmAllocatorList` 是小型部署使用的固定服务器
+列表。
+</Callout>
+
+<Related>
+- [网站上的匹配](/learn/parties/matchmaking)
+- [集成 API：评分](/learn/api/integration/ratings)
+- [`gs-party`](/learn/godot/addons/gs-party)
+- [`gs-stats`](/learn/godot/addons/gs-stats)
+- [`gs-leaderboard`](/learn/godot/addons/gs-leaderboard)
+</Related>

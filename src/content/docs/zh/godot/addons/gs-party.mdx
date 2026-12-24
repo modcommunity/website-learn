@@ -1,0 +1,116 @@
+---
+title: "gs-party"
+description: "从 TMC 网站组队系统两端接入的队伍功能 — 跟随准备回合前往服务器的玩家客户端、游戏服务器的追踪，以及真正守住预订的已预订服务器。"
+navTitle: "gs-party"
+order: 194
+badge: new
+keywords:
+  - "party"
+  - "parties"
+  - "group"
+  - "ready round"
+  - "ready check"
+  - "join together"
+  - "reservation"
+  - "booking"
+  - "private server"
+  - "seat hold"
+source:
+  - dev02:godot/gs-party/README.md
+  - dev02:godot/gs-party/CLAUDE.md
+  - dev02:godot/gs-party/docs/design.md
+  - dev02:godot/gs-party/docs/history.md
+  - dev02:godot/gs-party/docs/backbone-contract.md
+  - ../website-city/docs/api/app-social.md
+  - ../website-city/docs/api/integration-api.md
+---
+
+网站有一套完整的[组队系统](/learn/parties) — 邀请、准备回合、带服主条款的预订 — 而在这个插件之前，没有任何 `gs-*` 插件与之对接。`gs-party` 包含两半：**玩家**客户端，以及**游戏服务器**的追踪与预订执行。
+
+需要 `gs-core`。gs-auth 的客户端和 gs-server 的准入检查通过鸭子类型访问，从不指名。
+
+```gdscript
+var party := GSPartyClient.new()
+var app := GSPartyBackendApp.new()
+app.client = auth          # gs-auth's GSAuthClient: it holds the token and refreshes it
+party.backend = app
+party.user_id = auth.identity().uid.trim_prefix("backbone:")
+party.connect_fn = func(url: String, _info: Dictionary) -> GSResult:
+    return await game.connect_to(url)
+add_child(party)
+
+party.member_joined.connect(func(m): hud.toast("%s joined" % m.display_name))
+```
+
+## 队伍归网站所有
+
+每个客户端和服务器持有一份**快照**，新旧仅取决于最后一次轮询。这里没有任何东西靠编辑快照来做决定：每项变更都向 `GSPartyBackend` 请求，答复是一份新快照。游戏持有两个后端之一，却不知道是哪个：
+
+| | |
+| --- | --- |
+| `GSPartyBackendApp` | 网站本身，以已登录玩家身份，经由[应用组队路由](/learn/api/app/social)。 |
+| `GSPartyBackendLocal` | 在进程内运行的网站规则，基于 `GSPartyLocalHub` — 用于局域网、离线构建和测试套件。 |
+
+无论哪个后端，拒绝都在 `GSError.detail` 中携带**网站自己的 i18n 键**（`party.join.deny.full`、`party.reserve.deny.window`）。这些键是对照网站语言文件核对过的，而非猜测 — 初稿在网站用 `needInvite` 的地方猜成了 `party.join.deny.private`。网站将它们翻译成九种语言，[gs-locale](/learn/godot/addons/gs-locale) 可用玩家的语言显示。
+
+## 组成部分
+
+<Params>
+  <Param name="GSPartyClient">
+    玩家节点。轮询队伍（大厅中每 22.5 秒，准备回合中每 1.5 秒 — 网站不推送任何东西），每 45 秒发送心跳以应对网站 150 秒的过期时间，并将快照差异转为 `joined_party`、`left_party`、`member_joined`、`member_left`、`role_changed`、`stage_changed` 和 `ready_changed`。准备回合开启时发出 `connect_requested`、调用 `connect_fn` 并上报到达。操作：`create`、`join`、`leave`、`kick`、`invite`、`start`、`set_ready`、`reserve`。
+  </Param>
+  <Param name="GSPartyServer">
+    游戏服务器节点，使用网站早已提供的[集成路由](/learn/api/integration/parties)。`claim(uid, party_id)` 在追踪任何内容前检查玩家是否在该队伍名单上，所以声明一个你不在其中的队伍不会有任何效果。它每 15 秒发送完整名单、精确的加入与离开，以及带名次的回合结果。`party_of(uid)` 和 `groups(uids)` 供需要保持队伍不拆散的队伍平衡器使用。
+  </Param>
+  <Param name="GSPartyReservations">
+    预订的服务器端。从网站（`use_backbone(client)`，每 30 秒轮询 `GET /party/reservation`）、本地 hub（`use_hub`）或控制台上的服主（`book`）得知预订，并回答 [gs-server](/learn/godot/addons/gs-server) 本就在每次加入时提出的准入问题。
+  </Param>
+  <Param name="GSPartyReservePolicy">
+    服主的预订条款，逐行移植自网站的 `ServerReservationOffer`：时间用 UTC（时段可跨午夜），最长时长超出时截断而非拒绝，仅空闲时、冷却时间、公开或私有。
+  </Param>
+</Params>
+
+## 预订的服务器信守承诺
+
+此前，**私有**预订只是网站上的一个承诺：没有人告知游戏服务器，任何有地址的人都能进入。现在：
+
+- **私有**预订只放行该队伍，除非 `bypass_fn` 放行（通常是管理员）。
+- **公开**预订让服务器保持开放，但会为**每个尚未到达的成员保留座位**，时长为 `seat_hold_sec`（默认三分钟）。否则预订了服务器的八个朋友会在加载地图时被先连上的人占走。
+- 成员通过 `backbone:<userId>` 识别，**绝不按显示名** — 否则陌生人可以冒充房主名字进入。这就是预订路由发送未匿名化成员的原因。
+
+## 一起加入服务器
+
+队伍的**准备回合**就是它移动的方式：房主选服务器，所有人被告知连接地址，当全员准备好，或达到阈值且倒计时结束时回合开始。`connect_requested` **每回合触发一次**；回到大厅会重置，因此同一服务器上的第二回合会再次跟随。参见[队伍如何加入](/learn/parties/joining)。
+
+队伍聊天就是 [gs-chat](/learn/godot/addons/gs-chat) 的分组频道 — `GSChatChannel.group(&"party", "Party")`，路由器的 `group_fn` 返回 `GSPartyServer.party_of(uid)`。gs-party 不绘制界面，也不转发聊天或语音。
+
+<Callout type="warning" title="预订不替代任何人的封禁">
+`GSPartyReservations` 注册为 `gs_ban_source`，这是 [gs-moderation](/learn/godot/addons/gs-moderation) 与 gs-server-security 已共享的接缝。它**在注册前先保存原持有者**并同样询问它，因此被封禁的成员在预订的服务器上仍被封禁 — 退出时归还接缝。若在注册后再保存，节点会找到自己，每次准入都递归直到栈溢出。
+</Callout>
+
+<Callout type="warning" title="网站故障时保留预订">
+`sync()` 失败时，预订继续有效。否则网站每次抖动都会让私有服务器敞开。
+</Callout>
+
+<Callout type="warning" title="连接地址不在快照中">
+队伍快照（`party/mine`、`party/{id}`）不含地址；只有 `GET party/{id}/ready` 为已加入成员提供。只从快照读地址的客户端在真实网站上从未跟随过准备回合 — 现在当 `READY` 快照缺地址时，`GSPartyClient.refresh()` 会请求 ready 视图。
+</Callout>
+
+<Callout type="info" title="为何被踢能看出是被踢">
+玩家不在任何队伍后，`party/mine` 返回 `null`，看不出原因。因此 `refresh()` 会取一次他原来的队伍并读自己的那一行 — `KICKED`、`BANNED` 或 `LEFT`。网站正是为此在响应中保留调用者自己的行。
+</Callout>
+
+<Callout type="info" title="队伍 id 是字符串">
+队伍 id 是十进制**字符串**：JSON 会舍入超过 2^53 的数字，舍入后的 id 指向别人的队伍。
+</Callout>
+
+两端使用的网站路由已合并到网站主分支；某个站点是否已部署它们由运营者掌握。对没有这些路由的站点，app 后端的每次调用都会失败并给出相应提示。
+
+<Related>
+- [组队](/learn/parties)
+- [接入游戏](/learn/parties/integration)
+- [集成 API：队伍](/learn/api/integration/parties)
+- [应用 API：好友、在线状态和队伍](/learn/api/app/social)
+- [`gs-friends`](/learn/godot/addons/gs-friends)
+- [`gs-matchmaking`](/learn/godot/addons/gs-matchmaking)
+</Related>

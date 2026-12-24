@@ -1,0 +1,135 @@
+---
+title: "发布资源包"
+description: "工具将游戏内容资源包发布到站点的三步流程：认领版本、上传，然后报告是否成功。"
+navTitle: "发布资源包"
+order: 55
+badge: new
+keywords:
+  - "upload"
+  - "publish"
+  - "pack"
+  - "content id"
+  - "namespace"
+  - "version"
+  - "CLI"
+  - "gs-cloud"
+  - "quota"
+source:
+  - src/app/api/app/v1/packs
+  - src/lib/uploads/publish.ts
+  - src/lib/uploads/policy.ts
+  - src/lib/content/pack-id.ts
+---
+
+<Endpoint method="POST" path="/api/app/v1/packs" auth="Device or CLI token">
+发布工具使用的端点。一个路由上的三个操作。
+</Endpoint>
+
+该路由限制为每分钟 60 次，`claim` 另有每分钟 10 次的持久限制（`429 rate_limited`）。请求体为 `{ "action": "claim" | "complete" | "fail", … }`，每个响应都是通常的 `{ ok, data }` 封装。
+
+<Callout type="warning" title="由一个默认关闭的开关控制">
+发布受 `uploads.packsEnabled` 设置控制，在运营方开启之前会返回 **`503`**。站点确实会写入字节（由一个后台任务根据版本发布的文件构建签名资源包），但认领会永久占用版本号，因此运营方只在游戏存储桶和签名密钥配置好且试发布通过后才启用。在此之前，[Game uploads 页面](#管理你的资源包)仍会列出已有内容。
+
+有意返回 `503` 而不是 `404`：端点是存在的，发布工具应该说“暂时还不行”，而不是“没有这个命令”。
+</Callout>
+
+## 之所以有三个操作，是因为发布并非单个请求
+
+`claim` 占用版本，然后工具上传，最后由 `complete` 或 `fail` 收尾。它们是一个跨越整个上传时长的事务，中间步骤最慢：解开压缩包、计算每个文件的哈希、签名清单。在这一步开始之前，版本号必须已经**归我们所有**。
+
+<Params>
+  <Param name="claim">
+    接受 `version`（最多 64 个字符）、`fileCount`、`byteSize`，以及 `repoName`（最多 64）或用于以某资源名称发布的 `assetId`，可选 `releaseId`。返回 `{ id, contentId }`：记录 id 和解析出的内容 id。记录以**待处理**状态创建，从此刻起占用该版本。
+  </Param>
+  <Param name="complete">
+    接受记录 `id`、最终的 `fileCount` 和 `byteSize`、可选的 `manifestSha`，以及可选的物料清单 `contains`（最多 200 项；每个键最多 200 个字符，每个值最多 64 个）。将资源包标记为就绪，并返回 `{ id, status: "READY" }`。
+  </Param>
+  <Param name="fail">
+    接受记录 `id` 和 `error` 字符串。将认领以失败关闭（`error` 为 1 到 500 个字符），返回 `{ id, status: "FAILED" }`，版本仍被消耗。
+  </Param>
+</Params>
+
+<Callout type="info" title="上传中途崩溃的工具会留下一条待处理记录">
+这是正确结果，不是泄漏。另一种做法是在第一次仍在上传时就把版本号交给下一次尝试：两次发布做同样的工作，其中一次被丢弃，而失败方已经消耗了存储。
+</Callout>
+
+## 什么是内容 id
+
+即 `<owner>/<repo>`，它是**玩家客户端中的路径组成部分**：资源包挂载到 `res://<mount_root>/<content_id>/<version>/`，其清单从 `{base}/{content_id}/manifest.json` 获取。
+
+每一段最多 64 个字符，由小写字母数字、`-` 和 `_` 组成，并且必须**与其自身的 slug 一致**，这就排除了 `_foo`、`foo_`、`a__b` 和 `__x__`。它们能通过简单的字符集检查，但任何尝试挂载的客户端都会拒绝。
+
+<Callout type="info" title="为什么分隔符是斜杠，而绝不是拼接成一个名称">
+`_` 和 `-` 在所有者和名称中都合法，因此 `alice_bob` 是有歧义的：它可以是 `alice_bob` + `x`，也可以是 `alice` + `bob_x`。这不只是不整洁，而是安全漏洞：[gs-cloud](/learn/godot/addons/gs-cloud) 用针对 id 的 glob 限定发布者签名密钥的范围，因此范围为 `alice_*` 的密钥将有权为名为 `alice_bob` 的成员签名。`/` 不可能出现在任何一半中，所以 `alice/*` 是精确的。
+</Callout>
+
+所有者段 `tmc` 保留给官方内容，只有工作人员可以向其中发布。
+
+## 各项检查及其顺序
+
+先检查格式，再检查归属、冲突，最后检查配额。如果对一个本来就已被占用的版本号提示空间不足，会导致对方删除本不需要删除的内容。
+
+拒绝信息是错误封装中小写的 `code`（如 `version_taken`），状态码见下表。`claim` 和 `complete` 进行同样的检查。
+
+| 拒绝 | 状态 | 含义 |
+| --- | :-: | --- |
+| `BAD_ID` | 400 | id 或版本无法作为路径组成部分。 |
+| `NOT_YOUR_NAMESPACE` | 403 | 该 `<owner>/<repo>` 属于他人。 |
+| `VERSION_TAKEN` | 409 | 这个版本已经发布过。 |
+| `RETIRED` | 409 | 该 id 因改名而废弃；拒绝信息会给出新 id。 |
+| `MOVING` | 409 | 该资源包的改名仍在进行；结束后再试。 |
+| `RACE` | 409 | 同一版本的另一个认领抢先成功。 |
+| `TOO_MANY_FILES` | 413 | 超过你所在角色的 `uploads.maxFilesPerVersion`。 |
+| `TOO_MANY_VERSIONS` | 413 | 超过该内容 id 的 `uploads.maxVersions`。 |
+| `OUT_OF_SPACE` | 413 | 超过你所在角色的 `uploads.maxBytesPerUser`。 |
+
+除这些检查外还有：发布关闭时返回 `unavailable`（503）；未提供 `repoName` 和 `assetId`，或资源没有可用名称时返回 `bad_request`（400）；资源或发布记录不属于你时返回 `not_found`（404）；你的另一个资源已用该名称发布，或 `complete`、`fail` 指向的发布已不再待处理时返回 `conflict`（409）；资源或版本发布被扣留审核时返回 `under_review`（409），这也会使 `complete` 时的待处理发布失败。
+
+<Callout type="warning" title="版本永远不会重新发布">
+不是“不应该”，而是**做不到**。Godot 没有卸载资源包的 API，因此每个版本都有自己的路径，任何内容都不会被替换。复用版本号意味着在已缓存第一份的机器上，同一挂载路径对应两组不同的字节。
+</Callout>
+
+关于配额有两点值得了解。`maxVersions` 统计**除已删除外所有状态**的记录，包括失败的：失败记录仍占着版本号，若不计入，就可以靠失败来批量制造版本。`maxBytesPerUser` 只统计**就绪**记录：待处理记录尚未存储任何内容，失败记录永远不会存储，对它们计费等于为无人持有的字节收费。
+
+`complete` 时会**再次**检查相同的限制，因为认领时的数值是承诺，而完成时的数值才是实际到达的内容。
+
+## 管理你的资源包
+
+**Account，然后 Game uploads** 为每个资源包（内容 id）列出一张卡片：总大小和最新的三个版本，其余通过“View all”查看。列表分页显示，最近活动的排在前面。同一列表也出现在资源的 Releases 标签页和游戏的 Content 面板中，范围限于该条目。
+
+<Params>
+  <Param name="删除">
+    删除单个版本，或资源包的全部版本。只有命名空间所有者和工作人员可以删除：消耗掉的是所有者的版本号，有权编辑资源并不代表有权删除。
+  </Param>
+  <Param name="重命名">
+    更改资源包的 id，并在新 id 下重建每个版本。能编辑该资源的人可以重命名其资源包；没有资源的资源包（通过 CLI 发布）只能由所有者重命名。具体改变什么取决于名称来源：资源的仓库名、地图资源包中按压缩包设置的名称覆盖，或 CLI 资源包中仅 id 本身。
+  </Param>
+</Params>
+
+<Callout type="warning" title="已删除的版本保留其版本号">
+删除移除的是文件而不是版本：记录会作为墓碑保留，因此 `id@version` 永远不会分配给其他字节。再次发布该版本号会以 `VERSION_TAKEN` 拒绝。已删除的版本不再计入你的存储、`maxVersions` 和资源包数量，版本发布同步也不会背着你重新发布。
+</Callout>
+
+删除本身会排队处理：请求只标记记录，之后由后台任务删除文件，并将资源包的 `latest.json` 重新指向（若没有剩余版本则删除它）。当有版本仍待处理，或同一资源的资源包正在改名时，删除和改名都会被拒绝，因为任一方都可能写入另一方刚删除的文件。
+
+改名不会删除旧 id 的文件，旧 id 会停用：向其发布的 CLI 会收到指明新 id 的 `RETIRED` 拒绝。在服务器被指向新名称之前，它们会继续安装旧 id 的最新版本。
+
+## 压缩
+
+资源包中的文件按内容寻址并缓存一年，可压缩的文件（模型、JSON、场景、脚本和资源）以 gzip 编码存储，分发时带 `Content-Encoding: gzip`。你无需做任何事，客户端看到的字节相同。浏览器版游戏构建以同样方式使用 brotli。
+
+## 凭据
+
+**CLI 凭据**，由与桌面应用相同的设备授权签发：成员在真实浏览器中批准一个命名凭据，并在同一 Account 页面撤销。`allowCli` 在整个应用 API 中需显式开启，这正是开启它的路由。
+
+普通的**设备**凭据也可接受，站点自身的上传表单就是通过它到达同一段代码。刻意不设第二条发布路径：命名空间检查和所有配额都集中在一处，若有跳过它们的第二个入口，这两者就都形同虚设。
+
+<Callout type="info" title="在资源下发布">
+传入 `assetId` 代替 `repoName`，资源包就以该资源的名称发布，但该资源必须是**你自己的**。否则仅凭一个资源 id 就能发布到他人的命名空间。如果资源还没有仓库名，首次发布会认领一个由它派生的名称并记录下来；正是这一认领避免了你的两个资源在同一挂载路径下交错版本。
+</Callout>
+
+<Related>
+- [gs-cloud](/learn/godot/addons/gs-cloud)：挂载此处发布内容的客户端
+- [版本发布与文件](/learn/content/relations/releases)：包括镜像仓库的版本发布
+- [应用身份验证](/learn/api/app/auth)：签发凭据的设备授权
+</Related>

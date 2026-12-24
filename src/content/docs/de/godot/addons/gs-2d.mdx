@@ -1,0 +1,110 @@
+---
+title: "gs-2d"
+description: "Eine deterministische, kommandogesteuerte 2D-Bewegungs- und Weltschicht: drei Bewegungsgefühle, ein räumlicher Hash für Tausende Entitäten, deterministische Streufelder und Replikations-Specs für Vector2."
+navTitle: "gs-2d"
+order: 310
+keywords:
+  - "2D"
+  - "top-down"
+  - "twin stick"
+  - "grow by eating"
+  - "blob"
+  - "mass"
+  - "spatial hash"
+  - "grid"
+  - "scatter"
+  - "arena"
+source:
+  - dev02:godot/gs-2d/README.md
+  - dev02:godot/gs-2d/CLAUDE.md
+  - dev02:godot/gs-2d/docs/design.md
+---
+
+Das 2D-Gegenstück zu [`gs-player-controller`](/learn/godot/addons/gs-player-controller) mit demselben Vertrag: **Die Simulation ist eine reine Funktion eines `GS2DCommand`.** Kein Gerät, keine Uhr, kein Node, kein Zufall. Ein Client, der einen Zug vorhersagt, ein Server, der ihn erneut ausführt, und ein Reconciliation-Replay erreichen alle dieselbe Position.
+
+Benötigt `gs-core`.
+
+```gdscript
+var arena := GS2DArena.new()
+arena.bounds = Rect2(Vector2(-2000, -2000), Vector2(4000, 4000))
+add_child(arena)
+
+var player := GS2DController.new()
+player.tunables = GS2DTunables.blob()
+add_child(player)
+player.attach(arena, session_id)
+
+player.simulate_tick(tick, 1.0 / 60.0)
+arena.sync_grid()
+
+for id in arena.overlapping(state.position, state.radius, my_id):
+    ...
+```
+
+<Callout type="info" title="Der Zeiger wird aufgelöst, bevor er auf die Leitung geht">
+Eine Bildschirmposition bedeutet auf einem Server ohne Fenster und Kamera nichts, also macht `GS2DSampler` daraus eine **Richtung und eine Entfernung in Weltkoordinaten**. Diese eine Entscheidung macht ein Wachsen-durch-Fressen-Spiel überhaupt vorhersagbar, und einen *Punkt* statt einer Richtung zu senden lässt die Teile eines gespaltenen Spielers aufeinander zulenken und verschmelzen, was eine Richtung allein nie kann.
+</Callout>
+
+## Was drin ist
+
+| | |
+| --- | --- |
+| `GS2DCommand` | Was ein Spieler verlangt hat. Bereinigt gegen alles, was ein feindlicher Client schickt. |
+| `GS2DState` | Position, Geschwindigkeit, Blickrichtung, Radius, Masse. Snapshot- und replayfähig. |
+| `GS2DTunables` | Wie es sich bewegt. `topdown()`, `thrust()` oder `blob()`. |
+| `GS2DMassRules` | Wie Masse zu Größe, Tempo und dem Recht wird, jemanden zu fressen. |
+| `GS2DAdminModifiers` | Noclip, Freeze und eine Tempostufe, im State mitgeführt, damit ein Client auch sie vorhersagt. |
+| `GS2DMotor` | Die Simulation. Rein, deterministisch, ohne Node. |
+| `GS2DBody` | Womit kollidiert wird. `Flat` für eine begrenzte Arena, `Physics` für den Rest. |
+| `GS2DGrid` | Ein gleichförmiger räumlicher Hash. Zweitausend Entitäten, lokale Abfragen. |
+| `GS2DScatter` | Pellet-Felder aus einem Seed ausgelegt, mit Budget pro Tick nachgefüllt. |
+| `GS2DArena` | Die Welt: Grenzen, Raster, Interessenrechtecke, Spawnpositionen. |
+| `GS2DController` | Steuert eine Entität. Lokal, kommandiert oder remote. |
+| `GS2DSampler` | Geräte zu Kommandos. Die einzige Stelle, an der Eingabe gelesen wird. |
+| `GS2DCameraRig` | Folgt, zoomt mit der Größe, bleibt in der Welt. |
+| `GS2DNetSync` | Was repliziert wird, ohne einen `gs-net`-Typ zu benennen. |
+| `GS2DConfig` | Alles, geschichtet, mit `apply_to_controller` / `apply_to_scatter`. |
+
+## Die drei Verhältnisse, auf denen ein Blob-Spiel balanciert
+
+`GS2DMassRules` hält alle drei an einem Ort, weil sie übereinstimmen müssen: Ein Blob, dessen gezeichneter und Fressradius aus verschiedenen Formeln kommen, überlappt sichtbar Dinge, die er nicht fressen kann.
+
+- **Der Radius wächst mit Masse^0,5.** Die Fläche ist Radius zum Quadrat, also ist doppelte Masse √2-mal so breit; dadurch entsprechen zwei kleine Blobs einem großen.
+- **Das Tempo fällt mit Masse^-0,44, mit Untergrenze.** Ohne Untergrenze steht der größte Blob auf einem lange laufenden Server praktisch still, was keine Herausforderung ist, sondern ein Spieler, der aufgehört hat zu spielen.
+- **Fressen braucht ein Verhältnis *und* eine Überlappung.** `can_eat` prüft beides in einem Aufruf, weil ein Spiel, das sie getrennt prüft, irgendwann nur eines prüft, und vergessen wird meist die Entfernung, was Fressen auf jede Distanz bedeutet.
+
+## Wo ein Spiel andockt
+
+<Params>
+  <Param name="GS2DTunables">
+    Drei Presets und jede Zahl dahinter. Beschleunigung, Widerstand, Drehrate, Höchsttempo und welches der drei Gefühle der Motor fährt.
+  </Param>
+  <Param name="GS2DMassRules">
+    Wachstum, Tempoabfall, Fressverhältnis, Zerfall, Spalt- und Verschmelzregeln. Masse auswerfen ist eine Kommandotaste (`BUTTON_EJECT`); was sie tut, ist Sache des Spiels. Das Preset zum Wachsen durch Fressen ist `GS2DMassRules.cell_eating()`; der ältere Name funktioniert noch als veralteter Alias.
+  </Param>
+  <Param name="GS2DBody-Unterklasse">
+    `move`, `overlaps`, `describe`. **`GS2DBodyFlat` ist das Produktions-Backend**: Eine Arena ist ein Rechteck, analytisch billiger als im Physikserver, und liefert auf Client und Server bitidentische Ergebnisse, was eine Physikabfrage nie kann. `GS2DBodyPhysics` gibt es für nicht vorhergesagte Entitäten und Einzelspieler und sagt das auch.
+  </Param>
+  <Param name="GS2DSampler">
+    Oder baue ein `GS2DCommand` selbst, für einen Bot oder ein Replay.
+  </Param>
+  <Param name="GS2DScatter.adopt()">
+    Ein empfangender Peer muss den erhaltenen Index **übernehmen**, statt selbst einen zu vergeben, sonst legen zwei Rechner verschiedene Felder aus. `reseed()` vergibt monotone Indizes, die ids eines neuen Felds liegen also *neben* denen des alten, und der Aufrufer muss die alten entfernen.
+  </Param>
+  <Param name="GS2DConfig">
+    `apply_to_controller` und `apply_to_scatter` setzen die dokumentierten Felder an ihren Platz.
+  </Param>
+  <Param name="Signale">
+    `simulated`, `collided`, `mass_changed`, `entity_registered`, `entity_forgotten`.
+  </Param>
+</Params>
+
+<Callout type="warning" title="Wachsen ist eine Bewegung">
+Eine Zelle an der Wand, die ein Pellet frisst, wird breiter, und ihr Rand liegt dann außerhalb der Arena, weil der Motor nur eine *sich bewegende* Zelle klemmt. Gemessen: 2,8 Einheiten über die Wand.
+</Callout>
+
+<Related>
+- [`gs-player-controller`](/learn/godot/addons/gs-player-controller)
+- [`gs-net`](/learn/godot/addons/gs-net)
+- [game-hungario](/learn/godot/games#game-hungario): wofür das gebaut ist
+</Related>

@@ -1,0 +1,335 @@
+---
+title: gs-server
+description: "Godot向けのコンソール操作型専用サーバーです。コンソール変数とコマンド、RCON、免疫レベル付きの管理者権限、BAN、投票、ホットロード可能なモジュール、クエリアセットが埋めるフック、接続中のプレイヤーを抱えたままのゲーム切り替えを備えています。"
+navTitle: gs-server
+badge: updated
+order: 150
+keywords:
+  - "dedicated server"
+  - "srcds"
+  - "console"
+  - "cvar"
+  - "rcon"
+  - "A2S"
+  - "server query"
+  - "admin"
+  - "permissions"
+  - "immunity"
+  - "module"
+  - "plugin"
+  - "changelevel"
+  - "server.cfg"
+source:
+  - dev02:godot/gs-server/README.md
+  - dev02:godot/gs-server/CLAUDE.md
+  - dev02:godot/gs-server/docs/console.md
+  - dev02:godot/gs-server/docs/game-switching.md
+  - dev02:godot/gs-server/docs/game-facing.md
+  - dev02:godot/gs-server/docs/signon.md
+---
+
+**これは何か。** 専用サーバーのフレームワークです。プレイヤーが接続するヘッドレスのGodotプロセスで、運営者が期待するものが揃っています。つまりコンソール(コマンドと、cvarと呼ばれる設定)、RCON(リモート管理)、権限、モデレーション、投票、機能を追加するモジュール、そして稼働中のゲーム切り替えです。
+
+**いつ使うか。** あなたのゲームがマルチプレイで、人がホストできるサーバーを必要とするときです。コードを書かずにサーバーを*動かす*には、[`gsserve`](/learn/godot/tooling) か TMC のサーバーツール([サーバーをホストする](/learn/godot/hosting))を使ってください。このページは、フレームワークの上にゲームのサーバーを構築するためのものです。どのゲームでも繰り返すサーバー側の配線は、すでに [gs-game](/learn/godot/addons/gs-game) にまとめられています。
+
+`gs-core` が必要です。[`gs-auth`](/learn/godot/addons/gs-auth)、
+[`gs-cloud`](/learn/godot/addons/gs-cloud)、
+[`gs-moderation`](/learn/godot/addons/gs-moderation)、
+[`gs-server-query`](/learn/godot/addons/gs-server-query)、
+[`gs-server-security`](/learn/godot/addons/gs-server-security) は任意で、
+実行時に検出され、何からもインポートされません。
+
+```gdscript
+var server := GSServer.new()
+server.config = GSServerConfig.new()
+server.config.hostname = "My Server"
+server.config.port = 27015
+server.config.rcon_password = "something-long"
+add_child(server)
+```
+
+```bash
+godot --headless --path . res://server.tscn -- \
+    --sv-port 27015 --sv-hostname "My Server" +sv_maxplayers 24 +changelevel dm_arena
+```
+
+`--sv-*` は設定を指定し、`+command` はコンソールコマンドを実行します。
+`GS_SERVER_*` 環境変数も使え、これは systemd ユニットやコンテナに向いています。
+あるいはすべて省いて [`gsserve`](/learn/godot/tooling) を使ってください。
+
+## 提供される機能
+
+**本物のコンソール。** 運営者が知っているフラグの意味を持つ `GSConVar` です。
+`FLAG_CHEAT` は `sv_cheats` の後ろに制限され、`FLAG_PROTECTED` はログを含め
+どこにも出力されず、`FLAG_STARTUP_ONLY` はリッスン開始後にロックされ、
+`FLAG_ARCHIVE` は `writeconfig` で保存されます。検索パス付きの設定実行、`wait`
+に対応したコマンドバッファ、エイリアス、タブ補完、打ち間違いへの「もしかして」
+があります。
+
+**既存のツールが使えるRCON。** 従来のRCONワイヤープロトコルなので、運営者は
+クライアントやパネルをそのまま使えます。定数時間でのパスワード比較、アドレス
+ごとのロックアウト、任意の許可リスト、ブラウザの管理パネルから接続できる
+WebSocket版があります。
+
+**サーバークエリを差し込むフック。** クエリへの応答は今や
+[`gs-server-query`](/learn/godot/addons/gs-server-query) の仕事です。他の
+プロトコルを話さない20年分のトラッカー、チャットボット、稼働監視のためのA2S
+一式と、その隣の GS クエリプロトコルを担います。このサーバーはフック
+`attach_query_host` を1つ持つだけで、**そのアドオンの何も名指ししません**。
+インストールして `GSQueryHost` を追加するか、入れずにおけば、サーバーは
+クエリポートで何も応答しないだけです。
+
+**実際のコミュニティに合う権限。** 固定の役割ではなく文字列フラグです。
+「モデレーター」が何かについて誰も意見が一致しないからです。数値の免疫レベル
+により、管理者同士が延々と蹴り合うことを防ぎます。管理者はJSONファイル、
+gs-auth のサイトグループ、独自のソースから読み込め、すべて統合されます。
+`slay` と `teleport` は `cheats` と並ぶ標準フラグです。
+[gs-moderation](/learn/godot/addons/gs-moderation) のライブツールが全ゲームで
+これらを使い、全ゲームが共有するフラグは、起動時に「unknown flag」警告を出さず
+にグループファイルで指定できる必要があるためです。
+
+**記録が残るモデレーション。** アカウント別とアドレス別のBAN、期間指定
+(`30m`、`2h`、`7d`)、ミュートとギャグ、そしてエントリごとにフラッシュされる
+追記専用のJSONL監査ログがあるので、クラッシュしても誰かが問い合わせている
+操作が失われることはありません。
+
+**ゲーム内からのモデレーション。** `/ban`、`/kick`、`/banip`、`/unban`、
+`/mute`、`/gag`、`/banlist`、`/whois` はすべて、発言者自身の権限でチャットから
+実行できます。同じコマンド、同じフラグ、同じ監査記録です。端末にAlt+Tabする
+必要があるモデレーターは、モデレートする回数が減るからです。プレイヤーは手元の
+情報で指定できます。`#12`、名前、名前の一部、ユーザー名、アカウントID、
+ある1つのアドレスの全員を指す `ip:203.0.113.9`、または `@me` です。
+
+**サーバー自身の端末のコンソール。** `GSStdinConsole` は、サーバーを起動した
+場所で入力されたコマンドを読みます。ただし stdin が端末かファイルの場合に限り
+ます。パイプは `stdin_console_pipes` が設定されている場合にのみ読みます
+(`--sv-stdin-console-pipes`、`GS_SERVER_STDIN_CONSOLE_PIPES`。既定はオフ)。
+
+<Callout type="warning" title="誰も閉じないパイプは、終了時にサーバーをハングさせる">
+stdin でブロックしている読み取りはキャンセルできず、書き込み側が閉じない
+パイプでは、Godotは自身の終了処理の中でハングします。CIランナーのパイプの下で
+サーバーを起動したテストスイートはすべて、コンソールがパイプと端末を区別する
+ようになるまで、この形でハングしていました。`stdin_console_pipes` は、実際に
+パイプへ書き込み、閉じるものがある場合にだけ有効にしてください。
+</Callout>
+
+**1つのアドレスが保持できるクライアント数の上限。**
+`sv_max_connections_per_ip` で、既定はオフです。BANも接続レート制限もこれを
+カバーしません。誰もBANされていない相手から、ゆっくり届く接続でも、1台の
+マシンが小さなサーバーの全スロットを占有できてしまいます。ループバックは
+制限されないので、自分のサーバーから締め出されることはありません。
+
+**接続中のプレイヤーを抱えたまま切り替わるゲーム。** 告知し、全員が新しい
+コンテンツをダウンロードするのを待ち、入れ替え、再スポーンします。切り替えに
+失敗した場合は、サーバーを空にせず前のゲームを復元します。
+
+ゲームのIDには所有者を含められます(`gamemann/game-fatal-contact`)。そのためフォークと元のゲーム、あるいは同名の2人のゲームが並存できます。曖昧でない場所では、名前だけでも引き続き使えます。ゲームは依存する他のパック(共有アセットセット)を列挙することもでき、サーバーは切り替え前にそれらを取得し、全クライアントに同じ同期でセット全体を送ります。`server_dependencies` はサーバーにだけマウントされ、クライアントには送られません(ボットデータ、ルールセット)。`maps` はゲームの配信マップを固定された `<owner>/<map>@<version>` キーで表したもので、読み込み時ではなく、サーバーがそのマップに切り替えるときに取得されます。`GSGameManager.current_server_dependencies()` と `current_maps()` がこれらを読み出し、[`gs-map`](/learn/godot/addons/gs-map) が後者をカタログに変換します。
+
+**ゲームが現在のマップを伝える。** ゲームはマップが変わるたびに `GSGameManager.set_current_map("surf_mesa")` を呼びます。`reported_map()` は、A2S、GS クエリプロトコル、バックボーンへの報告がマップとして掲載する値です。ゲームが名前を指定していればそのマップ、なければコンテンツIDではなくゲームの表示名になります。ゲームのアンロード時にクリアされ、報告するとクエリキャッシュが破棄されるので、サーバーリストに前のマップが表示され続けることはありません。[`gs-game`](/learn/godot/addons/gs-game) 上に作られたゲームは `report_map` でこれを行います。
+
+**所有者がオプトアウトできるクロスプレイ。** すべてのクライアントが同じWebSocketプロトコルを話すため、ブラウザ、デスクトップ、モバイルのプレイヤーは既定で1つのサーバーを共有します。`sv_allow_web`、`sv_allow_desktop`、`sv_allow_mobile` は各プラットフォームを閉じます。クライアントはパスワードと認証より前に、代わりにどこから参加すべきかを伝える一文とともに拒否されます。この3つはA2Sルールに複製され、サイトはそれによって閉じられたプレイモードを非表示にします。
+
+## サインオンの状態遷移
+
+```
+CONNECTING → AUTHENTICATING → PROFILE → DOWNLOADING → LOADING → SPAWNED
+```
+
+各段階には意図的に個別のタイムアウトがあります。ダウンロードで詰まったプレイヤーと認証で詰まったプレイヤーは*別の*問題を抱えており、運営者は推測せずにどちらかを判別できなければなりません。
+
+`PROFILE` は、何かがスポーンする前に、モジュールがセッションを保留したり拒否したりできる段階です。プレイヤーが先に持っていなければならないプロフィールストアやアバターなどが対象です。モジュールは `GSServer.hold_profile(session, holder)` を呼び、準備ができたら `release_profile(session, holder)` を、理由を付けてプレイヤーを落とすなら `refuse_profile(session, reason)` を呼びます。保持者が解放しないセッションは `GSServerConfig.profile_timeout_sec` で切断されます。通信上は何も追加されません。クライアントは自身の認証フェーズの中でこれを待つので、出荷済みのクライアントは引き続き参加できます。
+
+## クライアントが要求できるもの
+
+- **複製されるcvar。** 複製対象として登録されたcvarは全クライアントに届きます(`GSEnvelope.CVARS`)。`GSClientLink.replicated_cvar(name, fallback)` で1つを読み、`replicated_cvars` がテーブル全体で、`replicated_cvar_changed` は変更時に発火します。通信上は任意です。古いクライアントには何も送られず、既定値のままになります。
+- **1つのスコアボード。** `GSClientLink.request_scoreboard()` は購読せずに1つのボードを要求します。行には `key`(`GSServer.player_key()`。サーバーごとにソルトを付けたアカウントのダイジェストで、クライアントがアカウントを知らずにブロックリストを持てる)と `peer` が含まれます。
+- **公開ホストとポートへの参加。** 裸の公開 `host:port` へのネイティブWebSocket参加は、まず `wss://` を試します。一覧に載るサーバーのゲームポートはTLSポートだからです。`GSClientLink.tls_connect_timeout_sec` がフォールバックするまでの試行時間を制限します。
+- **WebSocketプレイヤーとENetプレイヤーが同じ試合に参加する例**は `mixed_transports` サンプルです。
+
+このアドオンのAPIレベルは10です(`gs_server_api.gd` の `LEVEL`)。
+
+## 通信: 6つのRPCと、それ以外はすべて種類
+
+`GSServer` と `GSClientLink` は、ちょうど6つの `@rpc` メソッドを宣言します。
+各方向につきレーンごとに1つ(信頼性あり制御、信頼性なし制御、信頼性ありイベント)
+で、アドオンの他の部分は一切宣言しません。それぞれが名前付きの**種類**(kind)と
+Dictionaryを運びます。ハンドシェイク、コンテンツ同期、ロード、ハートビート、
+可視性、通知、チャットはすべて種類です。`signon.challenge`、`content.sync`、
+`heartbeat`、`notice`、`chat.line` などです。
+
+**なぜ固定するのか。** GodotはノードのRPCメソッド*名*のチェックサムを取り、一致しない2つのノード間のRPCをすべて拒否します。そしてそれは「The rpc node checksum failed」と表示され、クライアントはタイムアウトするまで `AUTHENTICATING` に留まります。これを「バージョン不一致」と読み取る人はいません。そのため、新しいRPCの組として追加される機能は、毎回、それ以降にビルドされたサーバーから出荷済みの全クライアントを締め出していました。表面を固定すれば、サーバーはクライアントより先に進めます。目標は、APIが一致する限り、バージョンの異なる GameSpice アドオン同士が一緒に遊べることです。
+
+**双方が自分の知っているものを通知し、サーバーが決定します。** チャレンジは
+サーバーの種類とそのうち必須のものを伝え、認証情報はクライアントの種類で応答
+します。相手が知らない種類は単に送られず、ハンドラのないまま届いたものは
+DEBUG行を残して破棄されます。必須なのは参加に必要な中核の種類だけで、通知、
+チャット、ping、可視性、進捗はすべて任意です。そのため古い側は機能を失っても
+ゲームは続けられます。片側に必須の種類がない場合は、パスワードを確認する前の
+認証情報の段階で、**一文とともに**参加が拒否されます。
+*"This server needs a newer game client."* または
+*"This server is older than this game client and cannot host it."* です。
+これは `CODE_VERSION` なので、シェルはキックと区別できます。
+
+機能の追加は `server.envelope.register(&"mything", handler, required)` と
+`server.send_kind(peer, &"mything", {...}, lane)`、そして `link.envelope` 側も
+同じです。ペイロードの変更はフィールドの追加のみで、ハンドラは
+`GSEnvelope.number` / `text` / `flag` を通して読みます。これらは古い相手が
+送らなかった値に既定値を与えます。追加で表せない変更は、新しい種類にします。
+
+**`signon_revision` が固定を検証可能にします。** `GSSignon.revision` はソートした
+`@rpc` 名をハッシュします。エンジンがチェックサムを取るのと同じ宣言です。
+自己テスト `signon_revision` は、7つ目のRPCを追加したコミットで失敗し、その
+名前を挙げて「種類を追加せよ」と伝えます。デプロイ時まで持ち越しません。
+
+<Callout type="warning" title="固定より前にエクスポートしたシェルは一度だけ再ビルドが必要">
+これは最後の協調的なプロトコル非互換でした(`GSSignon.PROTOCOL` は2)。それ以前に
+エクスポートされたWebやネイティブのシェルは、宣言したことのないRPCで種類を
+受け取り、自身のサインオン監視で終了します。全シェルをサーバーと合わせて一度
+再エクスポートしてください。それ以降は、gs-server の新機能でその必要はない
+はずです。
+</Callout>
+
+関連する修正があります。RPCハンドラの外から送られた切断理由(モジュールのキックや、ゲームのネットコードによるクライアント拒否)は、以前は失われていました。クライアントがデータと切断を1回のポーリングで読んでいたためです。切断はフラッシュ後に0.25秒待つようになり、`kick` は対応する `GSError` を運ぶので、不一致で落とされたクライアントはモデレーターのキックではなく `CODE_VERSION` を読み取ります。
+
+## チャットではないことをHUDに伝える: `GSNotice`
+
+`GSServer.broadcast_notice(notice)` と `send_notice(session, notice)` は、プレイ中の
+クライアントのHUDに、1行の文章、カウントダウン、効果音を表示します。クライアントは
+`GSClientLink.notice_received` で受け取ります。`GSNotice` は、キューID(通常は
+[gs-audio](/learn/godot/addons/gs-audio) のID)、任意のテキスト行、クライアントが
+自分で進める任意のカウントダウン、そして置き換えるHUD行を指す任意の**トピック**
+で構成されます。これにより「10… 9… 8…」は10行ではなく1行の変化になり、トピック
+だけを持つ通知はその行を消します。
+
+**存在する理由。** *サーバー*が実行するもの(次のゲームの投票や再起動の警告)は、表示先のゲームより長く存続し、そのクラスを一切名指ししないので、ゲーム独自の通信では運べません。`GSNotice` ができるまで、こうした情報はチャット履歴としてしかプレイヤーに届きませんでした。意図的に汎用にしています。キュー、秒数、テキスト、トピックですべてをまかなえますが、投票型のメッセージでは数ある中の最初の1つになるだけです。
+
+**テキストはチャットの規則で無害化されます。** 同じクライアントが両方を描画する
+ため、通知は [gs-chat](/learn/godot/addons/gs-chat) が拒否するものをすべて拒否
+します(制御文字、ゼロ幅文字、双方向オーバーライド文字)。`to_wire` は各
+フィールドを再度制限します。フィールドは公開されていて、テキストを直接代入した
+ホストは、そうしないと生のまま送ってしまうからです。BBCodeは通信上では意図的に
+エスケープ*しません*。シェルは通知を素の `Label` に描画するためです。
+`GSNotice.bbcode_text()` は、リッチテキストとして描画するクライアント向けの
+1回分のエスケープです。
+
+通知はプレイ中のセッションにのみ、イベントレーンで届きます。コンテンツ同期の
+後ろに並ぶことはありません。ゼロのカウントダウンもカウントダウンであり、
+「カウントダウンなし」は -1 です。
+
+## ゲームの差し込み口
+
+<Params>
+  <Param name="GSModule のサブクラス">
+    プラグインの表面です。`_module_name`、`_module_version`、
+    `_module_description`、`_module_author`、`_module_load`、`_module_unload`、
+    `_module_game_changed`。ヘルパー(`add_command`、`add_cvar`、`hook_pre`、
+    `hook_post`、`add_query_provider`)で登録すれば、`module_unload` がすべてを
+    きれいに取り消します。`_module_unload` をオーバーライドするのは、ヘルパーが
+    扱わないもの(タイマー、ファイル、ソケット)だけにしてください。
+
+    動作できないモジュールは、壊れたまま読み込まれるのではなく `_module_load`
+    で失敗しなければなりません。コンパイルすらできないモジュール(誰も登録して
+    いないクラスを継承するものなど)は、`load_module` からスクリプトエラーでは
+    なく**失敗結果**として返ります。`load()` はパースの結果にかかわらず
+    スクリプトを返すため、以前はそれを待っていた呼び出し側が null の `.ok` を
+    読んで中断し、ヘルスチェックは読み込まれていないモジュールに対して「ok」と
+    表示していました。
+  </Param>
+  <Param name="GSEventBus.hook_pre / hook_post">
+    何にでも反応し、**拒否**もできます。`player_chat`、`player_command`、
+    `game_changing` はキャンセル可能で、キャンセルするフックは残りの事前フックを
+    止めます。`declare(name, description)` で独自イベントを登録すると
+    `event_list` に表示されます。
+  </Param>
+  <Param name="GSQueryProvider のサブクラス">
+    `_provider_name()` と `_contribute(snapshot)` で、ゲームが自身の状態を
+    サーバークエリに公開します。このクラスは
+    [`gs-server-query`](/learn/godot/addons/gs-server-query) に属します。
+    `GSModule.add_query_provider` はそのモジュール版でダックタイピングなので、
+    クエリホストのないサーバーで登録してもエラーではなく何も起きません。
+  </Param>
+  <Param name="GSBanStore のサブクラス">
+    `_store_name`、`_load`、`_put`、`_remove`、`_refresh`、`_writable`。共有
+    データベースやHTTPサービスに向ければ、サーバー群が1つのBANリストを共有
+    できます。`FileStore` が同梱されています。
+
+    **`_load` の失敗を「BANなし」と扱ってはいけません。** `GSBanManager` は
+    すでに持っている内容を保持し、大きくログに記録します。黙って空のリストで
+    起動すると、過去に排除した全員を再び入れてしまうからです。
+  </Param>
+  <Param name="gs_ban_source" type="registry">
+    `check_admission(uid, address) -> GSResult` を持つものすべてで、参加のたびに
+    問い合わせます。`GSModerationManager` はこの名前で自身を公開します。
+  </Param>
+  <Param name="GSConsole.command / GSConVar">
+    モジュール全体を作らずにコマンドや変数を追加します。`GSConVar.validator` は
+    `Callable` で、`GSConCommand.completer` はタブ補完を制御します。
+  </Param>
+  <Param name="管理者ソース">
+    `lookup()` と `source_name()` を持つものすべてです。
+    [`GSAuthAdminSource`](/learn/godot/addons/gs-auth) が同梱されており、登録
+    されたソースはすべて統合されます。
+  </Param>
+  <Param name="GSGameDescriptor">
+    ゲームとは何かを定義します。ID、シーン、クライアントシーン、コンテンツID、
+    ゲーム読み込み時に適用される `cvars` ブロックです。
+  </Param>
+  <Param name="シグナル">
+    `client_state_changed`、`client_spawned`、`client_disconnected`、
+    `permissions_resolved`、`message_sent`、`message_blocked`、`event_fired`、
+    `module_loaded`、`module_unloaded`、`game_changing`、`game_loaded`、
+    `game_load_failed`、`cvar_changed`、`command_executed`、`command_refused`、
+    `ban_added`、`ban_removed`、`action_recorded`、`vote_started`、`vote_ended`。
+    クエリ関連のシグナルはクエリホスト側の
+    [`gs-server-query`](/learn/godot/addons/gs-server-query) にあります。
+  </Param>
+</Params>
+
+## クライアントを接続する
+
+```gdscript
+var link := GSClientLink.new()
+add_child(link)
+link.player_name = "Ada"
+link.phase_changed.connect(func(_p, text): status.text = text)
+link.spawned.connect(func(): ui.show_game())
+
+await link.connect_to_server("wss://play.example.com/game")
+```
+
+クライアントは、現在のゲームが必要とするコンテンツを(`gs-cloud` 経由で)ダウンロードし、サーバーが指定するシーンを読み込み、準備完了を報告します。
+
+<Callout type="warning" title="`client_spawn` が運ぶのは `userid` で、`peer_id` ではない">
+`peer_id` でセッションを検索するモジュールは毎回 null を得て、誰も追加せず、
+何も言いません。null のセッションは正当な検索結果だからです。2つの別々のゲーム
+がこれを出荷し、どちらもエラーを出しませんでした。一方では、そのモジュールが
+存在する間、誰も専用サーバーに参加できませんでした。
+</Callout>
+
+<Callout type="warning" title="受信できると相手が伝える前に、何も送ってはいけない">
+サインオンが完了し、*その後で*クライアントがシーンを構築します。その間に送った
+ものはすべて存在しないノードに届いて失われ、呼び出しごとに「Node not found」が
+出ます。
+</Callout>
+
+## 任意、実行時に検出
+
+| | |
+| --- | --- |
+| [gs-auth](/learn/godot/addons/gs-auth) | 本物のプレイヤー識別。BANに意味を持たせ、サイトグループで権限を付与できます。これがない場合、全員が `GSGuestIdentity` です。 |
+| [gs-cloud](/learn/godot/addons/gs-cloud) | ダウンロード可能なゲームコンテンツ。サーバーは各クライアントに、切り替え先ゲームのパックと、そのゲームが依存するパックを、1回の `content.sync` で送ります。これがない場合、ゲームはビルドに同梱されます。TMC のサーバーツールは全ゲームで使います。 |
+| [gs-moderation](/learn/godot/addons/gs-moderation) | BAN、ミュート、ギャグを、サーバー間で共有するストアの永続レコードにします。`gs_ban_source` として登録すると、そのBANは接続時に適用されます。 |
+| [gs-server-query](/learn/godot/addons/gs-server-query) | `attach_query_host` フックを通じて A2S と DQP に応答します。これがないとサーバーは一覧に載せられません。何も問い合わせられないためです。 |
+| [gs-server-security](/learn/godot/addons/gs-server-security) | チャット、接続、認証、RCONに対する自動的に段階が上がるルール、チート検出器、`gs_ban_source` に連結する外部BANフィード。ドライランの状態で出荷されます。 |
+
+BANリストは1つ選んでください。`GSBanManager` と `GSModerationManager` はどちらも
+単独で動作しますが、デプロイでは両方ではなく片方を動かすべきです。
+
+<Related>
+- [`gs-server-query`](/learn/godot/addons/gs-server-query) — クエリに応答するもの
+- [`gs-server-security`](/learn/godot/addons/gs-server-security) — ポートを守るもの
+- [`gs-serve` と TMC のサーバーツール](/learn/godot/tooling)
+- [`gs-vote`](/learn/godot/addons/gs-vote) — 次に遊ぶゲームをプレイヤーに選ばせる
+- [`gs-moderation`](/learn/godot/addons/gs-moderation)
+- [サイトのサーバー一覧](/learn/servers)
+</Related>

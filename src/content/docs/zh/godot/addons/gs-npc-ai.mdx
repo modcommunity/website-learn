@@ -1,0 +1,125 @@
+---
+title: "gs-npc-ai"
+description: "NPC 如何做决定——一个在基类中强制执行手写行为树常犯规则的行为树、一个状态机、一个会遗忘的黑板、人群转向，以及用特征表代替难度设置。"
+navTitle: "gs-npc-ai"
+order: 330
+badge: new
+keywords:
+  - "npc"
+  - "ai"
+  - "behaviour tree"
+  - "behavior tree"
+  - "state machine"
+  - "blackboard"
+  - "steering"
+  - "difficulty"
+  - "aim"
+source:
+  - dev02:godot/gs-npc-ai/README.md
+---
+
+`gs-npc-ai` 是 [gs-npc](/learn/godot/addons/gs-npc) 的决策部分：具有真正运行状态记忆的行为树、用于行为树大材小用的众多场景的状态机、会遗忘的每个 NPC 独立黑板，以及人群在门口所需的转向。
+
+需要 `gs-core` 和 `gs-npc`。其中只有一个文件指名 gs-npc。
+
+## 用法
+
+大脑构建一个状态机、一棵树或两者：
+
+```gdscript
+extends "res://addons/gs_npc_ai/runtime/gs_npc_ai_brain.gd"
+
+func _build() -> void:
+    initial_state = &"idle"
+
+    tree = GSNpcAiSelector.new(&"root", [
+        GSNpcAiSequence.reactive_with(&"chase", [
+            GSNpcAiLeaf.Condition.new(&"has a target", func(_c): return npc.has_target()),
+            GSNpcAiLeaf.Action.new(&"walk at it", _chase),
+        ]),
+        GSNpcAiLeaf.Action.new(&"wander", _wander),
+    ])
+```
+
+<Details title="示例：状态机与动作">
+
+```gdscript
+    machine = GSNpcAiMachine.new()
+    machine.add(GSNpcAiState.make(&"idle")
+        .when(func(_c): return npc.has_target(), &"chasing"))
+    machine.add(GSNpcAiState.make(&"chasing")
+        .when(func(_c): return not npc.has_target(), &"searching"))
+    machine.add(GSNpcAiState.make(&"searching")
+        .when(func(_c): return npc.has_target(), &"chasing")
+        .after(3.0, &"idle"))
+```
+
+```gdscript
+func _chase(ctx: GSNpcAiContext) -> int:
+    ctx.put(&"last_seen", target_position(), 6.0)      # remembered for six seconds
+    steer_with_spacing(target_position(), 4.0, ctx.delta)
+    return GSNpcAiNode.Status.RUNNING
+```
+
+</Details>
+
+## 关于行为树的两条规则
+
+<Callout type="warning" title="返回 RUNNING 的节点是恢复执行，而非重新开始">
+做错了也不会报错：NPC 每秒重开同一扇门六十次，或攻击因前摇不断重启而永远无法完成。一切看起来都很活跃，却什么都完不成。
+
+这里 `tick()` 不可重写，恢复索引由组合节点持有，因此没有节点会忘记。
+</Callout>
+
+<Callout type="warning" title="守护永不结束动作的条件需要响应式序列">
+否则条件只会被询问一次。`GSNpcAiSequence.reactive_with()` 就是为此；普通序列用于按顺序执行的步骤。
+</Callout>
+
+## 地图标注
+
+导入地图上的机器人会走到阳台边缘停下，因为网格在阳台与地面之间的空中没有多边形。`GSNpcAiNavAnnotator`（API 2）在地图加载后测量地图所拥有的内容，即烘焙好的 `NavigationMesh` 和物理空间，无需手工制作。它找出网格未连接的链接（跳下、向上跳、跨越缺口）、墙边的躲藏点和掩体点，以及路线拥挤通过的瓶颈。它只保留身体能到达的地面（种子、屋顶和实体测试）。
+
+```gdscript
+var job := GSNpcAiNavAnnotator.new(nav.mesh, map.get_world_3d())
+var cached := GSNpcAiNavAnnotations.load_file("user://nav/%s.json" % job.cache_key(), job.cache_key())
+if cached.ok:
+    annotations = cached.value
+else:
+    scheduler.submit(job)
+    var res: GSResult = await job.finished
+    if res.ok:
+        annotations = res.value
+        annotations.save("user://nav/%s.json" % annotations.key)
+```
+
+它是一个分片推进的 `GSJob`，因为物理查询只能在主线程进行，而这是浏览器唯一的线程。每一步也会在 `slice_ms`（默认 4）后结束；否则在大地图上一步要花 40 到 80 ms，而旧的固定分片在稠密地图上的开销是稀疏地图的十倍。它是确定性的，因此缓存键（对网格、碰撞体、设置和 `random_seed` 的 SHA-256）意味着缓存文件与全新运行结果一致。`GSNpcAiNavAnnotations` 回答 `hiding_spots()`、`cover_from(threat, near)` 和 `links_of(kind)`；`GSNpcAiNavDebug` 负责绘制。对于玻璃或植被挡住视线但不挡射线的游戏，请设置 `los_fn`，重写 `_keep_link` 和 `_hide_score`，或用 `declare()` 声明几何无法看出的链接（梯子、传送）。这些设置也是 cvar `npc_nav_jump_up`、`npc_nav_drop`、`npc_nav_gap` 和 `npc_nav_spot_spacing`。
+
+## 小队每个 tick 只询问一次
+
+过去 `surround` 让每个等待中的成员遍历所有成员并复制每个持有者列表，在八十个僵尸时是平方级开销。现在小队按每次时钟读数保留一个答案（`GSNpcAiSquad.memo` / `remember`），由第一个等待者算出等待组、他们的位置和目标朝向，其余复用；`holder_ids()` 列出持有者。大脑在带间距转向时若 `stuck_seconds`（1.5）内没有进展，会向 gs-npc 的 `GSNpcPath.go_rough` 请求未平滑的拐角，并容忍早于该功能的 gs-npc。
+
+## 是性格，不是难度
+
+行为树决定 NPC 做什么，却不能让两个 NPC 像不同的人——同一棵树、同样的 NPC：它们在同一瞬间发现目标，以同样的精度射击。
+
+```gdscript
+brain.character = GSNpcAiCharacter.hard().with_seed(npc.seed)
+
+# In the "shoot at it" branch:
+if not ctx.has_reacted(npc.engaged_at):
+    return GSNpcAiNode.Status.RUNNING       # seen it, not acted on it yet
+
+var at := ctx.character.aim_point(muzzle, target.position, target.velocity, 900.0, shot)
+```
+
+`GSNpcAiCharacter` 设置反应时间、瞄准精度、瞄准技巧、视角转速、攻击性、自保、记仇和蹲守倾向等，并有四个预设：`easy()`、`normal()`、`hard()` 和 `nightmare()`。性格就是每个 NPC 的难度，因此游戏可以混合使用。
+
+服务器运营者在此之上得到的是调整，而不是取代这些数值的难度设置：`GSNpcAiSkill`（cvar `npc_skill`，-1 到 1 或预设名称，0 表示原样）按比例把每个性格移向 `easy()` 或 `nightmare()`，所以困难服务器上的蛮兵仍比同一服务器上的潜行者发现得慢。
+
+其中所有随机都是性格种子与你传入数字的哈希，因此同一次射击总以同样方式打偏，回放与录制它的服务器一致。**给每个 NPC 独立的种子**，否则二十个会齐射一轮。请使用生成器每次生成的编号 `npc.seed`（需要 [gs-npc](/learn/godot/addons/gs-npc) API 2），而不是对象 id：若先分配了别的东西，对象 id 就会移动，导致无关改动让每个 NPC 的选择都变了。大脑自身的掷骰（`hold_range` 中的横移周期、巡逻选择）也由它产生。
+
+<Related>
+- [gs-npc](/learn/godot/addons/gs-npc) — 决策服务的对象
+- [gs-npc-ai-director](/learn/godot/addons/gs-npc-ai-director) — 多少个、放在哪里
+- [gs-core](/learn/godot/addons/gs-core#可复现的随机性) — 带种子的随机流总览
+</Related>

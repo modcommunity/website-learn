@@ -1,0 +1,205 @@
+---
+title: Autenticação
+description: Os três namespaces de tokens, bearer versus asserções assinadas e como assinar uma requisição sem nunca enviar um segredo.
+order: 10
+keywords:
+  - "api key"
+  - "token"
+  - "bearer"
+  - "hmac"
+  - "signature"
+  - "oauth"
+  - "secret"
+  - "credentials"
+source:
+  - docs/api/public-content-api.md
+  - docs/api/integration-api.md
+---
+
+## Três namespaces
+
+| Prefixo | Superfície | Representa |
+| --- | --- | --- |
+| `tmc_` | [API pública de conteúdo](/learn/api/content) | Um membro automatizando o próprio conteúdo |
+| `tmci_` | [API de integração](/learn/api/integration) | Um programa relatando sobre um item |
+| — | [Aplicação API](/learn/api/app) | O cliente oficial agindo por um membro |
+
+Os prefixos são distintos **de propósito**, para que uma credencial nunca possa ser
+apresentada à superfície errada: uma chave de conteúdo enviada à API de integração é
+rejeitada pelo prefixo, antes de qualquer busca.
+
+## Criar uma chave de conteúdo
+
+Vá em **Dashboard → API keys** (`/dashboard/api-keys`), preencha o formulário e clique em
+**Create key**.
+
+![O formulário Create a new key](/learn/img/api/api-key-form.webp)
+
+| Campo | O que informar |
+| --- | --- |
+| **Name** | Um rótulo para saber qual chave é qual |
+| **Authentication** | Token bearer ou asserção assinada, ambos descritos abaixo |
+| **Scope** | **User (all my content)** ou **Single content item** |
+| **Rate limit (per hour)** | Começa em 3000 |
+| **Read**, **Write**, **Delete** | O que a chave pode fazer. De início só Read está marcado |
+| **Expiration** | Opcional |
+| **IP whitelist** | Opcional, um endereço por linha ou separados por vírgula. Vazio permite qualquer endereço |
+
+Suas chaves aparecem abaixo do formulário, cada uma com **Regenerate** e **Delete**, e
+um log de auditoria regista as requisições feitas. Uma requisição para a qual a chave não tem permissão
+é um `403`, e uma chave revogada é um `401`.
+
+![Uma chave revogada em Your keys, abaixo dos contadores de uso](/learn/img/api/api-key-list.webp)
+
+Uma chave de conteúdo não funciona na API de integração, que responde `401`.
+
+## Tokens bearer
+
+O padrão, e o que todas as chaves existentes usam.
+
+```
+Authorization: Bearer tmc_xxxxxxxxxxxxxxxxxxxxxxxx
+```
+
+A API de conteúdo também aceita um token puro, sem o prefixo `Bearer `. A
+API de integração aceita ainda `X-TMC-Integration: <token>`, para clientes HTTP
+que não conseguem definir `Authorization`.
+
+**O token é mostrado uma única vez, na criação.** Só o SHA-256 dele é armazenado, então um token
+perdido é substituído, não recuperado.
+
+## Asserções assinadas (Ed25519)
+
+A opção mais forte, disponível para chaves de conteúdo e integrações. Uma
+credencial criada no **modo JWT nunca envia segredo algum**: guarda a
+chave privada, nós armazenamos só a metade pública, então um dump completo do nosso banco de dados
+não concede nada.
+
+Em vez disso, cada requisição leva uma asserção assinada de curta duração:
+
+```
+header   { "alg": "EdDSA", "typ": "JWT", "kid": "<your key id>" }
+payload  { "iss": "<your key id>", "iat": <unix>, "exp": <unix>, "jti": "<random>" }
+
+Authorization: Bearer <base64url header>.<base64url payload>.<base64url signature>
+```
+
+Todas estas regras são aplicadas:
+
+<Params>
+  <Param name="alg" required>
+    **`EdDSA` é o único algoritmo aceito.** Não é negociável, e o
+    token não pode escolher outro — `alg: none` e todo ataque de confusão de
+    algoritmo são recusados antes de qualquer chave ser carregada.
+  </Param>
+  <Param name="iss" required>
+    Deve ser igual a `kid`, e `kid` deve ser o id de chave mostrado na sua credencial. Tem o
+    prefixo `tmcak_` numa chave de conteúdo e `tmck_` numa integração, e **não** é segredo.
+  </Param>
+  <Param name="iat" type="unix seconds" required>
+    A no máximo 300 segundos do nosso relógio.
+  </Param>
+  <Param name="exp" type="unix seconds" required>
+    `exp - iat` não pode passar de **300 segundos**, não importa o que o token declare. O
+    sentido do modo é que uma requisição capturada deixe de servir rapidamente.
+  </Param>
+  <Param name="jti" required>
+    Único por requisição e lembrado durante a janela, então uma
+    asserção capturada também não pode ser repetida dentro dela. Reutilizar um é um
+    `400`.
+  </Param>
+</Params>
+
+### Assinando uma
+
+```js
+import { createPrivateKey, randomBytes, sign } from 'node:crypto'
+
+const b64u = (v) => Buffer.from(JSON.stringify(v)).toString('base64url')
+const now = Math.floor(Date.now() / 1000)
+
+const head = b64u({ alg: 'EdDSA', typ: 'JWT', kid: KEY_ID })
+const body = b64u({
+    iss: KEY_ID,
+    iat: now,
+    exp: now + 60,
+    jti: randomBytes(16).toString('hex'),
+})
+const sig = sign(
+    null,
+    Buffer.from(`${head}.${body}`),
+    createPrivateKey(PRIVATE_KEY_PEM)
+).toString('base64url')
+
+const assertion = `${head}.${body}.${sig}`
+```
+
+A chave privada (PKCS#8 PEM) é mostrada uma única vez, na criação, e não pode ser recuperada.
+Se perdê-la, gera a chave de novo, o que cria um novo par e um novo id de chave.
+
+### O modo é fixo
+
+Qual formato enviou é decidido pela **sintaxe**, não por algo que declare:
+um segredo bearer é o prefixo mais hexadecimal; uma asserção são três segmentos
+base64url.
+
+Uma credencial só pode ser usada no próprio modo. Apresentar um segredo bearer
+para uma chave JWT, ou uma asserção para uma chave bearer, é um `401`. Trocar de modo
+significa criar uma nova credencial — o material secreto é outro.
+
+Tudo depois da autenticação é idêntico para os dois: as mesmas permissões, o mesmo
+vínculo de escopo, os mesmos limites de requisições.
+
+## O que uma credencial pode fazer
+
+### Chaves de conteúdo
+
+| Configuração | Governa |
+| --- | --- |
+| `canRead` | `GET` |
+| `canWrite` | `POST`, `PUT`, `PATCH` |
+| `canDelete` | `DELETE` |
+
+Além disso, **uma chave nunca excede o que o dono poderia fazer na interface**. Toda
+escrita passa pela mesma verificação de acesso do formulário de edição: precisa ser o
+dono do item, ter permissão de escrita nele ou fazer parte da equipa.
+
+Duas outras restrições podem se aplicar:
+
+- **Scope.** Uma chave com escopo `CONTENT` fica presa a um item. Ela responde pelo
+  tipo e id desse item e por nada mais.
+- **IP whitelist.** Requisições de outros endereços são recusadas. Uma lista
+  vazia permite todos os endereços.
+
+### Integrações
+
+Uma integração é vinculada a **exatamente um item de conteúdo** e a um conjunto de
+[scopes](/learn/api/integration#scopes). Uma credencial com escopo de servidor só pode
+mexer em parties daquele servidor; uma com escopo de aplicação, só em parties daquela aplicação.
+
+Uma integração com a lista de scopes **vazia** consegue se autenticar e não ler nada —
+um teste de conectividade útil que não entrega acesso algum.
+
+## Proteção contra replay em escritas
+
+Os endpoints de escrita da integração aceitam dois campos opcionais:
+
+```json
+{ "ts": 1753822800, "nonce": "a1b2c3" }
+```
+
+- **`ts`** — **segundos** Unix, não milissegundos. Deve estar a no máximo cinco minutos do
+  nosso relógio.
+- **`nonce`** — qualquer string, única por requisição. Lembrada durante a
+  janela.
+
+O nonce é opcional para que o relator mais simples possível ainda funcione, mas um
+plugin capaz de gerar um deveria fazê-lo. Um timestamp sem nonce dá ao
+atacante uma janela de replay de cinco minutos; um nonce sem timestamp exigiria
+lembrar todos os nonces para sempre.
+
+<Related>
+- [Limites de requisições](/learn/api/rate-limits)
+- [Erros](/learn/api/errors)
+- [A gerir suas credenciais](/learn/account/credentials)
+</Related>

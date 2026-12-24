@@ -1,0 +1,104 @@
+---
+title: gs-settings
+description: "Instellingen als een begrensd document: gedeclareerde items met typen en bereiken, drie scopes waaronder de paar die een server mag begrenzen maar nooit mag lezen, atomaire gedebouncete schrijfacties, migraties en onbekende sleutels die voor een downgrade bewaard blijven."
+navTitle: gs-settings
+order: 430
+badge: new
+keywords:
+  - "settings"
+  - "options"
+  - "preferences"
+  - "schema"
+  - "scopes"
+  - "fingerprint"
+  - "migration"
+  - "clamp"
+source:
+  - dev02:godot/gs-settings/README.md
+---
+
+`gs-settings` declareert de instellingen van een game één keer, met typen, bereiken en scopes, en slaat ze op via een verwisselbare opslag. Het alternatief, een dictionary van wat iemand toevallig heeft opgeslagen, kan niet worden opgesomd of gevalideerd, en een sleutel met een typfout is niet te onderscheiden van een instelling die nog niemand heeft gekozen.
+
+Vereist `gs-core`.
+
+## Gebruik
+
+```gdscript
+schema.add(GSSettingsDef.number(&"master_volume", 0.8, 0.0, 1.0, &"audio"))
+schema.add(GSSettingsDef.integer(&"fov", 90, 70, 120, &"video")
+    .with_scope(GSSettingsDef.Scope.SERVER_CLAMPED))
+
+var settings := GSSettingsManager.new()
+settings.schema = my_schema
+settings.local_store = GSSettingsStoreFile.new()
+settings.app_namespace = &"my_game"
+settings.shared_namespace = &"tmc_account"      # optional
+add_child(settings)
+settings.setup()
+
+settings.get_float(&"master_volume")
+settings.set_value(&"master_volume", 0.4)       # saved, debounced, atomically
+```
+
+Een scherm somt het schema op, een console vult ertegen aan, een opslag valideert ertegen en een migratie herschrijft ertegen, dus een nieuwe instelling verschijnt in alle vier zonder vier bestanden te bewerken.
+
+`to_config()` geeft een `GSConfig` terug waarvan de eigenschappen de sleutels van het schema zijn, en [gs-ui](/learn/godot/addons/gs-ui) genereert uit elke `GSConfig` een paneel, dus het instellingenscherm is gratis en niets in deze addon noemt een `Control`. `from_config` gaat de andere kant op en leidt een schema af uit een `GSConfig` die een project al heeft.
+
+## Drie scopes
+
+| | |
+| --- | --- |
+| `DEVICE` | Resolutie, audioapparaat, aantal threads. **Nooit** gesynchroniseerd: een gesynchroniseerde resolutie gaat elke keer stuk als een speler van machine wisselt. |
+| `ACCOUNT` | Gevoeligheid, crosshair, ondertitels, taal. Opgeslagen onder `shared_namespace`, dus twee games die dezelfde naam kiezen delen één gevoeligheid. |
+| `SERVER_CLAMPED` | Gezichtsveld, viewmodels, third person. Een server mag deze begrenzen. |
+
+**De nieuwste keuze van een accountinstelling wint, sleutel voor sleutel.** Zowel het eigen document van de game als het gedeelde bevat elke accountsleutel, en elk legt vast wanneer een waarde voor het laatst is gekozen (`stamps` naast `values`, `_stamps` naast de platte waarden in het gedeelde document). Bij het laden wordt de gedeelde waarde genomen als zijn tijdstempel minstens even nieuw is, en bij het opslaan wordt eerst het gedeelde document opnieuw gelezen en hetzelfde gedaan, dus een game die een uur openstaat schrijft geen gevoeligheid terug die een andere game heeft gewijzigd en blijft de oude niet tonen. "Het gedeelde document wint altijd" zou de verloren wijziging alleen één opslag opschuiven, en "de lokale kopie wint" zou betekenen dat een wijziging een game die één keer heeft opgeslagen nooit bereikt. Een reset krijgt een tijdstempel zoals elke andere keuze. Bestanden van vóór de tijdstempels tellen als nooit gekozen, dus de gedeelde waarde wint één keer. De tijdstempels gebruiken de systeemklok, dus twee machines waarvan de klokken verschillen beslissen het onderling.
+
+## Een waarde die niemand koos, volgt zijn standaard
+
+Een document slaat elke waarde op, dus een waarde die gelijk is aan de standaard lijkt een keuze. Daarom legt het document de standaard vast waaronder elke waarde is opgeslagen (een sectie `defaults` naast `values`): een waarde die nog op de toenmalige standaard staat, verhuist één keer naar de nieuwe wanneer een build die wijzigt, en een waarde die afwijkt van de vastgelegde standaard blijft. Een document dat vóór die vastlegging is opgeslagen heeft geen standaarden, dus een instelling geeft aan wat hij vroeger was met `with_previous_defaults([...])` (`previous_defaults` op de `GSSettingsDef`), en een opgeslagen waarde die daaraan gelijk is, verhuist één keer. Een speler die echt de oude standaard koos, verliest die ene keuze: de prijs om alle anderen niet voor altijd op de oude waarde te laten zitten. Verwijder de sectie `defaults` nooit: het is geen instelling en geen onbekende sleutel, en hij wordt bij elke opslag herschreven.
+
+## Een server mag begrenzen, maar nooit lezen
+
+Het gezichtsveld begrenzen is een legitieme competitieregel. Een client vragen zijn toetsbindingen, audioapparaat of schermresolutie te melden, is een **vingerafdruk**: een stabiele identificatie samengesteld uit instellingen, die een nieuw account en elke ban van een moderator overleeft. In deze addon bestaat helemaal geen leesrichting.
+
+Een begrenzing is een grens, geen waarde:
+
+```gdscript
+settings.apply_server_clamps({"fov": 90})
+settings.get_value(&"fov")      # 90 for a player who wanted 110
+settings.chosen_value(&"fov")   # 110, what the screen shows
+```
+
+Wat wordt opgeslagen is de keuze, nooit de limiet. Games die dit fout doen, doen het in dezelfde richting fout, en het symptoom is een instelling die zich bij elke verbinding lijkt te resetten.
+
+## Schrijfacties
+
+Gedebouncet met een paar honderd milliseconden, zodat het slepen van een schuifregelaar één schrijfactie is, en atomair geschreven via een tijdelijk bestand en een hernoeming: een game die bij afsluiten opslaat, verliest de instellingen bij elke crash, en juist bij het afsluiten is die het waarschijnlijkst. Op het web is `user://` een IndexedDB-spiegel, dus elk schrijfpad spoelt die door.
+
+## Accountsynchronisatie
+
+Als [gs-auth](/learn/godot/addons/gs-auth) een ingelogde speler heeft, bewaart een manager die naar een bestand opslaat ook een kopie op diens account, zodat de keuzes meegaan naar een andere machine. Er valt niets aan te roepen. Zet vóór `setup()` `cloud_sync = false` op de manager om het uit te zetten.
+
+- Het bestand blijft de waarheid. Wijzigingen worden een paar seconden na de laatste verzonden. Uitgelogd of offline zijn de instellingen alleen lokaal.
+- `ACCOUNT`-instellingen worden gedeeld door elke game die de speler gebruikt. `SERVER_CLAMPED`-instellingen worden per game bewaard, zoals de speler ze koos en nooit zoals een server ze begrensde. `DEVICE`- en `private`-instellingen verlaten de machine nooit.
+- De nieuwste keuze van elke instelling wint.
+
+Een andere addon kan via de service `gs_account_sync` een eigen sectie synchroniseren: `provide(section, read, adopt)`.
+
+<Callout type="info" title="Onbekende sleutels blijven bewaard, en dat is het downgradepad">
+Een speler die een nieuwere build draait, een daar toegevoegde instelling wijzigt
+en teruggaat, zou die anders stilletjes kwijtraken, en dat elke keer opnieuw. De
+onbekende helft wordt naast de bekende opgeslagen en ongewijzigd teruggeschreven.
+
+Een met de hand bewerkt bestand verliest één regel, niet allemaal: een waarde
+buiten het bereik wordt gecorrigeerd, een onleesbare waarde valt terug op de
+standaard, en de twee worden apart gemeld omdat je een speler iets anders moet
+vertellen.
+</Callout>
+
+<Related>
+- [gs-ui](/learn/godot/addons/gs-ui): tekent het paneel
+- [gs-console](/learn/godot/addons/gs-console): vult aan op basis van het schema
+- [Conventies](/learn/godot/conventions#configuratie-is-gelaagd-overal-hetzelfde): de gelaagdheidsregel
+</Related>

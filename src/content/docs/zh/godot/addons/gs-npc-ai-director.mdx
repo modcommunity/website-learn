@@ -1,0 +1,71 @@
+---
+title: "gs-npc-ai-director"
+description: "数量与节奏：蓄势、维持、消退、放松，由对玩家实际体验的估计而非定时器驱动，沿地图关键路径在玩家前方生成。"
+navTitle: "gs-npc-ai-director"
+order: 340
+badge: new
+keywords:
+  - "director"
+  - "pacing"
+  - "spawning"
+  - "population"
+  - "intensity"
+  - "difficulty"
+  - "critical path"
+source:
+  - dev02:godot/gs-npc-ai-director/README.md
+---
+
+`gs-npc-ai-director` 按“蓄势 / 维持 / 消退 / 放松”循环决定有多少 NPC、在哪里出现。
+
+需要 `gs-core` 和 [gs-npc](/learn/godot/addons/gs-npc)，并刻意不依赖 [gs-npc-ai](/learn/godot/addons/gs-npc-ai)：本插件决定数量和地点，到达后每个 NPC 做什么是大脑的事。
+
+## 用法
+
+```gdscript
+var director := GSNpcDirector.new()
+director.spawner = npcs                               # a GSNpcSpawner
+director.rules = GSNpcDirectorRules.new()
+director.population = [&"zombie", &"zombie", &"zombie", &"brute"]   # 1 brute in 4
+director.spawn_points = nav.points                    # or the map's own list
+director.flow = GSNpcDirectorFlow.new(map.critical_path)
+add_child(director)
+
+# Every simulated tick:
+for player in players:
+    director.report_player(player.id, player.position, player.health / player.max_health)
+
+director.tick(delta)
+```
+
+生命值以**比例**传入，而不是伤害数值：如果要求游戏上报伤害，它就得在每条伤害路径上记得这么做，而漏掉的那条恰恰最要紧。
+
+## 为什么不是生成定时器
+
+定时器无论玩家赢还是输都给同样的对局。本插件由玩家的体验驱动（受到的伤害、近处的敌人、无喘息的时间），因此陷入苦战的队伍得到恢复的片刻，轻松的队伍有事可做。节奏调节不需要难度设置就能做到。
+
+其上还有三层可选功能（API 3，`GSNpcDirectorRules` 中默认全部关闭）：逐玩家的水平估计（`skill_enabled`，用 `skill_multiplier(id)` 读取，由 `report_death`、`report_revive`、`report_kill` 提供数据）；难度旋钮或预设（`difficulty_enabled`；`easy`、`normal`、`hard`、`nightmare`），游戏将其 `enemy_accuracy_multiplier()` 和 `enemy_damage_multiplier()` 应用到自己的敌人上；以及特殊种类的冷却预算（`specials_enabled`）。director 不认识任何战斗插件，只发布数值。
+
+<Callout type="warning" title="放松同时需要时间和距离">
+只看时间，停下来为一扇门争论的队伍也会按时遭到攻击。只看距离，冲刺中的队伍每隔几秒就被攻击。距离取**走得最少**的玩家，因为一个人在前面侦察并没有让队伍前进。
+</Callout>
+
+## 坚守战的时间表
+
+压力循环是给*移动中*的队伍控节奏的；它的放松要等距离，而守住一处的队伍永远走不出距离。`GSNpcDirectorWaves`（API 2）是另一半：固定时间表，服务器所有者在三种风格中选择：
+
+| 风格 | 形态 |
+| --- | --- |
+| `ROUNDS` | 安静、第 1 波、安静、第 2 波，以此类推。每波是一定数量的敌人，击杀清场，且比上一波大。 |
+| `CYCLE` | 白天、第 1 夜、白天、第 2 夜。一夜是一段要活下来而非清场的时间；`daylight()` 给天空提供渐变值。 |
+| `CLOCK` | 单一时段，越来越难；0 秒表示持续到无人存活。 |
+
+它不生成任何东西，也不拥有任何东西。游戏调用 `begin(players)` 和 `tick(delta, alive, players)`，用 `take(room)` 询问本波现在生成多少，用 `give_back(n)` 退回被拒绝的生成，读取 `strength()` 了解当前时段强度。一波按 `release_rate()` 分批释放，速率随波次上升，所以第 1 波稀稀落落，第 10 波如潮水般涌来，而不是一帧内在一扇门口出现一百个。信号有 `stage_changed(stage, index)`、`finished()`，以及在波次集合（API 4，`waves` 配置）解析每一波时的 `wave_started(spec)`。
+
+ROUNDS 波在全部释放且无一存活时结束。两道保险防止卡在箱子后的一个敌人让喘息永远不来：最后一次释放后 `overtime_seconds` 结束；若剩余不超过 `straggler_count`（3），则在 `straggler_seconds`（30）后提前结束。阶段切换通过 `overtime` 告知；残敌如何处理由游戏决定。
+
+<Related>
+- [gs-npc](/learn/godot/addons/gs-npc) — 它驱动的生成器
+- [gs-npc-ai](/learn/godot/addons/gs-npc-ai) — 每个 NPC 到达后的行为
+- [gs-map](/learn/godot/addons/gs-map) — 关键路径的来源
+</Related>

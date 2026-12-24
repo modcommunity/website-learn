@@ -1,0 +1,129 @@
+---
+title: gs-menu
+description: "Het Escape-menu als data — een zijbalk met pagina’s over gs-settings-waarden zonder knop Toepassen, standaardinstellingen die elke game deelt, een toetsentabel, een helpscherm, thema’s, een HUD-indelingseditor, een verbindingsoverlay en het scorebord op Tab."
+navTitle: gs-menu
+order: 432
+badge: new
+keywords:
+  - "menu"
+  - "escape menu"
+  - "pause menu"
+  - "settings screen"
+  - "key bindings"
+  - "rebind"
+  - "scoreboard"
+  - "tab"
+  - "theme"
+  - "help"
+  - "net_stat"
+source:
+  - dev02:godot/gs-menu/README.md
+  - dev02:godot/gs-menu/CLAUDE.md
+---
+**Wat het is.** Het menu dat elke GameSpice-game met Escape opent: een zijbalk met pagina’s (Algemeen, Video, Audio, Besturing, Geavanceerd, plus wat je game toevoegt), een knop Hervatten, Help en Verlaten. Elke schakelaar, schuifregelaar en keuzelijst is een weergave van een [gs-settings](/learn/godot/addons/gs-settings)-waarde, dus hij toont wat is opgeslagen en schrijft het terug bij een wijziging. Er is geen knop Toepassen, en een waarde die in de console is gewijzigd, verschijnt de volgende keer dat het menu opengaat.
+
+**Wanneer je het gebruikt.** Je wilt dat je game instellingen, herindeelbare toetsen, een helpscherm en een scorebord heeft die eruitzien en zich gedragen als in elke andere GameSpice-game, zonder ze te kopiëren. Het is uit de menu’s van één game gehaald zodat ze er allemaal één konden delen. Heb je alleen een instellingenpaneel nodig dat uit een configuratie wordt gegenereerd, dan is [gs-ui](/learn/godot/addons/gs-ui) kleiner.
+
+Vereist `gs-core`, [gs-ui](/learn/godot/addons/gs-ui) en [gs-settings](/learn/godot/addons/gs-settings). Als je het project van de addon opent, draait er een kleine demowereld met het menu erop: Escape, H, P en M werken allemaal.
+
+## Wat je krijgt
+
+- **Standaardinstellingen**: volumes, venstermodus, V-Sync, framerate-limiet, renderschaal, gezichtsveld, effectkwaliteit, gevoeligheid, muis omkeren, camerashake, schermflitsen, thema, HUD-grootte, een framerate-teller en het chatvak. Ze worden eenmaal gedeclareerd met vaste sleutels en scopes, dus een game die naar dit menu overstapt, behoudt de keuzes van elke speler.
+- **Een applier** (`GSMenuApplier`) die elke instelling doorzet naar wat ze aanstuurt (de engine, de audiobussen, een camera, een sampler), eenmaal bij het laden en opnieuw bij elke wijziging.
+- **Toetsen**: `GSMenuBindings` is één tabel met acties. Ze declareert per toets een instelling, zet ze in de InputMap, tekent per rij een knop op de pagina Besturing en toont ze op het helpscherm. Een al gebruikte toets toewijzen wisselt de twee om, en Escape kan nooit worden toegewezen. Een tweede toets voor één actie is een extra rij (`add_extra`), nooit een tweede `add`, want die zou de rij vervangen. Het muiswiel is `add_wheel_jump()` in een game waarin niets te wisselen valt en `add_wheel_weapons(prev, next)` in een game met wapens; `add_movement()` bevat geen van beide.
+- **Help** op H: het doel en de modi van je game, elke toets zoals die nu is toegewezen, de chatcommando’s van de server en, in een browser, wat de browser met Ctrl+W en dergelijke doet.
+- **Thema’s**: er worden er zeven meegeleverd (Midnight, Ember, Violet, Classic, Arcade, Paper, High contrast); een thema is een palet voor de menu’s en de HUD en kan als JSON geschreven worden. De HUD van Midnight is donker en is de standaard; Arcade is de lichte. De HUD van een game volgt het thema als je `menu.follow_hud(root, accent)` aanroept waar ze wordt gebouwd: het menu herstijlt die root meteen en bij elke wijziging, behoudt je accentkleur in elk thema en past de instelling `hud_scale` van de speler toe (0,7 tot 1,4). Roep het in een geleverde game via `has_method` aan, want een oudere shell heeft het niet.
+- **Een keuzemenu** (een genummerde lijst, zeven per pagina), een **HUD-indelingseditor** (sleep onderdelen, opgeslagen als fracties van het scherm) en **net_stat**, een verbindingsoverlay met framerate, ping, jitter, verlies en bandbreedte. De niveaus lopen van cijfers tot een grafiek van aankomsten per kanaal en, op het hoogste niveau, vertrekken, werkelijke frametijden opgesplitst per onderdeel, rendertellers, haperingen en de eigen frame- en voorspellingskosten van de server.
+- **Serverregels**: zolang je verbonden bent, kan een server rijen verbergen, de thema’s beperken en instellingen zoals het gezichtsveld begrenzen. Hij kan nooit de opgeslagen waarde van een speler wijzigen of lezen, en bij vertrek wordt alles teruggezet.
+- **Onthouden uitrustingen**: wat een speler in het uitrustingsmenu koos, blijft op zijn machine en volgt zijn account wanneer [gs-settings](/learn/godot/addons/gs-settings#accountsynchronisatie) synchroniseert.
+- **Het scorebord**: houd Tab ingedrukt voor de naam, map en plaatsen van de server, de teams naast elkaar en een rij per speler (naam, score, tijd, ping) plus de kolommen die je game toevoegt. Het neemt nooit de muis over en houdt je niet tegen bij het bewegen.
+
+## Minimaal voorbeeld
+
+```gdscript
+# The keys your game reads.
+var keys := GSMenuBindings.new()
+keys.add_movement()                                       # WASD, Space, Ctrl
+keys.add(&"mygame_flashlight", &"bind_flashlight", "Flashlight", "F", "View")
+keys.add_help()                                           # H opens help; rebindable like any key
+
+# The settings: the stock ones, your own, and your config over both.
+var config := GSMenuConfig.new()
+config.load_layered("res://menu.json")
+var schema := GSSettingsSchema.new()
+GSMenuStock.declare(schema)
+schema.add(GSSettingsDef.boolean(&"show_speed", true, &"hud"))
+keys.add_to_schema(schema)
+config.apply_to_schema(schema)
+
+var settings := GSMenuStock.manager(schema, "user://my_game_settings", &"my_game")
+add_child(settings)
+settings.setup()
+
+# What applies them.
+var applier := GSMenuApplier.new()
+applier.settings = settings
+applier.bindings = keys
+add_child(applier)
+applier.bind_camera(camera)          # field of view
+applier.on(&"show_speed", func(on, _why): hud.speed.visible = on)
+applier.setup()
+
+# The menu.
+var menu := GSMenu.new()
+menu.settings = settings
+menu.bindings = keys
+menu.config = config
+add_child(menu)
+menu.setup()
+menu.help.about = "First to twenty frags wins."
+menu.leave_on_its_own = true                              # Leave disconnects, or quits a solo game
+
+menu.overlays_changed.connect(func(open): sampler.suspended = open)   # stop game input while it is open
+```
+
+`applier.bind_audio(audio)` en `applier.bind_look(sampler.tunables)` doen hetzelfde voor volumes en muisgevoeligheid.
+
+## Je eigen pagina toevoegen
+
+```gdscript
+var page := GSMenuPage.make(&"gameplay", "Gameplay", "Your view and the HUD.")
+page.section("HUD").add(GSMenuRow.toggle(&"show_speed", "Speed", "Under the clock."))
+page.section("View").add(GSMenuRow.live_toggle("Flashlight", "",
+    func(): return light.on, func(on): light.on = on))
+menu.add_page(page, &"video")       # before Video
+```
+
+Een rij is een van `toggle`, `slider`, `select` (boven een instelling), `live_toggle`, `live_select`, `live_slider` (boven toestand van je game, die niet wordt opgeslagen), `button`, `note` en `custom` (elke Control die je bouwt). Een instellingsrij haalt bereik en opties uit de instelling. Een rij voor een instelling die je schema niet heeft, wordt niet getekend; zo passen de standaardpagina’s bij een game die maar een paar standaardinstellingen heeft gedeclareerd. Alles op een standaardpagina kan worden verplaatst, herschreven of verborgen met `menu.page(&"general").take_row(...)` en `menu.find_row(...)`.
+
+## Configuratie zonder code
+
+`GSMenuConfig` is gelaagd zoals elke GameSpice-configuratie (standaardwaarden uit de inspector, dan een JSON-bestand, dan de omgeving, dan de opdrachtregel), zodat een ontwikkelaar vanuit een bestand het menu kan branden, rijen verbergen, thema’s beperken of de standaardwaarde en het bereik van een instelling wijzigen:
+
+```json
+{
+  "brand_mark": "air", "brand_name": "drift",
+  "theme": "ember", "themes_allowed": ["ember", "paper", "contrast"],
+  "rows_hidden": ["render_scale"],
+  "settings": { "field_of_view": {"default": 90, "min": 75, "max": 120} }
+}
+```
+
+Een gewijzigde standaardwaarde bereikt een speler die de game nooit heeft gestart; een speler die al een waarde heeft, houdt die. De README van de addon noemt elke sleutel.
+
+## Het scorebord en de server
+
+Het bord wordt vastgehouden op de actie die je noemt (`menu.scoreboard_action`, in je toetsentabel aan Tab gebonden). Online stuurt [gs-server](/learn/godot/addons/gs-server) de spelerslijst alleen zolang een speler het bord vasthoudt, en je server voegt eigen kolommen en teams toe via `server.scoreboard_fields` en `server.scoreboard_extra`. Offline stel je `menu.scoreboard.source` in op een functie die dezelfde dictionary teruggeeft. Een server geeft het menu wat hij toestaat met `menu.apply_server_rules({...})` en neemt het terug met `menu.release_server_rules()`.
+
+`menu.toast(...)` toont een korte regel, en `menu.toast_top` bepaalt hoeveel pixels onder de bovenrand die staat, zodat een game waarvan de HUD daar een strook tekent (scores, een klok) haar eronder kan zetten.
+
+<Callout type="info" title="Een game met een eigen Escape">
+Een garage of een lobby zet `menu.open_on_escape = false` en opent het menu op een andere manier; Escape sluit het nog steeds. In een browser, waar Escape de muis loslaat, gaat het menu toch open en wordt een Escape die direct daarna binnenkomt genegeerd, zodat het niet meteen dichtklapt.
+</Callout>
+
+<Related>
+- [gs-settings](/learn/godot/addons/gs-settings) — de waarden waarvan elke rij een weergave is
+- [gs-ui](/learn/godot/addons/gs-ui) — schermen en de HUD waarop het menu tekent
+- [gs-server](/learn/godot/addons/gs-server) — de spelerslijst die het scorebord toont
+- [Referentiegames](/learn/godot/games) — elke game gebruikt het
+</Related>

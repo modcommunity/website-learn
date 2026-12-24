@@ -1,0 +1,116 @@
+---
+title: "Errores"
+description: "Los envoltorios de respuesta, cada código de estado y su significado, y por qué algunos fallos son deliberadamente vagos."
+order: 20
+keywords:
+  - "400"
+  - "401"
+  - "403"
+  - "404"
+  - "409"
+  - "429"
+  - "500"
+  - "status code"
+  - "error code"
+  - "envelope"
+source:
+  - docs/api/public-content-api.md
+  - docs/api/integration-api.md
+---
+
+## Forma de la respuesta
+
+El éxito envuelve el contenido en `data`:
+
+```json
+{ "data": { "id": 42, "name": "My Asset" } }
+```
+
+Los endpoints de lista añaden `pagination`:
+
+```json
+{
+  "data": [ ],
+  "pagination": { "page": 1, "limit": 25, "total": 130, "totalPages": 6 }
+}
+```
+
+Los errores devuelven un mensaje, además de `issues` cuando falla la validación e `index` cuando la culpa es de un elemento de una petición masiva:
+
+```json
+{
+  "error": "Validation failed.",
+  "index": 1,
+  "issues": { "fieldErrors": { "name": ["Required"] } }
+}
+```
+
+La [API de app](/learn/api/app) usa otro envoltorio (`{ ok, data }` y `{ ok: false, code, message }`), porque un cliente instalado decide según un `code` estable en lugar de interpretar texto.
+
+## Códigos de estado
+
+| Estado | Significado |
+| --- | --- |
+| `200` | OK |
+| `201` | Creado |
+| `202` | A la espera de una persona: solo el sondeo de dispositivo de la app |
+| `400` | JSON incorrecto, validación fallida, un id que no se resuelve o una marca de tiempo fuera de la ventana |
+| `401` | Credencial ausente, desconocida, revocada o caducada |
+| `403` | La credencial no tiene el permiso o el scope, o no puedes tocar ese elemento |
+| `404` | Tipo o relación desconocidos, o el elemento no es visible para ti |
+| `405` | Método no permitido |
+| `409` | Conflicto: en los grupos, «ya ha terminado» |
+| `413` | La subida supera el límite de tamaño |
+| `429` | Límite de peticiones alcanzado. Consulta `retry-after` |
+| `500` | Culpa nuestra. Nunca incluye detalles internos |
+| `503` | Subidas no disponibles (almacenamiento de objetos sin configurar) |
+
+## Códigos de error de lectura anónima
+
+La superficie de contenido sin autenticar incluye un `code` legible por máquina junto a la frase para personas, más una indicación de dónde crear una clave:
+
+```json
+{
+  "error": "Rate limit exceeded for unauthenticated requests. Try again in 42s, or use an API key for a much larger quota.",
+  "code": "rate_limited",
+  "apiKeys": "/dashboard/api-keys"
+}
+```
+
+| `code` | Estado | Significa |
+| --- | :-: | --- |
+| `auth_required` | 401 | Este tipo, o toda esta superficie, necesita una clave |
+| `unknown_type` | 404 | No existe ese tipo de contenido |
+| `not_found` | 404 | No existe ese elemento, **o** no es legible públicamente |
+| `api_disabled` | 403 | El elemento existe y es público en el sitio, pero su equipo desactivó el acceso a la API sin clave |
+| `rate_limited` | 429 | Presupuesto agotado. Consulta `retry-after` |
+| `invalid_app` | 400 | Solo el listado de servidores: `appId` no es un entero positivo, o `app` no es un slug de URL de app |
+| `unknown_app` | 404 | Solo el listado de servidores: no existe ese juego o está oculto |
+| `internal` | 500 | Culpa nuestra. No incluye detalles |
+
+<Callout type="info" title="Dos de ellos tienen esa forma a propósito">
+`not_found` cubre tanto «no existe ese elemento» como «no puedes leerlo», y ambos son **indistinguibles a propósito**: de lo contrario, el endpoint permitiría enumerar trabajo no publicado.
+
+`api_disabled` se dice claramente en lugar de responder 404, porque confirmar una página que cualquiera puede abrir no filtra nada, y un 404 te mandaría a buscar un fallo en tu propio código.
+</Callout>
+
+## Los elementos ocultos se comportan como si no existieran
+
+Un elemento oculto es un borrador o está retenido por moderación. Salvo que sea tuyo o seas del staff, leerlo por id devuelve `404`, **no** `403`, que seguiría confirmando que el id es real. Lo mismo se aplica a sus relaciones.
+
+## Los fallos de integración son deliberadamente vagos
+
+Los fallos de autenticación y autorización en la API de integración devuelven todos el mismo `Unauthorized.`, tanto si el token era desconocido, estaba revocado, fuera de scope o bloqueado por la lista de IP permitidas. Distinguirlos permitiría a alguien con una credencial robada averiguar qué puede hacer.
+
+El motivo concreto **sí** queda registrado, en el registro de peticiones del propietario de la credencial, en **Dashboard → Integrations → request log**. Si rechazan a tu plugin y no sabes por qué, la respuesta está en ese registro.
+
+Los errores de validación son la excepción y se devuelven completos, porque te ayudan y no revelan nada.
+
+## La propiedad nunca se toma del cuerpo
+
+La columna del propietario se rellena a partir del usuario de la credencial. Los esquemas son **estrictos**, así que enviar `ownerId` (o escribir mal cualquier campo) da un `400` en lugar de no hacer nada en silencio.
+
+<Related>
+- [Autenticación](/learn/api/authentication)
+- [Límites de peticiones](/learn/api/rate-limits)
+</Related>

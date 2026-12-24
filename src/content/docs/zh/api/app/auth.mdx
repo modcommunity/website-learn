@@ -1,0 +1,168 @@
+---
+title: 应用身份验证
+description: 设备流程（没有凭据的客户端如何通过询问真人来获得令牌），以及 PKCE、轮换和撤销。
+order: 10
+source:
+  - src/app/api/app/v1/auth
+  - src/types/app-api/contract.ts
+---
+
+应用使用**设备流程**登录：它开启一次登录，向用户展示一个代码，然后不断轮询，直到用户在浏览器中批准。
+
+## 1. 开启登录
+
+<Endpoint method="POST" path="/api/app/v1/auth/device">
+必然无需身份验证：此时应用还没有任何凭据。
+</Endpoint>
+
+```json
+{
+  "client": { "name": "GameSpice", "platform": "windows", "version": "1.4.0" },
+  "codeChallenge": "<PKCE S256 challenge, base64url>"
+}
+```
+
+```json
+{
+  "deviceCode": "…",
+  "userCode": "…",
+  "verificationUri": "https://moddingcommunity.com/login/device",
+  "verificationUriComplete": "https://moddingcommunity.com/login/device?code=…",
+  "expiresIn": 600,
+  "interval": 5
+}
+```
+
+客户端信息是**自行上报且不可信的**：它只是批准页面上的一个标签，仅此而已。`codeChallenge` 为 43 到 128 个字符。`expiresIn` 以秒为单位，`interval` 是应用应当遵守的轮询间隔。
+
+应用实际打开的是 `verificationUriComplete`；当需要手动输入代码时，用户访问的是 `verificationUri`。
+
+约束这个端点的是它的速率限制（每分钟 10 次，因为这是大门，所以**持久**计数）和授权本身 10 分钟的有效期：大量的发起只会产生大量会自行过期、且没人能批准的记录。
+
+## 2. 轮询
+
+<Endpoint method="POST" path="/api/app/v1/auth/token">
+在批准后的第一次调用时返回凭据对，且只返回一次。
+</Endpoint>
+
+```json
+{ "deviceCode": "…", "codeVerifier": "<PKCE verifier>" }
+```
+
+其他任何结果都是一个错误信封，应用根据其中的 `code` 分支处理：
+
+| `code` | 状态码 | 含义 |
+| --- | :-: | --- |
+| `authorization_pending` | **202** | 等待真人操作。不是失败 |
+| `slow_down` | **202** | 轮询过快 |
+| `access_denied` | 400 | 设备未获批准 |
+| `expired_token` | 400 | 本次尝试已过期。请重新开始 |
+
+`expired_token` 有意作为**多种**不同情况的应答：未知或已过期的设备代码、已被认领的授权、对同一授权轮询次数过多，以及错误的 PKCE verifier。verifier 错误绝不是用户的失误（verifier 从不离开生成它的应用），因此它意味着别人持有了设备代码，授权会被删除，而不是留着让人猜。`deviceCode` 为 8 到 128 个字符，`codeVerifier` 为 43 到 128 个字符。在认领授权的竞争中落败的轮询会收到 `slow_down`。
+
+<Callout type="info" title="pending 和 slow-down 是 202，而不是 4xx">
+等待真人操作并不是客户端错误。把它们命名为代码，应用就不必根据状态码去猜测。
+</Callout>
+
+成功时：
+
+```json
+{
+  "accessToken": "…",
+  "refreshToken": "…",
+  "expiresIn": 3600,
+  "user": { "id": "…", "name": "…", "username": "…", "avatar": "…", "role": "…" }
+}
+```
+
+### 让轮询保持安全的两条规则
+
+<Params>
+  <Param name="授权以原子方式消费">
+    兑换是一次从 *approved* 到 *claimed* 的条件更新；只有真正改动了记录的那次更新才会签发令牌。因此两个并发的轮询不可能同时成功。这并非理论上的竞争，因为应用既按定时器轮询，**也**会在被深层链接唤醒时轮询。
+  </Param>
+  <Param name="在签发任何东西之前先检查 PKCE">
+    单独的设备代码毫无用处，从屏幕上看到或从日志中捞到的代码什么也换不到。
+  </Param>
+</Params>
+
+## 3. 刷新
+
+<Endpoint method="POST" path="/api/app/v1/auth/refresh">
+轮换凭据对。
+</Endpoint>
+
+从 bearer 的意义上说无需身份验证：**刷新令牌就是凭据**，如果同时要求一个有效的访问令牌，那么在刷新唯一存在意义的场景下反而无法刷新。限制为每分钟 30 次，持久计数。
+
+```json
+{ "refreshToken": "…" }
+```
+
+应答的结构与轮询成功时相同：`accessToken`、`refreshToken`、`expiresIn` 和 `user`。旧的刷新令牌在轮换时作废。失败均为 `401`：未知、过期或已撤销的令牌（以及账户已不存在）返回 `invalid_grant`，已作废的令牌再次出现返回 `token_reuse`。该路由接受跨源调用，因为游戏会话要从它自己的源轮换自己的凭据对。
+
+<Callout type="warning" title="重复使用会让所有设备退出登录">
+已作废的刷新令牌再次出现时会用专门的代码报告，因为它有明确的含义：整条令牌谱系被撤销，所有设备都退出登录。应用会把它显示为安全提示，而不是笼统的“请登录”。
+</Callout>
+
+## 4. 撤销
+
+<Endpoint method="POST" path="/api/app/v1/auth/revoke" auth="Token">
+让此设备退出登录。
+</Endpoint>
+
+撤销的是**整条谱系**，而不仅是出示的这一对，因此退出登录是彻底的：应用钥匙串中仍保存的刷新令牌无法在用户要求结束会话后让它复活。请求体会被忽略（发送 `{}`），应答为 `{ "revoked": true }`，限制为每分钟 20 次。
+
+游戏会话也可以调用它：撤销的谱系是调用方出示的那条，所以清理自身的加载器只会结束自己的会话，绝不会让会员在其设备上退出登录。
+
+## 网页播放器交接
+
+<Endpoint method="POST" path="/api/app/v1/auth/handoff">
+把网页播放器的交接代码换成游戏会话。从 bearer 的意义上说无需身份验证：**代码就是凭据。**
+</Endpoint>
+
+这个端点终结了“在 canvas 里面再登录一次”。已经登录网站的会员按下 Play，启动描述符携带一个一次性代码，游戏的加载器把它提交到这里，为即将入座的玩家取得凭据。
+
+```json
+{ "code": "…", "client": { "name": "…", "platform": "web", "version": "1" } }
+```
+
+`client` 是可选且不可信的，只是会员设备列表中的标签；默认为 `web` 平台上的 "Web game player"。应答是轮询成功的结构再加上 `appId` 和 `serverId`，原样回传，让从同一个包提供多个游戏的加载器可以核对自己拿到的就是所请求的。未知、过期、已使用或账户已不存在的代码一律返回 `400 invalid_grant`，因此无法用这个路由来试探某个代码是否曾经有效。该路由接受跨源调用，因为游戏运行在它自己的源上。
+
+约束它的是代码本身的性质：一次使用、六十秒、一位会员、一个应用。此外还有持久的速率限制，因为它会签发凭据，缓存故障不应让它变得不受限制。
+
+<Callout type="warning" title="它签发的有意不是设备令牌">
+兑换者是应用运营者上传、运行在我们源上的加载器，也就是我们没有审查过的代码。所以这里返回的是一个**游戏**凭据，绑定到签发该代码的应用，**除非路由明确选择接受，否则一律拒绝**。
+
+会员的安装、订阅、评价和个人资料都在这条线的另一侧。游戏令牌能做的是知道谁在玩、读取该玩家自己的虚拟形象（不能发布），以及提交他们的[统计数据](/learn/api/integration/stats#玩家自报数值)。
+</Callout>
+
+一个游戏会话绑定到一个应用，因此请求体中与之不符的 `app` 会被**拒绝，而不是照办**。
+
+## 身份
+
+<Endpoint method="GET" path="/api/app/v1/me" auth="Token">
+身份信息以及需要同步的设置。游戏会话可以调用此端点；加载器就是这样得知谁在玩的。
+</Endpoint>
+
+```json
+{ "user": { "id": "…", "name": "…", "username": "…", "avatar": "…", "role": "…" }, "settings": { }, "serverTime": 1790000000 }
+```
+
+`serverTime` 是服务器时钟（整秒），应用可以据此发现时间严重偏差的设备。限制为每分钟 120 次。
+
+<Endpoint method="PATCH" path="/api/app/v1/me" auth="Token">
+写入同步的设置。
+</Endpoint>
+
+请求体是 `settings` 对象的部分内容，因此两台设备修改不同的开关不会互相覆盖，应答是完整的设置对象。游戏会话会被拒绝。限制为每分钟 30 次，持久计数。
+
+`settings` 包含 `timezone` 和 `locale`（短字符串）、`emailNotifications` 和 `pushNotifications`，以及每个通知主题各一个布尔值：`notifySystem`、`notifyComments`、`notifyReviews`、`notifyReleases`、`notifyMentions`、`notifyModeration`、`notifyCredits`、`notifyFriends`、`notifyFollowers`、`notifyMessages`、`notifyStatus`、`notifyParties` 和 `notifyGroups`。
+
+应用每次启动都会调用它。**过期的访问令牌也是这样被发现的**：这里的 `token_expired` 会触发一次刷新并重试，然后才向用户显示已退出状态。
+
+它携带的设置有意只是账户设置的子集：只在浏览器中有意义、或应用没有对应界面的设置，会变成应用仍要负责正确回传的无用字段。其中的一切都是简单的布尔值或短字符串，因此更新就是恰好这种结构的部分对象。
+
+<Related>
+- [密钥与集成](/learn/account/credentials)
+- [安全与会话](/learn/account/security)
+</Related>

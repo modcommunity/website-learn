@@ -1,0 +1,114 @@
+---
+title: "gs-loadout"
+description: "玩家带入对局的内容：一份有界的 id 文档，专用服务器无需加载任何内容即可按模式和权限校验——外加确定性的世界拾取物。"
+navTitle: "gs-loadout"
+order: 260
+keywords:
+  - "loadout"
+  - "inventory"
+  - "items"
+  - "slots"
+  - "classes"
+  - "entitlements"
+  - "unlocks"
+  - "pickups"
+  - "budget"
+source:
+  - dev02:godot/gs-loadout/README.md
+  - dev02:godot/gs-loadout/CLAUDE.md
+  - dev02:godot/gs-loadout/docs/design.md
+---
+
+配装是从槽位 id 到物品 id 的映射。仅此而已——没有场景、网格或武器资源。服务器从不可信的客户端收到它，对照 `GSLoadoutSchema` 和 `GSLoadoutEntitlements` 检查后交给游戏，**而这台机器上可能没有安装任何内容**。
+
+需要 `gs-core`。
+
+```gdscript
+var res := await loadouts.active_for(user_key)
+for entry in loadouts.resolve(res.value):
+    arsenal.give(weapon_for(entry["item"]), entry["arsenal_slot"])
+
+var published := await loadouts.publish(user_key, submitted)
+if not published.ok:
+    GSLog.warn("game", "loadout refused: %s" % published.error)
+```
+
+与 [`gs-user-avatar`](/learn/godot/addons/gs-user-avatar) 做出的取舍相同，理由也相同。
+
+## 它针对的两种故障模式
+
+**人人拥有一切。** `GSLoadoutEntitlements` 初始为空，`entitlement_source` 初始未设置，所以未接线的服务器只允许标记为 `free` 的物品。这很显眼，一分钟就能修好。另一种默认——授予一切——则悄无声息，结果是一款所有解锁都免费的游戏。
+
+**模式变更会把玩家拒之门外。** 下架物品或新增必填槽位会使所有已保存配装失效。`conform` 在从存储**读出**时修复，因此一个月没登录的玩家会得到略有不同的枪，而不是报错。`validate` 在从客户端**进入**时拒绝，因为能让服务器一路修到合法配装的客户端，可以把任何东西放到任何地方。
+
+## 游戏的接入点
+
+<Params>
+  <Param name="GSItem">
+    玩家可带的一件东西：种类、槽位、标签、花费、重量、权限。
+  </Param>
+  <Param name="GSItemCatalogue + resolver" type="Callable">
+    按 id 列出的全部物品，外加把物品变成资源的**可选客户端**解析器。服务器从不调用它。下发的物品带有 `content_id`，`ensure_content()` 通过 `GSContent` 获取目录物品所在的包——由**客户端**调用，因为判断可否的服务器只需要 id，加入流程中的下载决定不了任何它本来无法决定的事。
+  </Param>
+  <Param name="GSLoadoutSlot">
+    一个位置以及能放入的东西：种类、必需标签、禁止标签。
+  </Param>
+  <Param name="GSLoadoutSchema">
+    槽位、目录以及点数和重量预算——把一种游戏模式的装备规则放进一个资源。
+  </Param>
+  <Param name="GSLoadoutEntitlements + GSLoadoutManager.entitlement_source">
+    单个玩家可以携带什么，以及它从何而来。
+  </Param>
+  <Param name="GSLoadoutStore 子类">
+    `_fetch`、`_store`、`_remove`、`_open`、`_close`、`_writable`、`_store_name`。内置内存和本地 JSON 实现。
+  </Param>
+  <Param name="GSLoadoutValidator">
+    `validate` 用于信任边界，`conform` 用于从存储读出。
+  </Param>
+  <Param name="GSPickup / GSPickupField">
+    地上的东西。`wants_fn` 和 `tags_fn` 决定谁能拿什么。
+  </Param>
+  <Param name="信号">
+    `loadouts_changed`, `loadout_refused`, `loadout_conformed`, `rules_changed`, `taken`, `collected`, `respawned`.
+  </Param>
+</Params>
+
+## 服务器所有者的规则（API 2）
+
+模式是游戏的设计，权限是单个玩家解锁的内容；两者在游戏发布时就已固定。某台*服务器*所有者今晚的决定是第三样东西，由 `GSLoadoutRules` 保存，因此改动 cvar 不会重建模式，也不会重新适配所有已保存配装。把它交给 `manager.rules`（或发出 `rules_changed` 的 `set_rules()`）：
+
+```gdscript
+# Snipers only: the primary is any scoped weapon, everything else as usual.
+manager.rules = GSLoadoutRules.parse(true, "primary=tag:scoped", "").value
+```
+
+文本是三个 cvar 的语法，`GSLoadoutCommand` 会替你注册：
+
+```
+mp_loadout_allow "primary=rifle,carbine secondary=pistol"   # items by id
+mp_loadout_allow "*=-tag:explosive"                         # a leading - forbids; * is every slot
+mp_loadout_fixed "primary=marksman thrown=none"             # the server fills these; none keeps a slot empty
+mp_loadout_menu 0                                           # nobody chooses: defaults and fixed only
+```
+
+条目以空白分隔，绝不使用分号，因为服务器控制台会按分号拆行。`parse` 失败时指出读不懂的条目，调用方保留原有规则：打错字不能解锁一切。cvar 在控制台也拒绝这类值，而不是保留它并让之后每次改动都失败。
+
+规则在从 `active_for` 读出时以副本应用，在 `publish` 中拒绝，并作为 `GSLoadoutValidator.validate` / `conform` 的可选参数 `rules` 传入。配装界面列出的是 `manager.offer_for(user_key)`：按槽位给出该玩家在今晚规则下可做的选择，仅含 id、名称和数字（专用服务器可能没有美术资源）。
+
+`GSLoadoutCommand` 是 B 菜单的服务器端。客户端发送 `/loadout`，服务器回以携带该选项的 `loadout_menu` 通知，选择后发送 `/loadout primary=rifle secondary=pistol`，它会经过 `publish`，所以敌意客户端手打这行也只能得到界面本来允许的内容。它不指名任何 gs-server 类：宿主只需提供 `add_command` 和 `add_cvar`。自己发放武器的模式（枪王模式、武器池）设置 `closed_fn`，使选项说明菜单已关闭，并用同样措辞拒绝选择，而不触及所有者的规则。
+
+配装的 `digest()` 是两个进程必须一致的指纹，因此 `filled_slots()`、权限的 `to_list()` 和目录的 `ids()` 按文本顺序输出。对 StringName 做 `Array.sort()` 是按各自驻留位置排序的，而不同进程之间位置不同。
+
+## 拾取物不是 `Area3D`
+
+重生计时数的是**tick**而不是秒，可达性是距离判断而非物理重叠。两者都因为客户端要预测拾取、服务器会重新执行：区域回调在物理服务器处理到它的那一帧触发，两台机器上并非同一帧。
+
+<Callout type="warning" title="发布默认追加，除非替换">
+没有任何存档的玩家会拿到一份合成的默认配装。如果发布是添加*第二份*而不是替换它，那么在上限为一的模式下，他唯一会做的那次发布就会被拒绝。
+</Callout>
+
+<Related>
+- [`gs-weapon`](/learn/godot/addons/gs-weapon) — 大多数配装物品最终变成的东西；其 `GSWeaponLoadoutBridge` 把配装交给武器库
+- [`gs-user-avatar`](/learn/godot/addons/gs-user-avatar)
+- [`gs-match`](/learn/godot/addons/gs-match)
+</Related>

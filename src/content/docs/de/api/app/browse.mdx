@@ -1,0 +1,117 @@
+---
+title: "Durchstöbern"
+description: "Eine Zeilenform für jede Inhaltsart, der vollständige Filtersatz, Cursor-Paginierung und die Facetten, die ein Filterpanel befüllen."
+order: 20
+source:
+  - src/types/app-api/contract.ts
+---
+
+<Endpoint method="GET" path="/api/app/v1/browse" auth="Optional">
+Durchstöbere jede Inhaltsart. Eine Antwortform, egal welche Art.
+</Endpoint>
+
+Ein Token ist optional: Eine abgemeldete App durchstöbert dieselben öffentlichen Zeilen, und das Token dient dazu, das Limit zu zählen (300 pro Minute, bemessen für eine geteilte Adresse) und `mine` aufzulösen. `mine` ohne Token lässt sich nicht auflösen und filtert nichts.
+
+## Eine Zeile für jede Art
+
+Die App zeichnet ein einziges Raster, daher kommt jede Art – Asset, Mod, Server, Karte, Artikel, Community, Sammlung, Benutzer – in **derselben Zusammenfassungsform** zurück. Serverseitig zu normalisieren ist der einzige Ort, an dem das nur einmal geschehen kann.
+
+Ein Server führt zusätzlich einen Live-Block mit; andere Arten nicht.
+
+## Filter
+
+Jeder Filter ist optional, und **Filter, die eine Art nicht ausdrücken kann, werden ignoriert statt abgelehnt**. Ein Filterpanel, das einen Artwechsel übersteht, ist mehr wert als ein `400`.
+
+### Überall
+
+| Parameter | |
+| --- | --- |
+| `kind` | Pflicht: `asset`, `mod`, `server`, `serverMap`, `article`, `community`, `collection` oder `user` |
+| `search` | Freitext, bis zu 128 Zeichen |
+| `apps` | App-IDs, höchstens 50 |
+| `categories` | Kategorie-IDs, höchstens 50 |
+| `tags` | Tag-IDs, höchstens 50 |
+| `tagsOr` | **Standardmäßig UND über Tags**; `true` schaltet auf ODER |
+| `communityId` | |
+| `ownerId` | |
+| `nsfw`, `archived` | |
+| `mine` | Die eigenen Einträge des angemeldeten Benutzers. Serverseitig aus dem Token aufgelöst und hat Vorrang vor einer expliziten `ownerId` |
+| `environment` | `ALL` / `SERVER` / `CLIENT` – Mods und Assets |
+
+Tags sind standardmäßig UND-verknüpft, weil sich die Chips der App als „all diese“ lesen.
+
+### Nur Server
+
+| Parameter | |
+| --- | --- |
+| `onlineOnly` | |
+| `mapName` | Teilzeichenketten-Treffer auf der aktuellen Karte |
+| `countries` | Länder-IDs aus `/facets`, höchstens 50 |
+| `os` | `WINDOWS` / `LINUX` / `MAC` |
+| `password`, `secure`, `isOfficial` | |
+| `hideEmpty`, `hideFull` | |
+| `minUsers`, `maxUsers` | Aktuelle **Belegung** |
+| `minSlots`, `maxSlots` | **Kapazität** – anders benannt, um beides auseinanderzuhalten |
+| `wasOnline` | Innerhalb des Inaktivitätsfensters online gesehen |
+| `adultAges` | Auf Server beschränken, deren **Community** eines dieser Mindestalter angibt (`NONE`, `ADULT_18`, `ADULT_21`, …), höchstens 8 |
+
+<Callout type="warning" title="`wasOnline` ist nicht `war jemals online`">
+Es bedeutet „innerhalb des Fensters für die Entfernung wegen Inaktivität online gesehen“. Das eigene Feld der Website trägt dieselbe Warnung.
+</Callout>
+
+`adultAges` **schließt nur ein, ist nie eine Ausschlussliste**: Ein leeres oder fehlendes Array wendet keine Einschränkung an. Nichts hier prüft jemandes Alter – es respektiert, was eine Community über sich selbst sagt. Siehe [Communities](/learn/content/communities).
+
+### Sortieren und Paginieren
+
+| Parameter | Standard |
+| --- | --- |
+| `sort` | `createdAt`. Außerdem `lastEdit`, `name`, `views`, `downloads`, `rating`, `reviews`, `favorites` und für Server `curUsers`, `maxUsers`, `avgUsers`, `bots`, `map`, `lastOnline`, `lastScanned` |
+| `sortDir` | `desc` |
+| `timeRange` | `all` – außerdem `24h`, `7d`, `30d` |
+| `limit` | 30, von 1 bis 50 |
+| `cursor` | — |
+
+Eine Sortierung, die eine Art nicht unterstützt, wird ignoriert statt abgelehnt, und `players` ist die alte Schreibweise von `curUsers`, die weiter akzeptiert wird, weil installierte Apps sie noch senden. **Nur Cursor-Paginierung.** Die Raster der App sind endlos, nie nummeriert.
+
+```json
+{
+  "items": [ ],
+  "nextCursor": "…",
+  "total": 1284
+}
+```
+
+`nextCursor` ist am Ende `null`. `total` ist vorhanden, wenn das Backend ihn günstig ermitteln kann, sonst `null` – ein Komfort, keine Zusage.
+
+### Booleans in einem Query-String
+
+Jedes boolesche Flag hier ist **Opt-in**, sodass alles, was nicht bejahend ist, als false gilt. Das ist Absicht: Eine naive Umwandlung würde die Zeichenkette `"false"` als `true` lesen, was genau der falsche Standard für einen Filter wäre.
+
+## Facetten
+
+<Endpoint method="GET" path="/api/app/v1/facets" auth="Optional">
+Facetten für die Seitenleiste, damit die Filter der App aus echten Daten statt aus einer fest einprogrammierten Liste befüllt werden. Nimmt `kind` als Query-Parameter (Pflicht) und ist auf 120 pro Minute begrenzt.
+</Endpoint>
+
+Liefert `apps`, `categories` und `countries`, jeweils mit einem `count` für diese Art. Eine Tag-Facette gibt es nicht. Arten ohne Spiel (Communities, Sammlungen, Benutzer) bekommen keine Apps, und nur Server bekommen Länder, beschränkt auf jene mit mindestens einem. Die Abfragekonfiguration, die die App zum Abfragen der Server eines Spiels braucht, ist **nicht** hier: Sie ist der `query`-Block in der Zusammenfassung jedes Servers (`protocols`, `timeoutMs`, `swapGamePort`, `portOffset`), der `null` ist, wenn das Spiel kein Protokoll deklariert oder der Besitzer die Netzwerkdetails verborgen hat.
+
+## Ein Eintrag
+
+<Endpoint method="GET" path="/api/app/v1/content/{kind}/{id}" auth="Optional">
+Die vollständige Seite eines einzelnen Eintrags. Auf 300 pro Minute begrenzt. Eine unbekannte Art oder eine nicht auflösbare ID ist `404 not_found`.
+</Endpoint>
+
+Die Detaildaten betten ein `summary` ein, das **byte-identisch mit der Browser-Zeile dieses Eintrags** ist, sodass eine App, die aus einem Raster kam, nicht zwei Versionen desselben abgleichen muss.
+
+Über die Zusammenfassung hinaus enthält sie Releases, Medien, Links und Abhängigkeiten.
+
+### Abhängigkeiten kommen knapp zurück
+
+Eine Abhängigkeit ist ein Name, eine ID, etwas zum Zeichnen und der **Kantentyp** – keine vollständige Zusammenfassung. Die App rendert sie als Liste und beantwortet damit eine Frage (*was brauche ich noch, und wird sich etwas in die Quere kommen?*), eine Kartenzeile wäre also das Dreifache an Daten für einen Bildschirm, der nichts davon darstellt. Ein Tipp darauf navigiert nach Art und ID, was die echte Zeile holt.
+
+Der Kantentyp wird gerade deshalb übertragen, weil das Zusammenfallen aller Kanten zu „Abhängigkeiten“ aus *„diese beiden dürfen nicht zusammen installiert werden“* ein *„installiere auch diesen“* macht. Siehe [Abhängigkeiten](/learn/content/relations/dependencies).
+
+<Related>
+- [Bibliothek](/learn/api/app/library)
+- [Inhaltseinträge](/learn/content)
+</Related>

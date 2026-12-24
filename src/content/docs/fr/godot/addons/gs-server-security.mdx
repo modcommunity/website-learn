@@ -1,0 +1,169 @@
+---
+title: gs-server-security
+description: "Durcir un serveur par la configuration : des règles à fenêtre glissante sur le chat, les connexions, l'authentification et RCON qui passent de l'avertissement au bâillon, à l'expulsion puis au bannissement, un anti-triche qui sépare ce que le serveur a prouvé de ce qu'un humain devrait regarder, et des listes de bannissement externes chaînées dans gs-server."
+navTitle: gs-server-security
+order: 154
+badge: new
+keywords:
+  - "security"
+  - "anti-cheat"
+  - "anticheat"
+  - "spam"
+  - "flood"
+  - "rate limit"
+  - "ban list"
+  - "dry run"
+  - "RCON"
+source:
+  - dev02:godot/gs-server-security/README.md
+---
+
+Des règles sur des événements, des sanctions qui s'aggravent, et une réponse quand quelqu'un demande pourquoi. Il surveille le chat, les connexions, l'authentification, la console distante et les détecteurs anti-triche, et tout ce qu'il fait est un document JSON qu'un opérateur peut lire.
+
+Nécessite `gs-core` et [`gs-server`](/learn/godot/addons/gs-server). [`gs-moderation`](/learn/godot/addons/gs-moderation), [`gs-chat`](/learn/godot/addons/gs-chat) et [`gs-auth`](/learn/godot/addons/gs-auth) sont facultatifs et **nommés nulle part dans le source** : tous trois sont atteints à l'exécution.
+
+```gdscript
+var guard := GSSecurityManager.new()
+server.add_child(guard)
+
+var watch := GSSecurityWatch.new()      # wires it to everything worth watching
+server.add_child(watch)
+```
+
+## Livré en mode à blanc
+
+Chaque règle compte, journalise et alimente `sec_status`, et ne sanctionne personne tant que vous ne l'avez pas dit. Faites-le tourner une semaine, lisez `sec_status`, puis `sv_security_dryrun 0`.
+
+<Callout type="warning" title="Un garde qui sanctionne dès l'installation est un garde qu'on désinstalle">
+  Avec des seuils que personne n'a choisis, face à une culture de chat qu'il n'a jamais vue, le premier faux positif est le dernier jour où il reste activé, et le serveur n'a alors plus aucun garde.
+</Callout>
+
+## La forme d'une règle
+
+**Tant de cet événement, d'un même sujet, dans cette fenêtre : alors franchissez l'échelon suivant.**
+
+```json
+{
+  "id": "chat_flood",
+  "event": "chat.message",
+  "threshold": 6,
+  "window_sec": 10,
+  "scope": "uid",
+  "cooldown_sec": 15,
+  "steps": [
+    {"action": "warn", "message": "Slow down, please."},
+    {"action": "gag",  "duration_sec": 300},
+    {"action": "gag",  "duration_sec": 1800},
+    {"action": "kick"}
+  ]
+}
+```
+
+Six messages en dix secondes. La première fois un avertissement, puis cinq minutes, puis une demi-heure, puis dehors. Les infractions sont retenues pendant `offence_memory_sec`, de sorte que celui qui a spammé ce matin ne repart pas de « warn » ce soir, et que celui qui a spammé il y a quinze jours, si.
+
+**C'est à cause de l'échelle que c'est plus qu'un limiteur de débit.** Une règle plate a une seule réponse pour une première infraction et une cinquantième, et vous finissez par choisir entre punir un nouveau joueur qui tape vite et laisser faire un spammeur.
+
+<Callout type="info" title="`cooldown_sec` est le réglage auquel vous n'auriez pas pensé">
+  Sans lui, une règle dont l'action n'arrête pas le comportement (un avertissement) se redéclenche dès le message suivant et parcourt toute son échelle en une seconde, bannissant quelqu'un pour quatre lignes.
+</Callout>
+
+## Ce qu'il surveille
+
+| | |
+| --- | --- |
+| `chat.message` `chat.duplicate` `chat.caps` `chat.link` `chat.refused` `chat.command` | le chat texte, depuis le chemin propre du serveur et depuis le routeur de gs-chat |
+| `connect.attempt` `connect.rejected` `connect.churn` | les connexions, y compris la boucle de reconnexion où aucune connexion isolée ne paraît anormale |
+| `auth.failed` `auth.rejected` | l'authentification, quand gs-auth est installé |
+| `rcon.auth_failed` `rcon.command` | la console distante |
+| `command.denied` | quelqu'un qui sonde des commandes qu'il ne détient pas |
+| `cheat.*` | les détecteurs anti-triche |
+
+**Le vocabulaire est ouvert.** `guard.report_session(&"fc.buy_menu_spam", session)` tient en une ligne, et cet événement reçoit tout le moteur : fenêtres, seuils, échelles, exemptions, registre, mode à blanc et `sec_why`. Un enum fermé aurait obligé chaque jeu à forker ceci.
+
+## Portée : une personne ou une connexion
+
+Comptez sur une connexion et vous n'avez rien compté : un identifiant de pair meurt avec le socket, donc « cinq messages en dix secondes » s'esquive en se reconnectant.
+
+| | |
+| --- | --- |
+| `uid` | un comportement propre à une personne : chat, commandes, votes. La suit sur une nouvelle adresse ; ne punit pas le frère ou la sœur sur la même connexion. |
+| `address` | tout ce qui se passe *avant* qu'il y ait une identité, soit l'essentiel d'une attaque : floods de connexions, mauvais mots de passe RCON, authentifications jamais terminées. |
+| `both` | compte deux fois, séparément : une règle attrape « ce compte spamme » et une autre « cette adresse spamme avec un nouveau compte à chaque fois ». |
+
+## Anti-triche, et la séparation qui compte
+
+Les détections sont des événements ordinaires, toute la mécanique des règles s'y applique donc. **Il en existe deux sortes, et les confondre est l'erreur que commet tout anti-triche maison.**
+
+- **Impossible** : le serveur a resimulé ce que le client prétendait et cela ne colle pas : se déplacer en un tick plus loin que le code de mouvement ne peut le produire, tirer plus vite que l'arme ne le permet, revendiquer plus de temps simulé qu'il ne s'en est écoulé. Ce sont des faits arithmétiques, et une règle peut agir sur l'un d'eux.
+- **Suspect** : une visée qui s'accroche, une visée trop fluide pour être une main, un tir sous le temps de réaction humain, un taux de tirs à la tête à trois écarts-types. Chacun de ces cas décrit aussi un très bon joueur dans un très bon jour. Ils s'accumulent, ils avertissent, ils préviennent les admins.
+
+**Les règles comportementales livrées ne sanctionnent jamais**, et le détecteur refuse au démarrage de vous laisser en configurer une qui sanctionne sur une seule détection, car une communauté se souvient d'un bon joueur banni à tort bien plus longtemps que d'un tricheur.
+
+La vérification la plus forte est une resimulation :
+
+```gdscript
+ac.movement_reference = func(session, from, velocity, command, delta) -> Vector3:
+    return my_controller.simulate(from, velocity, command, delta)
+```
+
+Étant donné la commande envoyée par un client et l'état de départ, un mouvement déterministe dit exactement où il aurait dû arriver ; tout le reste est une affirmation que le serveur peut rejeter. La partie à la première personne de [`gs-player-controller`](/learn/godot/addons/gs-player-controller) est pilotée par commandes et déterministe précisément pour qu'un serveur puisse la réconcilier. Sans cela, les seuils d'enveloppe servent de repli, et ils sont livrés à `0`, c'est-à-dire désactivés, parce que la façon honnête de les régler est de lire les pics dans `sec_ac_status` après une semaine de votre propre jeu.
+
+<Callout type="warning" title="Ce qu'il ne peut pas faire, dit clairement">
+  Il n'y a pas de composant côté client et il n'y en aura pas : un jeu Godot livre son code de script au joueur, donc tout ce qui tourne sur sa machine peut être lu, modifié ou rejoué. L'analyse de la mémoire et l'attestation au niveau pilote exigent un anti-triche natif signé et ne peuvent pas honnêtement être construites ici.
+
+  Il ne détectera pas un wallhack bien écrit ; rien côté serveur ne le fait de façon fiable. **La parade n'est pas la détection, c'est de ne pas envoyer les données** : la gestion d'intérêt, dans [gs-net](/learn/godot/addons/gs-net). Un client à qui l'on ne dit jamais où est l'ennemi ne peut pas l'entourer d'un cadre.
+</Callout>
+
+## Listes de bannissement externes
+
+Autant de points d'accès que voulu, fusionnés, mis en cache et consultés à chaque connexion.
+
+```json
+{
+  "id": "network",
+  "url": "https://bans.example.net/api/v1/active",
+  "auth": "bearer",
+  "token_file": "user://cfg/network.token",
+  "list_path": "data.bans",
+  "on_failure": "keep_last"
+}
+```
+
+- **Authentification** : publique, bearer (clé statique ou JWT indifféremment), basic, un en-tête personnalisé, un paramètre de requête, ou un HMAC horodatage-nonce qui n'envoie rien de rejouable.
+- **Formats** : un tableau nu de chaînes, un tableau d'objets avec l'un de plusieurs noms de champ, un objet enveloppe, ou `{"uids": [...], "ips": [...]}`. Une liste de blocage sur laquelle vous ne pouvez pas pointer ceci est une liste que vous recopierez à la main dans un fichier, et elle sera alors périmée.
+- **Identifiants, adresses et plages CIDR.** Un `/24` est comparé, pas développé : développer un `/16`, c'est soixante-cinq mille entrées pour une ligne de la liste de quelqu'un.
+- **Les expirations sont respectées.** Une liste qui les publie et un consommateur qui les ignore, voilà comment quelqu'un reste banni une semaine après la fin de sa journée.
+- **Il met en cache sur disque**, de sorte qu'un redémarrage pendant une panne applique toujours la liste.
+- **`on_failure`** vaut `keep_last` (par défaut), `ignore` ou `refuse_all` : échec ouvert ou échec fermé, à vous de choisir.
+
+**Il se chaîne au lieu de remplacer.** gs-moderation s'enregistre sous le même nom `gs_ban_source`, et celui qui serait prêt en second l'emporterait sinon en silence, laissant un déploiement avec les deux n'en appliquer qu'un. Les deux sont interrogés, et les deux doivent dire oui.
+
+<Callout type="info" title="Les identifiants viennent d'un fichier">
+  `token_file`, ni l'environnement ni la ligne de commande. Les deux sont lisibles par d'autres processus et finissent dans la sortie de `ps` et dans des rapports de bogue collés : la même règle que [`GSConfig.sensitive_keys`](/learn/godot/conventions) applique partout ailleurs.
+</Callout>
+
+## Avec et sans gs-moderation
+
+Avec lui, un bâillon est un enregistrement : stocké, expirant, révocable, survivant à une reconnexion et à un redémarrage, affiché dans la liste de cet addon à côté de ceux posés par un humain.
+
+Sans lui, un bâillon tient en deux booléens sur un objet de session : réel, ressenti, et perdu à la reconnexion. Les deux sont pris en charge, car refuser d'agir sans gs-moderation rendrait cet addon dépendant d'un autre addon facultatif, et un bâillon de cinq minutes vaut toujours la peine contre les quatre-vingt-dix-neuf pour cent qui ne penseront pas à se reconnecter pour s'en libérer.
+
+## S'expliquer
+
+```
+] sec_why Someone
+2 record(s) matching 'Someone':
+  2026-09-12T14:02:11  chat_flood  account u-8813  offence 2: 7 x chat.message in 10s -> gag 5m
+  2026-09-12T14:39:40  chat_repeat account u-8813  offence 1: 3 x chat.duplicate in 30s -> warn
+```
+
+Une sanction automatique que personne ne peut expliquer est levée à l'aveugle ou refusée à l'aveugle, et à la deuxième fois l'opérateur éteint le garde. `sec_forget` est l'autre moitié : effacez les compteurs de quelqu'un après avoir levé une sanction à la main, sinon l'événement suivant s'aggrave à partir de l'endroit où l'échelle s'était arrêtée et la personne que vous venez de gracier est de nouveau bâillonnée pour un seul message.
+
+Également `sec_status`, `sec_rules`, `sec_rule <id>`, `sec_log`, `sec_enable` / `sec_disable`, `sec_reload`, `sec_dump`, `sec_test` (lui fournir des événements synthétiques pour prouver qu'une règle se déclenche), `sec_bans`, `sec_bans_refresh`, `sec_bans_check`, `sec_ac_status`, `sec_ac_dryrun`, plus `sv_security` et `sv_security_dryrun`, toutes deux à chaud.
+
+<Related>
+- [gs-server](/learn/godot/addons/gs-server) — ce à quoi il se rattache
+- [gs-moderation](/learn/godot/addons/gs-moderation) — là où une sanction devient un enregistrement
+- [gs-server-query](/learn/godot/addons/gs-server-query) — l'autre chose dont un port exposé a besoin
+- [Héberger un serveur](/learn/godot/hosting) — l'activer dans un vrai déploiement
+</Related>

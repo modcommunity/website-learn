@@ -1,0 +1,164 @@
+---
+title: "Puntuaciones de habilidad"
+description: "Declarar las colas de un juego, registrar partidas terminadas y leer las puntuaciones para un matchmaker: Glicko-2 con extensión para equipos, calculado por el sitio."
+navTitle: "Puntuaciones de habilidad"
+order: 45
+badge: new
+keywords:
+  - "rating"
+  - "elo"
+  - "glicko"
+  - "glicko-2"
+  - "mmr"
+  - "skill"
+  - "ranked"
+  - "matchmaking"
+  - "playlist"
+  - "queue"
+  - "gs-matchmaking"
+source:
+  - docs/api/integration-api.md
+  - src/app/api/integration/v1/rating
+  - src/types/rating/glicko2.ts
+  - src/types/integration/rating.ts
+---
+
+El **matchmaker** de un juego — `GSMatchmaker` de [gs-matchmaking](/learn/godot/addons/gs-matchmaking), que se ejecuta en un servidor de lobby — decide quién juega contra quién. El sitio guarda las puntuaciones con las que decide.
+
+<Callout type="info" title="No es lo mismo que el matchmaking de parties">
+El [matchmaking de parties](/learn/parties/matchmaking) del sitio busca a una party un **servidor** donde jugar. Las puntuaciones deciden **quién juega contra quién**. Los dos no se consultan entre sí.
+</Callout>
+
+Las tres rutas siguen la forma de las rutas de [estadísticas](/learn/api/integration/stats), con las mismas dos reglas:
+
+- **La propiedad viene de la credencial**, nunca del payload. Se rechaza una credencial con ámbito sobre cualquier cosa que no sea una app o uno de sus servidores.
+- **`player` es el seudónimo por ámbito de la credencial** — [la clave de jugador](/learn/api/integration/avatars#la-clave-del-jugador) — nunca un id de usuario del sitio.
+
+## El sitio puntúa, tú informas
+
+Un resultado lleva quién jugó en cada bando, cuánto de la partida estuvo cada uno, quién se fue y en qué puesto quedó cada bando. **No lleva ninguna puntuación.** El servidor calcula las nuevas y las devuelve.
+
+La regla es **Glicko-2** tal como se publicó (Glickman 2012, con la iteración de Illinois para la volatilidad), τ 0,5 salvo que una playlist fije el suyo, puntuando por partida, más la extensión de equipos descrita abajo.
+
+<Callout type="warning" title="La regla se ejecuta en dos sitios">
+En el juego cuando no hay sitio web, y aquí. Ambas se comprueban contra las mismas cifras de referencia: las pruebas `glicko2` del sitio y `matchmaking_selftest.gd` del addon. Un cambio de la regla en un lado necesita el mismo cambio en el otro, o las puntuaciones sin conexión y en línea de un juego discrepan sin que nadie lo note.
+</Callout>
+
+<Details title="Las cifras de referencia">
+
+- 1500 ±200 (σ 0,06), ganando a 1400 ±30 y perdiendo contra 1550 ±100 y 1700 ±300, da **1464,0507 ±151,5165, σ 0,059996**: el propio ejemplo resuelto de Glickman.
+- Un 2000 en un bando con dos de 1000, que pierde contra tres de 1500 como se esperaba, se mueve unos **6** puntos. La extensión de equipos ingenua lo mueve unos 20.
+
+</Details>
+
+### Equipos
+
+Cada jugador se puntúa frente a cada otro bando como **un solo rival** cuya puntuación es la media de ese bando, **desplazada por la diferencia entre el jugador y la media de su propio bando**, con la media cuadrática de las desviaciones de ese bando.
+
+Así, todos los jugadores de un bando ven la expectativa que predicen las medias de ambos bandos — un jugador fuerte arrastrado por compañeros débiles no es castigado por una derrota que todos esperaban —, mientras que cuánto se mueve cada uno sigue dependiendo de su propia desviación: un novato se mueve mucho, un veterano poco.
+
+Un todos contra todos son bandos de uno.
+
+### Participación y abandonos
+
+<Params>
+  <Param name="participation">
+    De 0 a 1 (por defecto 1), y pondera el resultado del jugador. Por debajo de **0,25** (el `minParticipation` por defecto de una playlist) el jugador no se puntúa en absoluto y no suma ninguna partida: entrar en el último minuto no debería contar como partida jugada.
+  </Param>
+  <Param name="leaver">
+    Se puntúa con **peso completo y con su propio bando en último lugar**, y de esa pasada solo se toma la fila del que abandonó. Irse no sale gratis, y no arrastra a los compañeros que se quedaron.
+  </Param>
+  <Param name="Ausencia">
+    La desviación de una puntuación se amplía con la inactividad — por defecto un periodo de puntuación por cada 14 días sin jugar (`ratingPeriodDays` de una playlist) — antes de usarse. Quien vuelve tras un año es de nuevo incierto y se mueve como tal.
+  </Param>
+</Params>
+
+## Declarar las colas
+
+<Endpoint method="POST" path="/api/integration/v1/rating/define" auth="Integration" scope="RATING_WRITE">
+Las colas que gestiona esta app o este servidor. Idempotente: envía la lista completa al arrancar.
+</Endpoint>
+
+```json
+{
+  "playlists": [
+    { "id": "ranked5", "name": "Ranked 5v5", "game": "fatal-contact", "teams": 2, "teamSize": 5, "ranked": true, "placementGames": 10 }
+  ],
+  "ts": 1790000000,
+  "nonce": "…"
+}
+```
+
+```json
+{ "ok": true, "created": 1, "updated": 0 }
+```
+
+Hasta 25 por petición y 50 por propietario; pasado el tope del propietario, `refused[]` nombra las no aceptadas. Por playlist, `id` es un identificador de 64 caracteres como máximo, `name` de 1 a 120, `game` 64 como máximo, `teams` de 1 a 64 (por defecto 2), `teamSize` de 1 a 64 (por defecto 1), `ranked` es `true` por defecto y `placementGames` 0 (1000 como máximo). Cuatro campos de ajuste opcionales que dejan el valor guardado si se omiten: `tau` (mayor que 0, hasta 3; 0,5), `ratingPeriodDays` (mayor que 0, hasta 3650; 14), `minParticipation` (de 0 a 1; 0,25) y `leaverTakesLoss` (por defecto `true`). `define` y `submit` aceptan `POST` y `PUT`; la lectura es solo `GET`. Una credencial no ligada a una app ni a uno de sus servidores da `400`.
+
+Una cola **sin ranking** es conocida y nunca se puntúa: sus resultados se aceptan y no cambian nada. Así un matchmaker puede registrar todas las partidas igual y dejar la decisión a la playlist; la respuesta es `ratings: {}`.
+
+## Registrar una partida
+
+<Endpoint method="POST" path="/api/integration/v1/rating/submit" auth="Integration" scope="RATING_WRITE">
+Una partida terminada.
+</Endpoint>
+
+```json
+{
+  "playlist": "ranked5",
+  "matchId": "3f9c2a…",
+  "sides": [
+    [ { "player": "k7Qx…", "participation": 1.0, "leaver": false } ],
+    [ { "player": "Zp2m…", "participation": 0.6, "leaver": true } ]
+  ],
+  "placements": [1, 2],
+  "ts": 1790000000,
+  "nonce": "…"
+}
+```
+
+```json
+{ "ok": true, "ratings": { "k7Qx…": { "rating": 1662.3, "deviation": 290.3, "volatility": 0.06, "games": 1, "last_played": 1790000000 } } }
+```
+
+`ratings` contiene a todos los que la partida puntuó; un jugador por debajo del mínimo de participación no aparece. Las claves son las de `GSMmRating.to_dict`, incluido `last_played` en segundos Unix, así que el addon guarda la respuesta tal como llega.
+
+`placements` tiene una entrada por bando; menor es mejor, e igual es empate. Al menos dos bandos y como máximo 64, como máximo 64 jugadores por bando y 128 en total, y un jugador solo puede aparecer una vez. `matchId` tiene como máximo 128 caracteres de letras, dígitos, punto, guion bajo, dos puntos y guion.
+
+<Callout type="warning" title="Idempotente por matchId">
+La misma partida registrada dos veces puntúa **una vez**: la segunda respuesta lleva las puntuaciones actuales de los jugadores, con `"duplicate": true`. Un matchmaker que nunca recibió respuesta reenvía, y puntuar una partida dos veces movería dos veces a todos sin que nada fallara. Los ids de partida se recuerdan 90 días, así que hazlos únicos durante más tiempo.
+</Callout>
+
+| Rechazo | Cuándo |
+| --- | --- |
+| `404` | La playlist nunca se definió |
+| `400` | La partida no encaja en la playlist: más bandos que sus `teams` o un bando mayor que su `teamSize` (el mensaje dice cuál), `placements` que no es uno por bando, o un `player` registrado dos veces |
+| `400` | Un `player` con forma de uid de **cuenta** de gs-auth (`backbone:…`). El addon lo rechaza antes de que salga del servidor, por la misma razón que [gs-stats](/learn/godot/addons/gs-stats): un id de cuenta aquí permitiría a cualquier juego correlacionar a un jugador en toda la plataforma |
+
+## Leer puntuaciones
+
+<Endpoint method="GET" path="/api/integration/v1/rating/players" auth="Integration" scope="RATING_READ">
+Puntuaciones actuales de los jugadores que están a punto de entrar en cola. `playlist` y `players` son obligatorios; hasta 100 jugadores, separados por comas. Una playlist desconocida da `404`.
+</Endpoint>
+
+```
+GET /api/integration/v1/rating/players?playlist=ranked5&players=k7Qx…,Zp2m…
+```
+
+```json
+{ "ok": true, "ratings": { "k7Qx…": { "rating": 1662.3, "deviation": 290.3, "volatility": 0.06, "games": 1, "last_played": 1790000000 } } }
+```
+
+Esto mantiene actualizado el almacén del propio matchmaker antes de formar una partida.
+
+- **Tal como están guardadas, sin envejecer.** `last_played` viaja con cada puntuación, y el matchmaker envejece al leer, igual que con su propio almacén, de modo que la ampliación se aplica una sola vez, en un solo sitio.
+- **Un jugador sin puntuación en la playlist no aparece**, y el matchmaker lo interpreta como «nuevo».
+
+La lectura es un ámbito separado de la escritura por la misma razón [que en cada par](/learn/api/integration#scopes): un lobby que solo pone jugadores en cola no debería poder registrar resultados.
+
+<Related>
+- [gs-matchmaking](/learn/godot/addons/gs-matchmaking)
+- [Estadísticas](/learn/api/integration/stats)
+- [Clasificaciones](/learn/api/integration/leaderboards)
+- [Matchmaking de parties](/learn/parties/matchmaking): encontrar un servidor, no un rival
+</Related>

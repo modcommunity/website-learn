@@ -1,0 +1,91 @@
+---
+title: "gs-peer-to-peer"
+description: "プレイヤー同士でホストするセッション。参加コード、準備完了状態、メンバー一覧の純粋関数であるホスト選出、そして NAT がやってくれないことの正直な説明。"
+navTitle: "gs-peer-to-peer"
+order: 170
+badge: new
+keywords:
+  - "peer to peer"
+  - "p2p"
+  - "webrtc"
+  - "lobby"
+  - "join code"
+  - "host migration"
+  - "nat"
+  - "relay"
+  - "signalling"
+source:
+  - dev02:godot/gs-peer-to-peer/README.md
+---
+
+`gs-peer-to-peer` は、専用サーバーではなくプレイヤーの一人がホストするセッションで遊ぶゲーム向けです。参加コード、メンバー管理、準備完了状態、ホスト移行を扱います。
+
+`gs-core` が必要です。WebRTC は任意で、名前を書かずに利用します。
+
+## 通信の問題の前にロビーの問題
+
+通信側はエンジンモジュールへの十数回の呼び出しです。問題が起きるのはロビーです。2 人が同じ枠に入る、使用済みのコード、ホストが抜けて後任が決まらない、2 つのピアがどちらも自分をホストだと思う。どれもソケットは関係しないため、`GSP2PLobby` は接続を持たず、すべてヘッドレスのスイートで検証されます。
+
+## 使い方
+
+```gdscript
+var p2p := GSP2PSession.new()
+p2p.config = my_config
+p2p.signaller = GSP2PSignallerHttp.new(url, my_id, http)
+add_child(p2p)
+p2p.setup()
+
+var code = (await p2p.host("Ada")).value   # show this to a friend
+await p2p.join("K7M4PX", "Bob")            # or type theirs
+```
+
+`host()` と `join()` はシグナラーを待つコルーチンなので、await が必要です。HTTP シグナラーは 1 フレーム後に応答し、await なしの呼び出しはセッションを待機状態のままにするスクリプトエラーになります。ループバックシグナラーは即座に応答するため、HTTP でしか表面化しませんでした。
+
+`GSP2PSignaller` は 4 つの動詞です。スイートと画面分割用のループバック版と、URL と 4 つのルートを持つ相手向けの HTTP 版が同梱されます。バックボーン、ロビーサービス、ゲームが既に持つ WebSocket は、いずれもサブクラスです。
+
+## ホスト選出は純粋関数
+
+```gdscript
+lobby.elect_host()     # stable first, then longest here, then lowest id
+```
+
+各ピアは全員が持つメンバー一覧から計算します。*合意*が必要な選出にはメッセージのやり取りが要りますが、ホストが消える瞬間こそメッセージが届かない瞬間です。
+
+同点の解決は全順序で決定的です。2 つのピアが違う相手を選ぶと、どちらも検出できない分裂セッションになるからです。最小レイテンシではなく参加が最も古い順です。レイテンシは人によって測定値が違い、ピア間で食い違う値は 2 人のホストを選びかねません。
+
+## 隠さない 3 つのこと
+
+<Params>
+  <Param name="P2P の開始にはサーバーが必要">
+    2 台のルーターの向こうにある 2 台のマシンは、両方が到達できる何かなしには互いを見つけられません。P2P がなくすのは*ゲーム通信*を運ぶサーバーで、そこが高価な部分です。待ち合わせは数キロバイト、一度きりです。
+  </Param>
+  <Param name="リレーがないと接続できない組み合わせがある">
+    5〜15 パーセントです。両側の対称型 NAT、キャリアグレード NAT、一部の企業ネットワークやモバイルネットワークです。`relay_servers` は既定で空です。中継には帯域のコストがかかり、それを代わりに決められる人はいないからです。未設定ならそうした組は速やかに理由を示して失敗します。「そのプレイヤーへの経路が見つかりませんでした」は対処できますが、回り続けるスピナーはできません。
+  </Param>
+  <Param name="ホストはプレイヤーなので、チートもできる">
+    `GSP2PConfig.Trust` はこれを選択にします。ホスト権威（友人同士の協力プレイ向き）、検証あり（不注意なホストは捕まえるが、本気の相手は捕まえない）、サンドボックス（記録も統計もランキングもセッション外に出ない）です。不正ができるホストとランキングは 2 つの機能ではなく、1 つの悪用手段です。
+  </Param>
+</Params>
+
+<Callout type="warning" title="通信手段は名前で参照しない">
+Godot の WebRTC は、ネイティブでは任意の GDExtension として配布され、Web エクスポートには組み込まれています。それがないデスクトップビルドでは WebRTC クラスがすべて存在せず、識別子を書いたスクリプトはコンパイルに失敗し、それを参照するすべてのスクリプトも道連れになります。
+
+そのためすべて文字列指定の `ClassDB.instantiate` を通します。WebRTC のないビルドでも解析でき、動作し、2 つの理由のどちらかを伝えます。
+
+```gdscript
+if not GSP2PSession.available():
+    push_warning(GSP2PSession.unavailable_reason())
+```
+</Callout>
+
+## 参加コードの文字セット
+
+`23456789ABCDEFGHJKLMNPQRSTUVWXYZ` — 0、O、1、I、l はありません。一方がコードを読み上げ、相手が別の文字を入力するのは、参加コードのあるゲームで最も多い問い合わせです。6 文字で約 10 億通りです。
+
+コードは何かを検索する前に**形式**を確認します。打ち間違いへのより良い応答であり、どのセッションが存在するかを探る手段にもなりません。
+
+<Related>
+- [gs-net](/learn/godot/addons/gs-net) — 専用サーバー側
+- [gs-server](/learn/godot/addons/gs-server) · [gs-browser](/learn/godot/addons/gs-browser)
+- [gs-leaderboard](/learn/godot/addons/gs-leaderboard) — サンドボックスのセッションが何も報告しない理由
+</Related>

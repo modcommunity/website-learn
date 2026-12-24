@@ -1,0 +1,201 @@
+---
+title: gs-map
+description: "ビルドではなくコンテンツとしてのマップ — カタログ、クールダウン付きのローテーション、rock the vote 付きのマップ制限時間、ノミネートと投票、gs-cloud 経由で取得するローダー。"
+navTitle: gs-map
+badge: updated
+order: 370
+keywords:
+  - "maps"
+  - "levels"
+  - "rotation"
+  - "changelevel"
+  - "nextmap"
+  - "rtv"
+  - "nominate"
+  - "catalogue"
+  - "map sync"
+source:
+  - dev02:godot/gs-map/README.md
+  - dev02:godot/gs-map/CLAUDE.md
+  - dev02:godot/gs-map/docs/changing.md
+  - dev02:godot/gs-map/docs/rotation.md
+  - dev02:godot/gs-map/docs/content.md
+---
+
+**Godot ゲーム1つ、マップ100枚、プレイヤーがいる状態で切り替え。**
+
+`gs-map` はマップをビルドではなくコンテンツとして扱います。マップとは ID、バージョン、
+シーンパス、そして任意で [`gs-cloud`](/learn/godot/addons/gs-cloud) のパックであり、
+1つのゲームがプレイヤーのいる中で100枚のマップを切り替えます。
+
+`gs-core` が必要です。`gs-cloud` は任意で、インポートされることはありません。
+
+素直な代替案 — Godot プロジェクトを100個 — は、エクスポートパイプライン100本、
+全アドオンのコピー100組、1つのマップを試すためにゲーム丸ごとをダウンロードするプレイヤー、
+そしてプロジェクトごとに別々なので比較できない記録を意味します。
+
+```gdscript
+var session := GSMapSession.new()
+session.world_ref = GSNodeRef.of_path(^"../World")
+add_child(session)
+
+session.load_catalogue("res://maps/catalogue.json")
+await session.change_to(&"surf_beginner")
+```
+
+```json
+{
+  "format": 1,
+  "maps": [
+    {
+      "id": "surf_beginner", "version": "1.0.0", "name": "Surf Beginner",
+      "kind": "surf", "tier": 1,
+      "scene": "res://maps/surf_beginner/map.tscn",
+      "zones": "res://maps/surf_beginner/zones.json"
+    },
+    {
+      "id": "surf_kitsune", "version": "2.1.0", "kind": "surf", "tier": 6,
+      "content": "surf_pack_2024",
+      "scene": "res://packs/surf_pack_2024/kitsune/map.tscn"
+    }
+  ]
+}
+```
+
+2つ目のマップは **配信** されます。そのシーンはパックの中にあり、シーンを読み込む前に
+取得してマウントされます。
+
+マップを1マップ1パックで公開するゲーム（ci の `release-maps.yml`）は、ディスクリプタの `maps:` にそれらを固定した `<owner>/<map id>@<version>` キーとして列挙し、[`gs-server`](/learn/godot/addons/gs-server) は `GSGameManager.current_maps()` として返します。`GSMapCatalogue.add_delivered(key, scene)` はそれぞれを配信マップに変え、コンテンツ ID の最後のセグメントがプレイヤーの入力する ID になります（内部では `GSMapDef.from_content_key`）。
+
+```gdscript
+for key in server.games.current_maps():
+    catalogue.add_delivered(key, "map.tscn")
+```
+
+## ローテーション、制限時間、投票
+
+```gdscript
+session.rotation.mode = GSMapRotation.Mode.RANDOM
+session.rotation.cooldown = 5          # recently played, off the menu
+
+session.map_seconds = 1800.0
+session.time_limit.rtv_fraction = 0.6
+
+session.map_over.connect(func(map, reason):
+    await session.change_to(session.rotation.choose(player_count).id))
+
+session.advance(delta)                 # once per simulated tick
+session.rock_the_vote(player_id, player_count)
+```
+
+Rock the vote が投票として数えられるには `time_limit.rtv_min_players` 人が必要です。デフォルトの1なら、サーバーに一人きりのプレイヤーが、抜けられないマップに閉じ込められず先へ進めます。`session.follow_hibernation(server)` は、誰もいない gs-server がスリープしている間は制限時間を一時停止し、復帰時にマップの満額の制限時間で再スタートします（`restart_on_wake`、デフォルトで有効）。
+
+カタログは意図的にローテーションでは **ありません**。どのマップが存在するかと、次に何を
+プレイするかは別の問いであり、1つのリストで両方に答えるサーバーは、インストール済みだが
+ローテーション外のマップを持てません。
+
+## サーバーのコマンド
+
+`GSMapCommands.install(self, session, sync_host)` は
+[gs-server](/learn/godot/addons/gs-server) のコンソールに `map`、`maps`、`mapinfo` を
+追加します。ダックタイピングなので、gs-map は gs-server なしでもインストールできます。
+`map` は **マップ** を切り替えます。gs-server のゲーム切り替えは `changelevel` です。
+2つは別の操作であり、素直な名前は素直なものに属するからです。
+
+**`map <id>` は、コンテンツオリジンにあるマップを受け付けます。** マップがすべてディスク上に
+あるサーバーではカタログ *が* 集合そのもので、未知の ID はタイプミスです。マップがネットワーク
+経由で届くサーバーでは、カタログには取得済みのものしかありません — 起動直後は起動マップだけで
+他には何もありません — そのため未知の ID を拒否すると、それを取得するために書かれたコードに
+届く前に、CDN にあるマップを拒否することになりました。`may_fetch_unknown` を設定すると、
+未知の ID はチェンジャーに渡ります。タイプミスは、取得が空で返った後の1往復遅れで、やはり
+「もしかして」と答えます。デフォルトではオフなので、カタログに基づくサーバーは即時拒否の
+ままです。
+
+`map` はチャットでも入力できます。どこで入力されても、マップを変えられるのは `changemap`
+フラグを持つ人で、ホストの `sv_chat_commands` が最終決定権を持ちます。マップ変更のために
+わざわざコンソールまで行かせたい記録サーバーでは、`allow_chat_change = false` を設定します。
+
+<Callout type="warning" title="ここに `nextmap` がないのは意図的">
+[gs-vote](/learn/godot/addons/gs-vote) は同じマップに対して `nextmap` と `timeleft` を
+登録します。同名のコマンドが2つあれば、後から登録した方が黙って勝ちます。`mapinfo` は、
+他人が持つ名前を取らずに両方の問いに答えます。
+</Callout>
+
+## サーフェスマテリアルと Workshop マップ
+
+`GSMapSurfaces` はマップジェネレーターに、サーフェス種別ごとのフォトマテリアル（`&"brick"`、`&"asphalt"`、`&"tile_dark"` など、CC0 の15種）を提供します。ワールド空間でマッピングするので、コードで組んだ箱に UV は不要です。`kinds()` が一覧を返し、`has_kind()` と `resolve()` が名前を対応付け、`material(kind, tint)` は `StandardMaterial3D` を、`try_material()` は同じものを `GSResult` として返します。`metallic_scale` は金属感を強く出しすぎるレンダラー向けに抑えます。`tools/sync-surfaces.sh` はゲームが使う種類だけを取り込みます。これは API レベル4です。
+
+`GSMapCatalogue.follow_content(index, accepted_kinds)` は、プレイヤーが購読している Workshop パックが提供するマップを、パック名をラベルに付けて一覧にします。同じ ID でカタログに既にあるマップが常に勝ち、ゲームが受け付けない `map_kind` はインデックスに残るだけで誰にも提示されず、`unfollow_content()` で停止します。
+
+## ゲームが組み込む場所
+
+<Params>
+  <Param name="カタログ内の GSMapDef">
+    ID、バージョン、名前、種類、ティア、シーン、ゾーン、コンテンツパック、そしてゲームに
+    必要な何でも入れられる `meta` 辞書。運営者が編集する JSON ファイルです。
+  </Param>
+  <Param name="GSMapRotation / GSMapVote">
+    次に何をプレイするか。モード、クールダウン、人数を考慮するプール、ノミネートと集計。
+    あるいは `GSVoteMapSource` を通して、この問い全体を
+    [`gs-vote`](/learn/godot/addons/gs-vote) に任せます。
+  </Param>
+  <Param name="GSMapTimeLimit">
+    秒数、警告、上限付きの延長、rock the vote の割合。
+  </Param>
+  <Param name="GSMapLoader">
+    マップをシーンに解決します。`gs_cloud_client` へは名前ではなく **レジストリ経由で**
+    到達するため、`gs-cloud` のないプロジェクトでもパースでき、ディスクからマップを読み込めます。
+  </Param>
+  <Param name="GSMapSyncHost.send_fn / GSMapSyncClient.send_fn" type="Callable">
+    マップ変更がクライアントに届く方法。告知、進捗、準備完了、読み込み、中止。
+    `on_timeout_fn` が遅れている相手の扱いを決めます。
+  </Param>
+  <Param name="GSMapSyncClient.accept_unknown_maps">
+    ホストの指示だけでクライアントが読み込むもの。デフォルトで有効ですが安全です。ホストは
+    *どの* マップかは言えても、そのマップが何かは決められないからです。クライアントが持たない
+    マップは配信コンテンツでなければなりません。マップが自分のビルド内の1シーンに読ませる
+    データであるゲームは、そのシーンを `trusted_template_scenes` に列挙し、配信マップの
+    `meta` にあるパス形式の文字列（`template_path_keys`）はすべてそのパック内に制限されます。
+  </Param>
+  <Param name="最初の実トランスポートで決まったこと">
+    実際のゲームで gs-net 上のマップ同期を動かして、プロトコルの端の挙動が固まりました。
+    マップ途中で参加して準備完了を報告したピアには、ピアごとマップごとに一度だけ読み込みで
+    応答します。変更は開始時に登録されていたピアだけを待つので、新規参加者は止められません。
+    拒否された読み込みは、拒否したマップを採用しなくなりました。自身の取得を追い越した
+    読み込みは取得を待ちます。進捗報告は `progress_interval_sec` で絞られます。クライアントが
+    覚えている配信マップは、自身の `version` だけでなくパックの `content_version` でも比較されます。
+    再公開されたマップは前者を保ち後者を変えるためで、`version` だけで比較していたときは、
+    古いパックを持つクライアントが古いジオメトリでプレイしていました。
+  </Param>
+  <Param name="シグナル">
+    `changing`、`changed`、`change_failed`、`change_finished`、
+    `change_aborted`、`fetching`、`fetch_progress`、`fetch_failed`、
+    `content_ready`、`sync_progress`、`peer_progress`、`peer_timed_out`、
+    `map_over`、`time_warning`、`extended`、`rocked`、`opened`、`voted`、
+    `closed`。
+  </Param>
+</Params>
+
+<Callout type="warning" title="マップの変更はゲームの変更ではない">
+**ゲーム** の変更はモジュール、ネットコード、クライアントのシーンを置き換え、全員を
+サインオンからやり直させます。**マップ** の変更はワールドを置き換えるだけで、数分ごとに
+起こります。`addons/gs_map/net/` は意図的に、gs-server のゲーム変更とは別の独自プロトコルです。
+
+これができる前は、`GSMapSession` は自分のプロセス内でワールドを差し替えるだけで、どのピアにも
+何も伝えませんでした。そのため専用サーバーがマップを変えると、全クライアントはもう存在しない
+ワールドでプレイを続けることになりました。
+</Callout>
+
+<Callout type="info" title="`acquire` と `is_ready` ではなく `ensure` と `is_mounted`">
+ローダーは書かれた日からクラウドクライアントに `ensure(content_id, version)` と
+`is_mounted(content_id, version)` を求めてきました。`gs-cloud` が別の組を提供したとき、
+*配信* マップはすべて「the registered cloud client does not speak the content interface」で
+失敗しました。唯一のローダーテストはクラウドクライアントなしで動いていたため、ディスクに
+フォールバックする分岐を通って合格していました。
+</Callout>
+
+<Related>
+- [`gs-cloud`](/learn/godot/addons/gs-cloud)
+- [`gs-timer`](/learn/godot/addons/gs-timer) — マップが持つゾーン
+- [`gs-vote`](/learn/godot/addons/gs-vote)
+</Related>

@@ -1,0 +1,74 @@
+---
+title: "Tests d'endurance avec des bots"
+description: "Faites tourner les bots d'un jeu en headless pendant N minutes simulées et faites juger l'exécution (bots bloqués, tombés ou injoignables, éliminations, coût par tick et croissance mémoire) avec ./game.sh soak et GSBotSoak de gs-bot."
+navTitle: "Tests d'endurance avec des bots"
+order: 55
+badge: new
+keywords:
+  - "soak"
+  - "bot soak"
+  - "GSBotSoak"
+  - "GSBotSoakConfig"
+  - "game.sh soak"
+  - "stuck"
+  - "memory leak"
+  - "tick cost"
+  - "SOAK"
+source:
+  - dev02:godot/gs-bot/docs/soak.md
+  - dev02:godot/game-fatal-contact/game.sh
+---
+
+Un test court montre qu'un jeu démarre et qu'une manche se termine. Il ne montre ni un bot qui se coince dans un angle au bout de quatre minutes, ni un mobile qui tombe hors du monde, ni un nombre d'objets qui grimpe à chaque manche. Un **soak** fait tourner les bots du jeu en headless pendant un certain nombre de minutes simulées et répond à une question : quelque chose a-t-il mal tourné qu'un test court n'aurait pas montré ?
+
+## En lancer un
+
+Dans un jeu de référence :
+
+```bash
+./game.sh soak                  # the default map, the default length
+./game.sh soak some_map 10      # a map and a number of minutes
+```
+
+Il exécute `tools/soak.tscn` du jeu, affiche les lignes `SOAK` et les éventuelles erreurs, écrit le rapport dans `.godot/test-logs/soak-<map>.json` et sort avec un code non nul quand l'exécution a échoué. Un jeu sans `tools/soak.tscn` le dit. Comme toute exécution headless, il est plafonné par `--timeout`.
+
+## Ce qu'il échantillonne et ce qui fait échouer une exécution
+
+`GSBotSoak` échantillonne toutes les `sample_sec` et juge l'exécution à la fin par rapport à des seuils, en renvoyant un rapport avec `ok` et une liste de `reasons`.
+
+| Vérification | Préfixe de la raison | Par défaut |
+| --- | --- | --- |
+| un mobile avec un objectif qui n'a pas progressé | `stuck:` | 10 s (`max_stuck_sec`) |
+| un mobile tombé hors du monde | `fell_out:` | aucun toléré |
+| mobiles hors du maillage de navigation, ou incapables d'atteindre un joueur | `off_nav:`, `unreachable:` | désactivé tant que vous ne fixez pas de limite |
+| croissance du nombre d'objets et de la mémoire statique après l'échauffement | `leak:` | 25 % et 50 % |
+| un tick lent | `tick cost:` | p95 au-dessus de 16 ms |
+| une longue exécution sans aucune élimination | `combat:` | après 120 s |
+
+Les seuils forment une `GSBotSoakConfig`, qui est une [`GSConfig`](/learn/godot/addons/gs-core) : valeurs par défaut, un fichier JSON, des variables d'environnement `GS_SOAK_*`, puis `--soak-*` en ligne de commande. La croissance est mesurée à partir du premier échantillon après l'échauffement, le chargement de la carte n'est donc pas compté comme une fuite.
+
+## Brancher un jeu
+
+Un jeu possède `tools/soak.tscn`, qui construit son monde headless normal avec des bots et lance le harnais. `gs-bot` n'a besoin que de `gs-core` ; la détection des bots bloqués, tombés et injoignables vient de `GSSpawnWatch` de `gs-spawn`, transmis par duck typing, et elle est ignorée sans lui (le rapport indique `"watch": false`).
+
+```gdscript
+var soak := GSBotSoak.new(cfg)   # cfg = GSBotSoakConfig.new(), cfg.apply_cli()
+soak.movers_fn = func() -> Array: return world.bots_as_movers()   # {id, position, kind, has_goal}
+soak.stats_fn = world.combat_totals                               # {kills, deaths, damage}
+var report := await soak.run(get_tree())
+print(GSBotSoak.summary(report))
+print(GSBotSoak.report_line(report))                             # one SOAK {...} line for CI to grep
+get_tree().quit(0 if report["ok"] else 1)
+```
+
+Un hôte qui fait avancer son propre monde définit `step_fn` et appelle `advance(tick)` en boucle. Les points d'accroche facultatifs sont `players_fn`, `object_count_fn`, `tick_cost_fn` et `describers`, dont la sortie de `describe_lines()` est copiée dans le rapport.
+
+<Callout type="info" title="Prouvez les détecteurs avant de croire un succès">
+`examples/soak_selftest.tscn` dans gs-bot exerce chaque détecteur et le schéma du rapport contre une arène triviale de faux mobiles. Un soak qui réussit parce qu'un détecteur est éteint ressemble exactement à un bon.
+</Callout>
+
+<Related>
+- [gs-bot](/learn/godot/addons/gs-bot)
+- [Créez votre premier jeu](/learn/godot/build-a-game)
+- [gs-core](/learn/godot/addons/gs-core)
+</Related>

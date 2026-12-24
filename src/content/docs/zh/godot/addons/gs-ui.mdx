@@ -1,0 +1,160 @@
+---
+title: gs-ui
+description: "无需美术资源的界面、HUD 和菜单：一个从单一位置推导 Z 顺序、输入阻塞和鼠标模式的界面栈，一个可由任意 GSConfig 生成的设置面板，以及带冲突检测的按键重绑定器。"
+navTitle: gs-ui
+order: 420
+keywords:
+  - "UI"
+  - "HUD"
+  - "menu"
+  - "screen"
+  - "pause"
+  - "settings"
+  - "keybinds"
+  - "rebind"
+  - "crosshair"
+  - "scoreboard"
+  - "theme"
+source:
+  - dev02:godot/gs-ui/README.md
+  - dev02:godot/gs-ui/CLAUDE.md
+  - dev02:godot/gs-ui/docs/hud.md
+  - dev02:godot/gs-ui/docs/screens.md
+---
+
+需要 `gs-core`。
+
+```gdscript
+var stack := GSScreenStack.new()
+add_child(stack)
+stack.register(pause_menu)
+stack.register(settings_screen)
+
+hud.bind_stack(stack)
+settings_panel.bind(server_config)
+health_bar.bind(func(): return health.health)
+```
+
+## 两个思路
+
+**四样东西必须保持一致，而它们通常写在四个不同的地方。**
+Z 顺序、输入阻塞、鼠标捕获和返回键，单独看都很简单。
+常见的 bug 是：暂停菜单可见却没有焦点、计分板
+抓走了鼠标，或者一次 Escape 键关掉了两个界面。
+`GSScreenStack` 在每次变化时都从同一个栈推导出这四项。
+
+**不附带任何美术，也不导入任何东西。** 没有纹理、字体和九宫格，
+也不了解 `gs-match` 或 `gs-combat`。主题由
+`StyleBoxFlat` 生成；击杀信息接收带颜色的字符串片段；计分板
+接收由字典组成的行。
+
+## 包含内容
+
+| | |
+| --- | --- |
+| `GSScreenStack` / `GSScreen` | 打开了什么、顺序如何、由谁接收输入。 |
+| `GSUiTheme` | 用一套调色板和缩放比例生成完整的 `Theme`。无需资源。 |
+| `GSHud` / `GSHudWidget` | 常驻层，以及主动*拉取*数据而非被动接收的控件。 |
+| `GSStatBar` | 生命、护甲、弹药。进度条有缓动，数字没有。 |
+| `GSCrosshair` | 按实际散布角经实际相机投影张开。 |
+| `GSStarfield` | 可绘制到任意 `CanvasItem` 的视差星空。用哈希计算，因此不存储任何数据。 |
+| `GSFeedView` | 有上限、会自动过期的彩色片段列表。击杀信息和聊天。 |
+| `GSChatWindow` | 聊天框：逐渐淡出的记录、输入行和打开它的按键。它自己执行 `!sm` 和 `/sm`（绝不会作为聊天发送），并丢弃玩家为自己屏蔽的发言者；`self_mute_enabled` 可关闭此功能。 |
+| `GSTableView` | 行与列。计分板、服务器浏览器、封禁列表。 |
+| `GSSettingsPanel` | 根据 `GSConfig` 自行构建。绝不显示机密。 |
+| `GSBindingsPanel` | 重绑定、冲突检测，以及重启后仍然保留的文件。 |
+| `GSHudPiece` 与一眼可读组件 | `GSVitals`、`GSAmmoCounter`、`GSScoreStrip`、`GSHitMarker`、`GSDamageNumbers`、`GSKeyPrompt`、`GSKeyHints`：玩家扫一眼就能读的 HUD。传入数值，使用主题颜色，带描边的粗体文字在浅色地图上依然清晰。 |
+| `GSInputBinding` | 把一个绑定转成短字符串（`"Y"`、`"Shift+A"`、`"Mouse 1"`）并能转回。滚轮和侧键有名称（"Wheel up"、"Mouse back"），旧存档中的 "Mouse 4" 仍可读取。 |
+| `GSBallotPanel` | HUD 上的投票：用数字键或点击选择带编号的选项，有倒计时，每位投票者的头像滑向所选的那一行。接收 [`gs-vote`](/learn/godot/addons/gs-vote) 的 `GSVoteBallotView` 构建的字典，并发出 `chosen`；它不引用任何 gs-vote 类。 |
+
+## 一眼可读组件与深色 HUD
+
+这些组件只根据传给它们的内容绘制（`show_vitals`、`show_ammo`、`show_clock`、`flash`、`add`），从不读取游戏对象，因此测试可以单独驱动某一个。它们的颜色是 `GSHudPiece` 类型上的主题颜色（`COLOUR_KEYS`），缺失的颜色回退到 `GSHudPiece.DEFAULTS`，所以不需要主题。**默认是深色 HUD**：深色底板、黑色描边的白字、深色键帽。明亮风格是玩家可选的主题，而不是默认值。
+
+`GSHudPiece.theme_from(colours, constants)` 构建游戏设置在组件上层节点上的 `Theme`。每个组件在绘制时读取颜色，因此换一个新主题即可实时改变整个层的样式，无需重建任何东西；该节点下的普通 `Label` 也会获得主题的文字颜色和墨色描边。`GSHud.user_scale` 乘在 HUD 适配画面的比例上（玩家的大小设置），`GSHud.fit_control` 对普通的 `Control` 根节点做同样的事。
+
+当组件遇到 `gs_hud_cover` 组中可见的成员（`GSBallotPanel` 会加入该组）时，会按 `cover_mode` 变暗、隐藏或不做处理，因此投票框永远不会盖在弹药显示上。
+
+玩家开镜瞄准时 `GSCrosshair` 会淡出：给它 `aim_source` 或调用 `set_aim()`，并调整 `aim_fade_sec` 和 `aim_opacity`。
+
+## `GSSettingsPanel` 读取你已经写好的配置
+
+每个插件本来就在 `@export` 注解中描述了自己的设置（键、类型、范围、枚举选项、
+分组以及哪些是机密）。手工搭建的设置界面会把这些
+全部重写一遍，然后一个字段一个字段地偏离，直到
+出现任何界面都改不到的设置。
+
+因此它直接读取配置并构建控件。它遵守
+`sensitive_keys()`，原因与 `GSConfig` 拒绝从环境变量和 argv 读取机密相同：
+它们最终会出现在截图和粘贴的错误报告里。
+
+修改会保留到 `apply()` 时才生效，**无效的一组值会整体回滚**：
+只应用一半会让配置处于没人选择过的状态，而玩家
+无法分辨保留下来的是哪一半。
+
+## 控件主动拉取
+
+接在 `health_changed` 信号上的血条会漏掉它创建之前发生的变化，
+而且当一个 tick 内四样东西变化时会触发四次。
+`GSHudWidget` 持有一个读取数值的 `Callable`，按节流频率调用：默认每秒
+10 次，比任何人阅读得都快，对于迟到就等于撒谎的内容
+还有即时通道。
+
+## 准星自己做投影计算
+
+`gap_pixels()` 等于 `half_viewport_height / tan(fov/2)`（以像素为单位的
+焦距）乘以 `tan(spread)`。按任意数值张开的准星
+比固定准星更糟：它会信心十足却错误地告诉玩家
+子弹将打向哪里。
+
+## 游戏在哪里接入
+
+<Params>
+  <Param name="GSScreen 子类">
+    `_screen_id`、`_on_push`、`_on_pop`、`_on_cover`、`_on_reveal`、`_can_pop`。
+    请谨慎使用 `_can_pop`：拒绝关闭的界面就是可能把玩家困住的界面，
+    而 Escape 键不起作用与 bug
+    无法区分。
+  </Param>
+  <Param name="GSHudWidget 子类 + 数据源" type="Callable">
+    `_on_value(current)` 以及读取它的 `Callable`。
+    `GSStatBar.max_source` 是第二个。
+  </Param>
+  <Param name="GSUiTheme，或你自己的 Theme">
+    一套调色板和缩放比例，或者整个替换。`gs-ui` 有意
+    不附带美术。
+  </Param>
+  <Param name="设置界面无需任何东西">
+    `GSSettingsPanel.bind(config)`。这就是全部的接入工作。
+  </Param>
+  <Param name="信号">
+    `screen_pushed`、`screen_popped`、`top_changed`、`menu_state_changed`、
+    `pushed`、`popped`、`covered`、`revealed`、`close_requested`、`refreshed`、
+    `line_added`、`line_expired`、`row_activated`、`setting_changed`、
+    `applied`、`apply_failed`、`capture_started`、`capture_ended`、
+    `binding_changed`、`binding_refused`。
+  </Param>
+</Params>
+
+<Callout type="warning" title="`set_anchors_preset` 不会设置偏移量">
+用代码构建的 `Control` 会保持创建时的零尺寸，于是整个
+界面在“无”之中布局，**按每一项属性看都配置正确，
+却完全不可见**。本插件曾一次性发布了五个这样的问题；它承载过的每个
+界面都是 0 × 0，除非宿主碰巧给了尺寸，而
+测试套件里没有任何一项测量过尺寸。
+
+普遍的教训是：界面是这套集合中唯一一个 bug 对断言
+不可见的部分。渲染一帧并亲眼看一看。
+</Callout>
+
+<Callout type="info" title="打开的界面必须排在关闭的界面之后">
+栈从零开始编号，这使得*已关闭*的界面在同级顺序上排在打开的界面
+之后。关闭的界面隐藏时看不出来，一旦宿主添加任何其他子节点
+就会出错。
+</Callout>
+
+<Related>
+- [`gs-core`](/learn/godot/addons/gs-core)：面板读取的 `GSConfig`
+- [`gs-match`](/learn/godot/addons/gs-match)：计分板的数据来源
+- [`gs-timer`](/learn/godot/addons/gs-timer)：自带 HUD
+</Related>

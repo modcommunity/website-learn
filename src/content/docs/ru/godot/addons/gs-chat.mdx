@@ -1,0 +1,128 @@
+---
+title: "gs-chat"
+description: "Текстовый чат под авторитетом сервера: каналы с правилом аудитории, очистка, устойчивая к разметке и невидимым символам, лимиты частоты и повторов, префиксы команд, история и бэклог для входящего игрока."
+navTitle: "gs-chat"
+order: 190
+badge: new
+keywords:
+  - "chat"
+  - "text chat"
+  - "channels"
+  - "team chat"
+  - "whisper"
+  - "proximity"
+  - "sanitisation"
+  - "rate limit"
+  - "scrollback"
+  - "commands"
+source:
+  - dev02:godot/gs-chat/README.md
+---
+
+`gs-chat` решает, кто услышит строку, что в ней может быть и какое имя нарисовано рядом. Окна и транспорта он не даёт: `send_fn` получает словарь и список пиров, а результат рисует ваша игра.
+
+Требуется `gs-core`. [gs-moderation](/learn/godot/addons/gs-moderation) необязателен: если он есть, его заглушки действуют здесь без обвязки, потому что роутер спрашивает то, что зарегистрировано как `gs_mute_source`, и ни один аддон не называет другой.
+
+## Почему все четыре решает сервер
+
+Чат — единственная подсистема, где один игрок выводит произвольный текст всем остальным, и ломаются всегда четыре вещи:
+
+- **Разметка.** Клиент, рисующий чат в `RichTextLabel` с BBCode, позволяет любому вставить цвет, картинку или ссылку всем в окно.
+- **Невидимый текст.** Символы нулевой ширины и переопределения направления дают пустое сообщение или читающееся не так, как есть.
+- **Атрибуция.** Клиент, шлющий готовую строку, решил имя и префикс на той единственной машине, которой нельзя, и может выдать себя за сервер, набрав его префикс.
+- **Аудитория.** Командный чат, дошедший до чужой команды, — баг, который выпускают один раз.
+
+## Использование
+
+```gdscript
+# Server: accept a line and let the router decide who gets it.
+var res := router.submit(peer, &"all", text_they_typed)
+if not res.ok:
+    link.rpc_id(peer, "chat_notice", res.error.message)
+```
+
+<Details title="Пример: подключение обоих концов">
+
+На сервере:
+
+```gdscript
+var router := GSChatRouter.new()
+
+router.peers_fn = func() -> PackedInt32Array: return server.peer_ids()
+router.name_fn  = func(peer: int) -> String: return server.session_of(peer).name
+router.key_fn   = func(peer: int) -> String: return server.session_of(peer).uid
+router.team_fn  = func(peer: int) -> StringName: return game.team_of(peer)
+router.send_fn  = func(wire: Dictionary, to: PackedInt32Array) -> void:
+    for peer in to:
+        link.rpc_id(peer, "chat_line", wire)
+
+add_child(router)
+```
+
+На клиенте:
+
+```gdscript
+var chat := GSChatClient.new()
+chat.channels = [GSChatChannel.everyone(), GSChatChannel.team()]
+chat.send_fn = func(text: String, channel: StringName) -> void:
+    link.rpc_id(1, "chat_say", String(channel), text)
+chat.message_received.connect(func(m: GSChatMessage, _c: StringName) -> void:
+    log_label.append_text(GSChatFormat.line(m, chat.channel(m.channel)) + "\n"))
+add_child(chat)
+```
+
+Это рабочий чат: всем, команде, шёпот, `/me`, лимиты частоты и повторов, экранирование, история и бэклог для следующего вошедшего.
+
+</Details>
+
+## Каналы — это правило аудитории
+
+`EVERYONE`, `TEAM`, `RADIUS` (близость), `DIRECT` (шёпот) и `MEMBERS` (клан, мёртвые, админы; хост отвечает через `membership_fn`).
+
+```gdscript
+var proximity := GSChatChannel.make(&"near", "Nearby", GSChatChannel.Scope.RADIUS)
+proximity.radius = 20.0
+router.add_channel(proximity)
+```
+
+Радиусный канал может ещё спросить хост, действительно ли слушатель в радиусе слышит: `router.can_hear_fn(listener, speaker, listener_at, speaker_at)` вызывается после проверки расстояния, так что роутер по-прежнему ничего не знает о стенах, а решает уровень. Без значения радиус — весь ответ.
+
+**Чат группы — это сгруппированный канал members**, а не простой. `membership_fn` никогда не сообщают, кто говорит, поэтому построенный на нём канал группы достаёт всех участников групп на сервере. Сгруппированный канал — один id с беседой на каждую группу, и строка доходит только до группы *отправителя*:
+
+```gdscript
+router.add_channel(GSChatChannel.group(&"party", "Party"))
+router.group_fn = func(peer: int, _channel: StringName) -> StringName:
+    return StringName(parties.party_of(uid_of(peer)))   # "" for nobody's party
+```
+
+Не состоящий в группе достаёт только себя, а сгруппированный канал без `group_fn` — никого.
+
+Членство спрашивают, а не хранят: в какой команде пир — факт вашей игры, меняющийся каждый раунд, и вторая копия устаревает.
+
+## Команды
+
+Строка, начинающаяся с `!` или `/`, не рассылается. Она приходит сигналом, и никем не взятая отбрасывается, если не включён `GSChatRules.broadcast_unknown_commands`:
+
+```gdscript
+router.command_entered.connect(func(peer, command, args, raw):
+    if command == "rtv":
+        router.claim_command()
+        vote.rock_the_vote(peer))
+```
+
+Так игра передаёт `!rtv` в [gs-vote](/learn/godot/addons/gs-vote), и аддоны не знают друг о друге. Команды самого [gs-server](/learn/godot/addons/gs-server) сюда не идут: его чат-менеджер сам превращает строку с префиксом в консольную команду до этого роутера, поэтому игра с обоими подключает и событие `player_command` от gs-server.
+
+## Заглушить кого-то только для себя
+
+`GSChatSelfMute` — личный чёрный список игрока, команда `sm` в консоли или `!sm` / `/sm` в чате: `sm` перечисляет присутствующих с номерами; `sm 2`, `sm ada` или `sm #14` (userid) переключает одного. Это предпочтение, по сети не идёт: чат-бокс съедает строку до отправки, заглушённый не узнает, а сервер не хранит списка, который мог бы утечь. В этом отличие от заглушки модератора: она серверная и действует на всех.
+
+`GSChatClient` отбрасывает say, action и whisper заглушённого до попадания в историю, бэклог включительно; уведомления о входе и выходе остаются. Голос тоже глушится: список привязывается к менеджеру, который [gs-voice](/learn/godot/addons/gs-voice) публикует как `gs_voice_client` (или к любому переданному в `attach_voice()` с `set_local_mute(peer, muted)`), и аддоны не грузят друг друга.
+
+На процесс один список, в реестре как `gs_self_mute` (`GSChatSelfMute.shared()`), хранится в `user://gs_self_mute.json`, чтобы игра, на которую переключила оболочка, нашла тот же. Ключ — `key` игрока из таблицы сервера, переживающий переподключение в отличие от userid сессии, а без него имя. Ключ отправителя находит строку ростера, только если совпадает имя, чтобы игру, где ключ чата — свой номер игрока, не решала чужая строка.
+
+<Related>
+- [gs-moderation](/learn/godot/addons/gs-moderation): заглушки и на кого они действуют
+- [gs-voice](/learn/godot/addons/gs-voice): тот же вопрос аудитории, голосом
+- [gs-server](/learn/godot/addons/gs-server) · [gs-vote](/learn/godot/addons/gs-vote)
+- [gs-team](/learn/godot/addons/gs-team): откуда берётся ответ командного канала
+</Related>

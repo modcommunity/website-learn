@@ -1,0 +1,127 @@
+---
+title: "gs-entity"
+description: "ワールドのすべてのオブジェクトが共有する ID 空間。アロケーター、双方向に検索できるテーブル、そしてノードに載せず横に保持するレコードです。"
+navTitle: "gs-entity"
+order: 15
+badge: new
+keywords:
+  - "entity"
+  - "entity id"
+  - "id"
+  - "handle"
+  - "lookup"
+  - "registry"
+  - "despawn"
+  - "sweep"
+source:
+  - dev02:godot/gs-entity/README.md
+  - dev02:godot/gs-entity/CLAUDE.md
+  - dev02:godot/gs-entity/docs/history.md
+  - dev02:godot/gs-entity/docs/design.md
+---
+
+他のすべてのアドオンがレコードのキーにする ID を発行し、それ以前にゲームが各自で考えた互換性のない方式を置き換えます。そのうちの 1 つは黙って衝突していました。
+
+`gs-core` だけが必要です。
+
+## これによって起こり得なくするバグ
+
+[gs-combat](/learn/godot/addons/gs-combat) はヒットボックス、体力、権威ある原点、`entity_killed` シグナルを `entity_id: int` でキー付けします。ファミリーになかったのはその数値の出どころだったため、各ゲームが独自に作っていました。
+
+| | プレイヤー | それ以外すべて |
+| --- | --- | --- |
+| 3D デスマッチ | ピア ID | `1_000_000 + (instance_id % 1_000_000)` |
+| 非対称ラウンドゲーム | スポーン時に発行するカウンター | — |
+| 移動タイマーサーバー | `"u123"` の userid から取り出した数字 | — |
+
+3 つの ID 空間と、「これはプレイヤーか」の手書き表現が 3 つ。そのうち 1 つは衝突します。エンジンのインスタンス ID が 100 万の倍数だけ違う 2 つのノードは**同じ**エンティティ ID になり、2 つ目が 1 つ目の体力を上書き登録して、負けた側はダメージを受けなくなります。
+
+<Callout type="warning" title="何もエラーを出さず、出すこともできない">
+これがこの種のバグ全体の姿です。ID の衝突はクラッシュではありません。倒せないモンスターと、20 分前に解放されたノードを指す体力レコードです。
+</Callout>
+
+## ID とは何か
+
+```
+id = kind * 1_000_000_000_000 + serial
+```
+
+```gdscript
+var id := GSEntity.make_id(GSEntity.KIND_NPC, 41)
+
+GSEntity.kind_of(id)                          # GSEntity.KIND_NPC
+GSEntity.is_kind(id, GSEntity.KIND_PLAYER)   # false
+GSEntity.describe_id(id)                      # "npc#41"
+```
+
+**ID は自身の種類を持ちます。** ID について最もよく問われるのは「どのエンティティか」ではなく「どんなものか」だからです。名前を書くか決めるキルフィード、フレンドリーファイアを適用するか決めるダメージルール、追う価値があるか決める観戦者。どのゲームもマジック定数と範囲チェックで答えていましたが、ここでは 1 回の割り算です。
+
+**ビットレイアウトではなく 10 進の刻み幅です。** これらの数値は機械がデコードするより人が読むことのほうがずっと多いからです。キルフィード、`describe()` のダンプ、サーバーログ、バグ報告に現れ、`2000000000041` が 41 体目の NPC だと一目でわかります。
+
+## テーブル
+
+```gdscript
+var table := GSEntityTable.new()
+
+var opened := table.open(GSEntity.KIND_PLAYER, body, &"", player.userid)
+if opened.ok:
+    var handle: GSEntityHandle = opened.value
+    combat.register_health(handle.id, health)
+
+# ... on despawn, in this order:
+table.close(handle.id, GSEntityTable.REASON_KILLED)
+combat.forget(handle.id)
+```
+
+`open()` は、すでにエンティティであるノード、すでに何かを指すキー、このビルドにない種類、null ノードを拒否し、それぞれ呼び出し側が分岐できる `GSResult` を返します。拒否はシリアルを消費せず、中途半端なインデックス項目も残しません。
+
+`close()` はノードを解放**しません**。ノードをワールドに置いた側が取り出します。これは記録を忘れるだけです。上の順序は重要です。先にハンドルを閉じることで、`closed` のリスナーがエンティティの位置を読めます。
+
+### 両方向とも常に問われるので両方向
+
+| | |
+| --- | --- |
+| `id_for_node(node)` | トレースは `Node` を返し、ダメージは ID でキー付けされるので、ペレットごとに 1 回実行される |
+| `id_for_key(&"u123")` | ゲームは独自の名前で、gs-combat は int でプレイヤーをキー付けする |
+| `key_for_id(id)` | その逆。**再構成せず、必ず引く** |
+
+最後の行こそ `key` が式ではなく保存フィールドである理由です。シリアライズの両端は、通信線の両端と同じように食い違い得ます。代わりに名前をハッシュする呼び出し側は、安定していてもっともらしく、体力やヒットボックスが使う値ではない数値を作ります。
+
+### スイープ
+
+`sweep()` は、誰も `close()` を呼ばずにノードが解放されたすべてのハンドルを閉じます。シーンの再読み込み、親の `queue_free`、ラウンドリセットなどです。件数を返し、**ゼロでなければ警告します**。孤児は回復できますが、どこかのデスポーン経路が `close()` を呼んでいないということだからです。
+
+テーブルに `auto_sweep` を設定すると、すべての一覧取得が先にスイープします（`count_of_kind`、`ids_of_kind`、`handles_of_kind`、`handles_of_owner` を含みます。最近までこの 4 つはそうせず、解放済みノードのハンドルを返すことがありました）。
+
+## レコードはノードの上ではなく横に置く
+
+ノードのメタデータは、それを置いていないものからは見えず、保存したシーンに残り、ノードが解放された瞬間に到達できなくなります。そしてエンティティのレコードが最も重要なティックは死ぬティック、つまりノードが消えるティックです。gs-props、gs-npc、gs-vehicle はそれぞれ独立にこの結論にたどり着きました。
+
+`GSEntityHandle` は**共通の半分だけ**です。小物は持たれ、NPC は考え、乗り物には座席があります。これらのレコードは独自のフィールドを保ったままハンドルを得る想定ですが、gs-props、gs-npc、gs-vehicle はまだ `GSEntityHandle` を使っていません。
+
+すべて次元に依存しません。2D ゲームはハンドルに `Node2D` を持ち、残りはそのまま動きます。
+
+## 意図的に含まれないもの
+
+**エンティティが継承する `Node` 基底クラスはありません。** このファミリーはまさに継承を不要にするために状態をノードの横のレコードに持ちます。必須の基底クラスはフォークの原因になり、エンジンの `Node` は私たちのものではありません。
+
+**共有のスポナー、カタログ、予算はまだありません。** その土台は設計済みですが未実装で、gs-props、gs-npc、gs-vehicle と、それらをリンクする十数本のゲームを一度に移行して入れます。誰も継承しない抽象基底クラスは、基底がないより悪いものです。
+
+## 利用しているもの
+
+| | 置き換えたもの | それによる代償 |
+| --- | --- | --- |
+| game-fatal-contact | モンスターの `1_000_000 + (instance_id % 1_000_000)` | インスタンス ID が 100 万離れた 2 体が ID を共有し、負けた側は倒せなかった |
+| mg-buses-from-hell | `_next_entity_id` カウンターで、`forget()` がどこにもない | 参加したプレイヤーごとの `GSHealth` が解放済みノードを指していた |
+| game-airdrift | `"u123"` → `123`、1 つの関数が 2 役 | まだ被害なし。ロードアウトのファイル名とセッション検索が実行時ハンドルに乗っていた |
+| game-playlot | ある層ではカウンター、別の層では**名前のハッシュ** | 有効なモードによって 1 人のプレイヤーが 2 つの ID を持った |
+| mg-smash-copter | なし。最初からテーブル前提で書かれた | — |
+| game-hide-n-seek, game-zombie-zone, mg-deathrun, mg-prop-hunt, mg-wipeout | なし。最初からテーブル経由で開いている | — |
+
+使っていない 3 つのゲーム（game-hungario、mg-dangerous-delivery、mg-look-at-me）は、戦闘用エンティティ ID がまったくない 3 つです。
+
+<Related>
+- [gs-combat](/learn/godot/addons/gs-combat)：これらのキーを持つアドオン
+- [gs-props](/learn/godot/addons/gs-props) · [gs-npc](/learn/godot/addons/gs-npc) · [gs-vehicle](/learn/godot/addons/gs-vehicle)
+- [規約](/learn/godot/conventions)
+</Related>

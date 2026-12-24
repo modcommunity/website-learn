@@ -1,0 +1,120 @@
+---
+title: gs-user-avatar
+description: "Avatares como dados: um documento limitado de ids de peças e cores que um servidor dedicado valida contra um esquema e os direitos de um jogador sem nunca carregar uma malha."
+navTitle: gs-user-avatar
+order: 110
+keywords:
+  - "avatar"
+  - "cosmetics"
+  - "skins"
+  - "customisation"
+  - "entitlements"
+  - "schema"
+  - "conform"
+  - "digest"
+source:
+  - dev02:godot/gs-user-avatar/README.md
+  - dev02:godot/gs-user-avatar/CLAUDE.md
+  - dev02:godot/gs-user-avatar/docs/integration.md
+  - dev02:godot/gs-user-avatar/docs/document.md
+---
+
+Um avatar é um id de esquema, um conjunto de ids de peças e um conjunto de cores: umas dezenas de bytes. Um servidor valida-o contra o esquema e os direitos do jogador. Um cliente resolve os ids de peças para assets reais através do [`gs-cloud`](/learn/godot/addons/gs-cloud).
+
+Requer `gs-core`.
+
+```gdscript
+var a := GSAvatar.make(&"humanoid")
+a.set_part(&"hair", &"hair_long")
+a.set_colour(&"hair", 0, Color("6b4423"))
+```
+
+```gdscript
+var avatars := GSAvatarManager.new()
+avatars.schema = preload("res://avatars/humanoid.tres")
+add_child(avatars)
+
+var resolved := await avatars.resolve(user_key, entitlements)
+var published := await avatars.publish(user_key, incoming, entitlements)
+```
+
+## A parte que decide se isto funciona
+
+**O servidor nunca pode confiar num avatar descrito pelo cliente, e nunca pode precisar dos assets para o validar.**
+
+A validação são quatro perguntas respondidas a partir de ids: a ranhura existe, a peça existe e cabe nessa ranhura, o jogador tem direito a ela, as cores estão dentro do número de canais da peça. Nenhuma delas carrega nada. Um servidor que carregasse *assets* de avatar para servir uma partida seria um servidor obrigado a distribuir todos os cosméticos que alguém possui.
+
+## Dois modos de falha em torno dos quais foi construído
+
+**Um jogador cujos cosméticos ainda não foram descarregados tem de continuar visível.** Um jogador invisível é uma vantagem competitiva. As peças declaram um `fallback_id`, o catálogo percorre a cadeia (limitada, para que um recurso circular não bloqueie o renderizador) e o plano indica o que foi substituído ou falta, para que o jogo desenhe um marcador em vez de nada.
+
+**Uma alteração de esquema não pode tornar impossível carregar todos os avatares guardados.** Retirar uma peça, acrescentar uma ranhura obrigatória ou revogar um direito invalidam documentos existentes. O `conform()` **repara** em vez de recusar: remove o que já não existe, preenche as ranhuras obrigatórias com as predefinições e indica o que mudou, para que o jogador seja informado em vez de ser vestido de novo em silêncio. Recusa exatamente uma coisa: um documento de outro esquema.
+
+<Callout type="info" title="`conform()` à saída, `validate()` à entrada">
+A mesma divisão que o [`gs-loadout`](/learn/godot/addons/gs-loadout) faz. Um cliente que consiga fazer o servidor reparar até chegar a um documento legal consegue pôr qualquer coisa em qualquer sítio.
+</Callout>
+
+## Onde um jogo se liga
+
+<Params>
+  <Param name="GSAvatarSchema, GSAvatarSlot, GSAvatarPart">
+    Um `Resource`, não um enum fixo no código. É isso que permite a um shooter low-poly e a um sandbox de blocos distribuírem conjuntos de peças completamente diferentes sem que nenhum faça um fork disto. Camadas, predefinições, recursos e direitos vivem na peça. `choices_for` é aquilo sobre que se construiria uma interface de editor.
+  </Param>
+  <Param name="GSAvatarEntitlements">
+    Um conjunto de ids de peças e mais nada. De onde vêm é assunto do jogo. **A predefinição é que um jogador não possui nada**: uma peça só se pode usar se estiver marcada como gratuita ou estiver no conjunto. A predefinição contrária significa que um erro em quem fornece o conjunto desbloqueia tudo em silêncio, e ninguém comunica isso como erro.
+  </Param>
+  <Param name="Subclasse de GSAvatarStore">
+    `_fetch`, `_store`, `_remove`, `_open`, `_close`, `_writable`, `_store_name`. Incluem-se `Memory`, `Local` e `Backbone`.
+  </Param>
+  <Param name="GSAvatarCatalogue.resolver" type="Callable">
+    Como um id de peça se torna um asset. Chega ao `gs-cloud` através do registo quando este está instalado.
+  </Param>
+  <Param name="GSAvatarBuilder">
+    `plan()` é puro e `apply()` mexe em nós, pelo que um servidor pode planear sem árvore de cena e um cliente pode inspecionar o plano antes de desenhar.
+  </Param>
+  <Param name="GSAvatarSync">
+    O formato de rede compactado em bits e os endpoints do backbone.
+  </Param>
+  <Param name="GSAvatarManager.default_avatar_fn" type="Callable">
+    `func(user_key)`: o aspeto base do jogo para um jogador sem nada guardado, pedido com a chave de âmbito para que dois jogadores novos não sejam idênticos. Validado como um avatar guardado; `null` significa sem opinião e recorre discretamente à predefinição do esquema.
+  </Param>
+  <Param name="GSAvatarManager.translate_fn" type="Callable">
+    Transforma um documento de outro esquema (o `builtin` do site) no deste jogo, **antes** de conform e validate, para que fique sujeito a este esquema e aos seus direitos como tudo o que é guardado. Sem isto, cada avatar do site é de um esquema diferente, recusado pelo `conform` e desenhado como o de base. Um membro que nunca abriu o editor do site regressa com `saved: false` e é tratado como não tendo avatar, por isso recebe o aspeto base próprio de cada jogador em vez de uma pessoa predefinida partilhada.
+  </Param>
+  <Param name="GSAvatarConfig.enforce_entitlements">
+    Desligado para um sandbox de criadores. Avisa bem alto no arranque, porque um servidor a correr com isto desligado não tem qualquer sistema de direitos.
+  </Param>
+  <Param name="Sinais">
+    `avatar_resolved`, `avatar_published`, `avatar_refused`, `avatar_conformed`.
+  </Param>
+</Params>
+
+## Avatares que acompanham um jogador entre servidores
+
+```gdscript
+manager.config.backend = "backbone"
+manager.config.backbone_url = "https://moddingcommunity.com/api/integration/v1"
+manager.config.backbone_token = OS.get_environment("AVATAR_TOKEN")
+manager.config.read_only = true    # most servers should read and never publish
+```
+
+O protocolo são três endereços (`GET` / `PUT` / `DELETE /user/{key}/avatar`) mais um endpoint público de esquema. É aberto e especificado, e a TMC corre uma instância dele em vez de o ser.
+
+Duas propriedades que são todo o sentido e que são fáceis de desfazer:
+
+- **O servidor detém a sua própria credencial, nunca a do jogador.** Um servidor que pudesse apresentar o token de conta de um jogador é um servidor cujo operador pode agir como cada um dos seus jogadores em todo o site.
+- **`{key}` é uma derivação por âmbito, não um id de conta.** Veja [`gs-user`](/learn/godot/addons/gs-user#o-problema-da-identidade-e-a-solução).
+
+<Callout type="warning" title="As cores são quantizadas quando definidas, não na rede">
+Caso contrário, o documento que um cliente validou e o que um servidor guardou diferem nos bits menos significativos, pelo que os seus digests diferem, e o digest é todo o mecanismo pelo qual um cliente sabe que a sua cópia em cache de outro jogador está desatualizada.
+</Callout>
+
+<Callout type="warning" title="O digest ordena as ranhuras por texto, e o armazenamento backbone precisa da árvore">
+O digest percorre as ranhuras preenchidas por ordem alfabética do seu texto. `sort()` sobre `StringName`s ordena-os pelo momento em que foram internados, que difere por processo, pelo que os digests não coincidiam com os do site e um cliente voltava a obter todos os avatares a cada entrada sem que nada falhasse. O armazenamento backbone também coloca sob a raiz o `GSHttp` que constrói ao abrir (um cliente HTTP fora da árvore faz falhar todos os pedidos antes de tocar na rede, e todos os membros recebiam o aspeto predefinido), liberta apenas esse cliente ao fechar e executa uma tentativa de `open()` de cada vez, para que a configuração própria de um gestor e a explícita do anfitrião não compitam.
+</Callout>
+
+<Related>
+- [`gs-user`](/learn/godot/addons/gs-user)
+- [`gs-platform`](/learn/godot/addons/gs-platform)
+- [`gs-loadout`](/learn/godot/addons/gs-loadout): o mesmo compromisso, para o equipamento
+</Related>

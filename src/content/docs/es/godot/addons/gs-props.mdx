@@ -1,0 +1,147 @@
+---
+title: gs-props
+description: "Una capa sandbox: un catálogo de props que se pueden generar, presupuestos por jugador y una pila para deshacer, una pistola de física que sujeta y congela, y una pistola de gravedad que lanza."
+navTitle: gs-props
+order: 380
+keywords:
+  - "sandbox"
+  - "props"
+  - "spawn menu"
+  - "physics gun"
+  - "gravity gun"
+  - "gmod"
+  - "undo"
+  - "budget"
+  - "cleanup"
+source:
+  - dev02:godot/gs-props/README.md
+  - dev02:godot/gs-props/CLAUDE.md
+  - dev02:godot/gs-props/docs/spawning.md
+---
+
+Props que se pueden generar, los límites que mantienen vivo un servidor y las herramientas que los mueven.
+
+Requiere `gs-core`.
+
+## Autoridad del servidor, sin predicción
+
+La física de cuerpos rígidos no es reproducible entre máquinas (el orden de iteración del solver y los últimos bits de cada float difieren), así que un prop predicho es un prop que se corrige constantemente. **El servidor posee cada prop; el cliente dibuja lo que se le dice; las herramientas envían la intención.**
+
+```gdscript
+var spawner := GSPropSpawner.new()
+spawner.authoritative = true                  # on the server only
+spawner.catalogue = GSPropCatalogue.load_json("res://props.json").value
+spawner.limits = GSPropLimits.new()
+spawner.world_ref = GSNodeRef.of_path(^"../World")
+add_child(spawner)
+
+spawner.refused.connect(func(player, prop, reason): tell(player, reason))
+
+spawner.advance(delta)
+spawner.spawn(&"crate", player_id, aim_point, Basis.IDENTITY)
+```
+
+```json
+{
+  "format": 1,
+  "props": [
+    {"id": "crate", "name": "Crate", "category": "props",
+     "scene": "res://props/crate.tscn", "mass": 20},
+    {"id": "safe", "category": "props",
+     "scene": "res://props/safe.tscn", "mass": 900, "cost": 8},
+    {"id": "pillar", "category": "scenery",
+     "scene": "res://props/pillar.tscn", "can_grab": false}
+  ]
+}
+```
+
+## Las herramientas
+
+```gdscript
+var gun := GSPhysGun.new()
+gun.spawner = spawner
+gun.wielder = player_id
+
+gun.grab(space_state, eye_position, aim_direction, view_basis)
+gun.hold(eye_position, aim_direction, view_basis, delta)   # every physics tick
+gun.push(scroll_amount, delta)
+gun.release()
+gun.freeze_held()
+```
+
+```gdscript
+var grav := GSGravGun.new()
+grav.pull(space_state, eye_position, aim_direction)
+grav.carry(eye_position, aim_direction, delta)
+grav.punt(space_state, eye_position, aim_direction)
+```
+
+La pistola de física sujeta con un **muelle**, no con una transformación: asignar una transformación a un cuerpo rígido lucha contra el solver y produce un prop que tiembla y empuja todo lo que toca.
+
+## Romper un prop y ponerse encima
+
+`GSPropDamage` guarda los puntos de vida de los props y no aplica daño a nadie. Las cifras viven en `GSPropDef` (`max_health` y `break_impact_speed`), así que una definición se puede comprobar sin cargar su escena; el estado se indexa por id de instancia, así que un prop rompible sigue siendo una escena normal con un `RigidBody3D` en la raíz. `break_impact_speed` es una velocidad y no un daño, porque una caja debe sobrevivir a que alguien choque andando contra ella y no debe sobrevivir a un autobús. `max_health = 0` es indestructible, porque todo prop escrito antes de ese campo se decodifica como cero. Cuando algo explota describe la explosión y empuja a otros props; lo que eso le hace a una persona es asunto de [gs-combat](/learn/godot/addons/gs-combat). Señales: `damaged`, `broken`, `exploded`.
+
+`GSPropCarry` es lo que convierte una caja en un objeto y no en decorado: un motor de personaje barre una forma y se desliza, así que sin él una caja es tan sólida e inamovible como el suelo. `stand()` aplica el peso del jugador sobre el prop que tiene debajo, `ride()` lo lleva consigo (velocidad angular incluida, o un jugador sobre una caja que gira deriva hacia el centro) y `push()` empuja uno. Lee el `ground_id` del motor, que es un identificador local y a propósito no forma parte de la simulación.
+
+## Props a partir de una carpeta de modelos
+
+`GSPropFolder.load_into()` convierte una carpeta de archivos `.glb` y `.gltf` en props del catálogo sin código: un modelo que aparece en un directorio escaneado es un prop, una subcarpeta es su categoría, y un `props.json` o un JSON auxiliar junto a un modelo (y una miniatura `.png`) indica lo demás, como el nombre, la categoría o los créditos. `GSPropModel` es el archivo de modelo como imagen, casco y masa de un cuerpo. La colisión tiene la forma del modelo, así que un prop no es una caja alrededor de sus límites. `GSPropCatalogue.follow_content()` lista en solitario los props del Workshop a los que está suscrito el jugador; en línea no aparece ninguno, y los ids propios del juego ganan.
+
+## Juguetes
+
+Los juguetes son juguetes físicos e interactivos en red que un mapa coloca mediante datos: pelotas, un balancín, un tiovivo, una cama elástica, una campana. `GSPropToyBox` los contiene. El servidor simula y los clientes dibujan lo que envía.
+
+- **Disparos y explosiones.** `shot(collider, point, direction, damage)` convierte el daño de un hit-scan en un empujón y devuelve el índice del juguete (o -1 si no era uno). `shot_along(origin, direction, reach, damage, wall_mask)` es para un juego cuyo propio trazado nunca toca un juguete, porque la huella de un juguete nunca está en el espacio físico. `blast(at, radius, speed)` lanza los juguetes a la misma velocidad pesen lo que pesen, y una campana disparada suena.
+- **Transporte.** Un tiovivo lleva a las personas que están encima alrededor de su eje, mediante `GSPropCarry.toys`.
+- **Cvars.** `sv_toys` los desactiva, `sv_toys_awake` limita cuántos se simulan a la vez y `sv_toys_push` fija con cuánta fuerza los empuja el chocar andando. `GSPropToyCatalogue.merge_json()` añade juguetes o los reajusta.
+
+## Dónde se conecta un juego
+
+<Params>
+  <Param name="GSPropCatalogue / GSPropDef">
+    Lo que se puede generar. Id, nombre, categoría, escena, masa, coste,
+    `can_grab`, salud y un diccionario `meta`. Un prop entregado lleva un
+    `content_id`, y `ensure_content()` descarga los packs en los que viven los
+    props del catálogo.
+  </Param>
+  <Param name="GSPropDef.meta.script" type="a PATH">
+    Un prop con código. **Una ruta, no un `class_name`**: un `.pck` montado no
+    puede registrar globales `class_name`, así que una ruta es la única forma que
+    puede tener un prop entregado. Consulta
+    [game-playlot](/learn/godot/games#game-playlot).
+  </Param>
+  <Param name="GSPropLimits">
+    Cantidades por jugador, cantidades congeladas por jugador, un tiempo de
+    espera de generación, una profundidad de deshacer, un tope total y límites de
+    masa para agarrar. Cada uno defiende contra una forma concreta en que muere
+    un servidor sandbox.
+  </Param>
+  <Param name="Subclase de GSPropTool">
+    `effective_reach`, `target`, `may_act_on`. Una herramienta sandbox nueva o un
+    arma. `GSPhysGun` y `GSGravGun` son las incluidas.
+  </Param>
+  <Param name="Señales">
+    `spawned`, `removed`, `refused` en el spawner; `grabbed`, `released`,
+    `freeze_changed` en `GSPhysGun`.
+  </Param>
+</Params>
+
+<Callout type="warning" title="La propiedad y el deshacer son dos listas">
+Cuando eran una sola, recortarla a la profundidad de deshacer quitaba los props
+de la *cuenta* de su dueño además de su historial: un jugador podía tener
+`undo_depth` props contra su presupuesto y cualquier número por encima gratis, y
+`clear_player` dejaba el resto en el mundo.
+</Callout>
+
+<Callout type="warning" title="`GSPropDef.mass` tiene que llegar al cuerpo">
+Un catálogo que dice 900 kg sobre una escena guardada con 20 kg produce un prop
+que una pistola de física rechaza por demasiado pesado y que una pistola de
+gravedad lanza como un balón de playa. Se nota en cuanto un juego publica una
+escena para una docena de props, que es la forma barata de hacerlo.
+</Callout>
+
+<Related>
+- [`gs-player-controller`](/learn/godot/addons/gs-player-controller)
+- [game-playlot](/learn/godot/games#game-playlot)
+</Related>

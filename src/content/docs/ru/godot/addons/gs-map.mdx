@@ -1,0 +1,212 @@
+---
+title: gs-map
+description: "Карты как контент, а не как сборки — каталог, ротация с перезарядкой, лимит времени карты с rock the vote, номинации и голосования и загрузчик, скачивающий через gs-cloud."
+navTitle: gs-map
+badge: updated
+order: 370
+keywords:
+  - "maps"
+  - "levels"
+  - "rotation"
+  - "changelevel"
+  - "nextmap"
+  - "rtv"
+  - "nominate"
+  - "catalogue"
+  - "map sync"
+source:
+  - dev02:godot/gs-map/README.md
+  - dev02:godot/gs-map/CLAUDE.md
+  - dev02:godot/gs-map/docs/changing.md
+  - dev02:godot/gs-map/docs/rotation.md
+  - dev02:godot/gs-map/docs/content.md
+---
+
+**Одна игра на Godot, сотня карт, смена при живых игроках.**
+
+`gs-map` рассматривает карты как контент, а не как сборки: карта — это id, версия,
+путь к сцене и, при желании, пак
+[`gs-cloud`](/learn/godot/addons/gs-cloud), а игра переключается между сотней из
+них, пока на сервере есть игроки.
+
+Требует `gs-core`. `gs-cloud` необязателен и никогда не импортируется.
+
+Очевидная альтернатива — сотня проектов Godot — это сотня конвейеров экспорта,
+сотня копий каждого аддона, игрок, скачивающий целую игру, чтобы попробовать одну
+карту, и рекорды, которые нельзя сравнить, потому что у каждого проекта свои.
+
+```gdscript
+var session := GSMapSession.new()
+session.world_ref = GSNodeRef.of_path(^"../World")
+add_child(session)
+
+session.load_catalogue("res://maps/catalogue.json")
+await session.change_to(&"surf_beginner")
+```
+
+```json
+{
+  "format": 1,
+  "maps": [
+    {
+      "id": "surf_beginner", "version": "1.0.0", "name": "Surf Beginner",
+      "kind": "surf", "tier": 1,
+      "scene": "res://maps/surf_beginner/map.tscn",
+      "zones": "res://maps/surf_beginner/zones.json"
+    },
+    {
+      "id": "surf_kitsune", "version": "2.1.0", "kind": "surf", "tier": 6,
+      "content": "surf_pack_2024",
+      "scene": "res://packs/surf_pack_2024/kitsune/map.tscn"
+    }
+  ]
+}
+```
+
+Вторая карта **доставляется**: её сцена лежит внутри пака, который скачивается и
+монтируется до загрузки сцены.
+
+Игра, чьи карты публикуются по одному паку на карту (`release-maps.yml` из ci), перечисляет их в `maps:` своего дескриптора как закреплённые ключи `<owner>/<map id>@<version>`, а [`gs-server`](/learn/godot/addons/gs-server) возвращает их как `GSGameManager.current_maps()`. `GSMapCatalogue.add_delivered(key, scene)` превращает каждый в доставляемую карту, причём последний сегмент id контента служит id, который вводит игрок (под капотом `GSMapDef.from_content_key`):
+
+```gdscript
+for key in server.games.current_maps():
+    catalogue.add_delivered(key, "map.tscn")
+```
+
+## Ротация, лимит времени и голосование
+
+```gdscript
+session.rotation.mode = GSMapRotation.Mode.RANDOM
+session.rotation.cooldown = 5          # recently played, off the menu
+
+session.map_seconds = 1800.0
+session.time_limit.rtv_fraction = 0.6
+
+session.map_over.connect(func(map, reason):
+    await session.change_to(session.rotation.choose(player_count).id))
+
+session.advance(delta)                 # once per simulated tick
+session.rock_the_vote(player_id, player_count)
+```
+
+Чтобы rock the vote считался голосованием, нужно `time_limit.rtv_min_players` игроков; значение по умолчанию 1 позволяет одинокому игроку на сервере двигаться дальше, а не застревать на карте, с которой он не может уйти. `session.follow_hibernation(server)` ставит лимит времени на паузу, пока gs-server спит без игроков, и при пробуждении перезапускает его с полным лимитом карты (`restart_on_wake`, включено по умолчанию).
+
+Каталог намеренно **не** является ротацией: какие карты существуют и что играть
+следующим — разные вопросы, и сервер, отвечающий на них одним списком, не может
+держать карту установленной, но вне ротации.
+
+## Команды на сервере
+
+`GSMapCommands.install(self, session, sync_host)` добавляет `map`, `maps` и
+`mapinfo` в консоль [gs-server](/learn/godot/addons/gs-server), через утиную
+типизацию, так что gs-map устанавливается и без него. `map` меняет **карту**; смена
+игры в gs-server — это `changelevel`, потому что это две разные операции и простое
+имя принадлежит простой вещи.
+
+**`map <id>` принимает карту, лежащую на источнике контента.** На сервере, где все
+карты на диске, каталог *и есть* весь набор, и неизвестный id — это опечатка. На
+сервере, где карты приходят по сети, в каталоге есть только скачанное — только что
+запущенный содержит стартовую карту и больше ничего — так что отказ по
+неизвестному id означал отказ в карте, лежащей на CDN, ещё до того, как
+управление доходило до кода, написанного для её скачивания. Установите
+`may_fetch_unknown`, и неизвестный id пойдёт к переключателю; на опечатку всё
+равно ответят «возможно, вы имели в виду», одним обменом позже, когда скачивание
+вернётся пустым. По умолчанию выключено, поэтому сервер с каталогом сохраняет свой
+мгновенный отказ.
+
+`map` можно набрать в чате. Кто может менять карту, определяет флаг `changemap`,
+где бы ни набрали строку, а последнее слово за `sv_chat_commands` хоста; задайте
+`allow_chat_change = false` на рекордном сервере, где смена карты должна требовать
+намеренного похода в консоль.
+
+<Callout type="warning" title="Здесь намеренно нет `nextmap`">
+[gs-vote](/learn/godot/addons/gs-vote) регистрирует `nextmap` и `timeleft`
+по тем же картам, и из двух команд с одним именем молча побеждает
+зарегистрированная последней. `mapinfo` отвечает на оба вопроса, не занимая имя,
+уже занятое кем-то другим.
+</Callout>
+
+## Материалы поверхностей и карты Workshop
+
+`GSMapSurfaces` даёт генератору карт один фотоматериал на тип поверхности (`&"brick"`, `&"asphalt"`, `&"tile_dark"` и так далее, пятнадцать типов CC0), наложенный в мировых координатах, так что коробкам, собранным кодом, не нужны UV. `kinds()` перечисляет их, `has_kind()` и `resolve()` сопоставляют имя, `material(kind, tint)` возвращает `StandardMaterial3D`, а `try_material()` — то же в виде `GSResult`; `metallic_scale` приглушает металличность для рендерера, который с ней перебарщивает. `tools/sync-surfaces.sh` подтягивает только те типы, что использует игра. Это уровень API 4.
+
+`GSMapCatalogue.follow_content(index, accepted_kinds)` перечисляет карты, которые дают подписанные игроком паки Workshop, с паком в метках. Карта, уже имеющаяся в каталоге под тем же id, всегда побеждает, `map_kind`, который игра не принимает, остаётся в индексе и никому не предлагается, а `unfollow_content()` прекращает это.
+
+## Где подключается игра
+
+<Params>
+  <Param name="GSMapDef в каталоге">
+    Id, версия, имя, тип, тир, сцена, зоны, пак контента и словарь `meta` для всего,
+    что нужно вашей игре. JSON-файл, который редактирует оператор.
+  </Param>
+  <Param name="GSMapRotation / GSMapVote">
+    Что играть дальше: режимы, перезарядки, пул с учётом числа игроков, номинации и
+    подсчёт. Или передайте весь вопрос
+    [`gs-vote`](/learn/godot/addons/gs-vote) через `GSVoteMapSource`.
+  </Param>
+  <Param name="GSMapTimeLimit">
+    Секунды, предупреждения, продление с верхней границей и доля rock the vote.
+  </Param>
+  <Param name="GSMapLoader">
+    Разрешает карту в сцену, обращаясь к `gs_cloud_client` **через реестр**, а не по
+    имени — поэтому проект без `gs-cloud` всё равно парсится и загружает карты с
+    диска.
+  </Param>
+  <Param name="GSMapSyncHost.send_fn / GSMapSyncClient.send_fn" type="Callable">
+    Как смена карты доходит до клиентов: объявление, прогресс, готовность, загрузка,
+    отмена. `on_timeout_fn` решает, что делать с отставшим.
+  </Param>
+  <Param name="GSMapSyncClient.accept_unknown_maps">
+    Что клиент загрузит по слову хоста. Включено по умолчанию и безопасно, потому
+    что хост может сказать, *какая* карта, но никогда — что она собой представляет:
+    карта, которой у клиента нет, должна быть доставляемым контентом. Игра, чьи
+    карты — это данные, читаемые сценой из её собственной сборки, указывает эту
+    сцену в `trusted_template_scenes`, и каждая похожая на путь строка в `meta`
+    доставленной карты (`template_path_keys`) ограничена её паком.
+  </Param>
+  <Param name="Что решил первый настоящий транспорт">
+    Запуск синхронизации карт поверх gs-net в настоящей игре прояснил крайние случаи
+    протокола: пиру, подключившемуся посреди карты и сообщившему о готовности,
+    отвечают загрузкой, один раз на пира и карту; смена ждёт только пиров,
+    зарегистрированных к её началу, так что новичок не может её задержать;
+    отклонённая загрузка больше не принимает отклонённую карту; загрузка,
+    обогнавшая своё скачивание, ждёт его; а отчёты о прогрессе ограничены
+    `progress_interval_sec`. Доставленная карта, которую клиент помнит,
+    сравнивается по `content_version` её пака, а не только по собственной `version`,
+    потому что переопубликованная карта сохраняет вторую и меняет первую — при
+    сравнении только по `version` клиент со старым паком играл со старой геометрией.
+  </Param>
+  <Param name="Сигналы">
+    `changing`, `changed`, `change_failed`, `change_finished`,
+    `change_aborted`, `fetching`, `fetch_progress`, `fetch_failed`,
+    `content_ready`, `sync_progress`, `peer_progress`, `peer_timed_out`,
+    `map_over`, `time_warning`, `extended`, `rocked`, `opened`, `voted`,
+    `closed`.
+  </Param>
+</Params>
+
+<Callout type="warning" title="Смена карты — это не смена игры">
+Смена **игры** заменяет модуль, неткод и сцену клиента и заставляет всех пройти
+signon. Смена **карты** заменяет мир и ничего больше и происходит каждые несколько
+минут. `addons/gs_map/net/` — намеренно собственный протокол, а не смена игры из
+gs-server.
+
+До его появления `GSMapSession` подменял мир в собственном процессе и ничего не
+говорил пирам — так что выделенный сервер, меняющий карты, оставлял всех клиентов
+играть в мире, которого больше не было.
+</Callout>
+
+<Callout type="info" title="`ensure` и `is_mounted`, а не `acquire` и `is_ready`">
+Загрузчик с самого дня написания просит у облачного клиента
+`ensure(content_id, version)` и `is_mounted(content_id, version)`. Когда
+`gs-cloud` предложил другую пару, каждая *доставляемая* карта падала с «the
+registered cloud client does not speak the content interface» — а единственный тест
+загрузчика работал вообще без облачного клиента, шёл по ветке с откатом на диск и
+проходил.
+</Callout>
+
+<Related>
+- [`gs-cloud`](/learn/godot/addons/gs-cloud)
+- [`gs-timer`](/learn/godot/addons/gs-timer) — зоны, которые несёт карта
+- [`gs-vote`](/learn/godot/addons/gs-vote)
+</Related>

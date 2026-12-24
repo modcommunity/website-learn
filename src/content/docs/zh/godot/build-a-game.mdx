@@ -1,0 +1,163 @@
+---
+title: "做出你的第一款游戏"
+description: "写给想在 GameSpice 上做游戏的开发者：复制模板、改名、链接插件、用 game.sh 离线运行和连接本地服务器运行、测试，以及每一行代码都依赖的五个 gs-core 理念。"
+navTitle: "制作一款游戏"
+order: 6
+badge: new
+keywords:
+  - "template"
+  - "gs-game-template"
+  - "game.sh"
+  - "third party"
+  - "tutorial"
+  - "coin grab"
+  - "rename"
+  - "GSResult"
+  - "GSNodeRef"
+  - "GSRegistry"
+  - "GSConfig"
+  - "GSLog"
+  - "achievements"
+  - "leaderboards"
+source:
+  - dev02:godot/gs-game-template/README.md
+  - dev02:godot/gs-game-template/CLAUDE.md
+  - dev02:godot/game-fatal-contact/game.sh
+  - dev02:godot/gs-game/docs/client-migration.md
+  - dev02:godot/gs-core/README.md
+  - dev02:CLAUDE.md
+---
+
+[GameSpice 入门](/learn/godot/getting-started)帮你把整套代码装到自己的机器上并跑起一款游戏。本页是下一步：你想**做出**一款任何开服务器的人都能安装、任何有客户端的人都能玩的游戏，除了你的游戏之外无需下载任何东西。
+
+## 1. 从模板开始
+
+[`game-template`](https://github.com/gamespice-platform/game-template) 是一款小而完整的联网游戏 **Coin Grab**，按照平台期望的方式编写：服务器权威、客户端预测、以签名资源包分发，并且能从同一个场景离线游玩。在 GitHub 上点击 **Use this template**，或者克隆它，然后改一次名：
+
+```bash
+git clone --depth 1 https://github.com/gamespice-platform/game-template crate-rush
+cd crate-rush && rm -rf .git && git init -b main
+tools/rename.sh cr crate-rush
+```
+
+前缀（`cr`）让你的文件与服务器上安装的其他游戏区分开来，因为分发的游戏**没有 `class_name`**：脚本会把每个 `tpl_` 文件和 `Tpl` 名称，以及对模板仓库的每处提及，都改成你的。请使用你仓库的确切名称。
+
+<Callout type="warning" title="游戏里不要有 class_name，也不要有裸的 res:// 路径">
+游戏在运行时挂载到一个取决于其版本的路径下，因此它不能声明全局类名，并且必须包装自己文件的路径（模板中的 `TplPaths.rebase()`）。模板的资源包测试套件会拒绝这两种写法，CI 会运行它。
+</Callout>
+
+## 2. 链接插件
+
+插件不会复制进你的仓库。`addons.lock` 列出每个插件及其构建所依据的发布标签，一个脚本会克隆这些标签并链接它们：
+
+```bash
+git clone https://github.com/gamespice-platform/ci ../ci
+../ci/scripts/resolve-deps.sh .
+godot --headless --path . --import
+```
+
+每当某个插件新增 `class_name`，就重新运行一次导入：每个项目都有自己的类缓存，过期的缓存看起来就像插件坏了（`Identifier "GSX" not declared`）。
+
+要使用另一个插件，在 `.gitignore` 中添加一行 `/addons/<name>`，根据这些行重写 lock，然后重新链接：
+
+```bash
+echo /addons/gs_party >> .gitignore
+tools/sync-lock.sh              # or: tools/sync-lock.sh path/to/server-deploy
+../ci/scripts/resolve-deps.sh .
+godot --headless --path . --import
+```
+
+单凭 `.gitignore` 那一行什么也不会发生，因为脚本读取的是 lock 里的列表。`sync-lock.sh` 在找到 `server-deploy` 检出时使用你服务器安装的标签，否则使用最新的发布标签。如果某个插件页面要求使用 `main` 而不是最新标签，事后在 `addons.lock` 中把它的 ref 写成 `main`。
+
+需要在整个系列中工作？[`bootstrap`](https://github.com/gamespice-platform/bootstrap) 能一次为所有仓库完成这些步骤。
+
+## 3. 运行、开服、测试
+
+模板用 `tools/check.sh` 自我检查（导入、解析每个脚本、运行每个套件以及改名）。**参考游戏**还带有一个 `./game.sh`，为你一天中要做的每件事提供一个动词，每款游戏里都是同一个脚本，值得记住：
+
+| 命令 | 作用 |
+| --- | --- |
+| `./game.sh` 或 `./game.sh play` | 在窗口中离线游玩。`--` 之后的参数传给游戏。 |
+| `./game.sh online` | 启动本地服务器和浏览器客户端，并打印链接。`./game.sh online down` 停止它。 |
+| `./game.sh server` | 只启动专用服务器。`server check` 启动它、加载游戏、停止，成功则以 0 退出。 |
+| `./game.sh test` | 解析每个脚本，然后逐个运行每个套件（各有超时），并读取每个套件的 stderr。`test NAME...` 只运行指定套件。 |
+| `./game.sh shot` | 把截图保存到 `screenshots/`。 |
+| `./game.sh soak [MAP] [MIN]` | 无界面运行机器人一段时间并评判结果：见[机器人长时间稳定性测试](/learn/godot/soak-testing)。 |
+| `./game.sh suites` | 列出套件。 |
+
+选项放在命令**之前**：`./game.sh --no-parse test`，绝不是 `test --no-parse`。`online` 和 `server` 使用仓库旁边的 [`server-deploy`](/learn/godot/tooling#tmc-的服务器工具)，并先重新构建游戏的资源包，所以你玩到的就是当前磁盘上的内容。
+
+<Callout type="info" title="也要亲眼看看">
+任何断言都触及不到界面或动作。每一处画面或 UI 改动都应渲染出一帧并亲眼查看；`shot` 就是为此准备的。
+</Callout>
+
+模板的 README 手动走了一遍同样的流程，包括把资源包发布到本地服务器并用两个客户端加入；想了解 `online` 替你做了什么时可以阅读它。
+
+## 4. 每一行代码背后的五个理念
+
+这些是 [gs-core](/learn/godot/addons/gs-core) 中的约定，系列中其余部分都默认遵循。带原因说明的完整版见[约定](/learn/godot/conventions)。
+
+- **不用自动加载。** 自动加载会在每个使用者中占用一个全局名称，且无法实例化两次，这就排除了在同一进程中同时运行服务器和客户端。节点由你自己放置，服务通过 `GSRegistry` 查找。
+- **任何可能失败的操作都用 `GSResult`。** 不返回 `null`，也不返回二元组。检查 `ok`，按 `error.code` 对照 `GSError.CODE_*` 常量分支（绝不按消息分支），并用 `wrap()` 添加上下文。
+- **用 `GSNodeRef` 代替场景路径。** 需要宿主节点的组件导出一个 `GSNodeRef`（相对、绝对、组、注册表、某类型的最近祖先，或缺失时创建），因此放在哪里都能工作。
+- **设置用 `GSConfig`。** 声明 `@export` 属性，它们在各处以相同方式分层叠加：导出的默认值，然后是 JSON 文件，然后是环境变量，最后是命令行。来自环境变量和 argv 的密钥会被拒绝。
+- **日志用 `GSLog`，级别本身就是承诺。** TRACE 是逐帧细节，DEBUG 是一个决策，INFO 是管理员会保留的内容，WARN 是可恢复但应有人查看的问题，ERROR 是失败的操作，FATAL 表示进程无法继续。`print` 是程序的输出，不是日志。
+
+```gdscript
+const CHANNEL := "crate"
+
+func join(uid: String) -> GSResult:
+    var seat := _free_seat()
+    if seat < 0:
+        return GSResult.fail(GSError.CODE_CONFLICT, "server is full")
+    GSLog.info(CHANNEL, "seated", {"uid": uid, "seat": seat})
+    return GSResult.success(seat)
+
+# a caller
+var res := join(uid)
+if not res.ok:
+    GSLog.warn(CHANNEL, "join refused: %s" % res.error)
+    return
+```
+
+由于 `class_name` 是全局的，插件里的一切都带 `GS` 前缀；你游戏的前缀起同样的作用。
+
+## 5. 客户端从 `GSGameClient` 开始
+
+每个游戏客户端都在 `_ready` 中最先添加 [`gs-game`](/learn/godot/addons/gs-game) 的 `GSGameClient`。它是每款游戏都要重复的平台层：加载遮罩、设置与 Escape 菜单、控制台、查看计分板的 Tab、地图菜单的 M，以及遮罩显示或菜单打开时暂停输入。你自己的暂停可加在它的门控上（`gate.hold(&"map", "Loading the map")`，然后 `gate.release(&"map")`）。模板的 `game/tpl_client.gd` 是可照抄的已迁移客户端，gs-game 的 `docs/client-migration.md` 列出了步骤以及游戏迁移后删除哪些内容。
+
+## 6. 玩家在平台上能得到什么
+
+在持有站点凭据的服务器上，模板已经会让玩家登录并记录他们的行为（见[服务器注册](/learn/api/integration/enrolment)）。离线时以及没有凭据的服务器上，游戏玩法相同，不会发送任何数据。
+
+| 功能 | 你得到什么 | 在哪里修改 |
+| --- | --- | --- |
+| 登录 | 玩家的站点账号就是其在你服务器上的身份；访客仍可加入。 | `game/tpl_module.gd` 中的 `_make_identity` |
+| 头像 | 服务器读取它，当你的游戏没有自己的方案时使用通用方案。Coin Grab 画的是圆盘，有角色的游戏则可以画出头像。 | [`GSPlatformIdentity`](/learn/godot/addons/gs-platform) |
+| [统计数据](/learn/api/integration/stats) | `tpl.coins` 和 `tpl.best_score`，保存并发送到站点。 | `game/tpl_progress.gd` |
+| [成就](/learn/api/integration/achievements) | `tpl.first_coin` 和 `tpl.hoarder`，向所有人播报。 | `game/tpl_progress.gd` |
+| [排行榜](/learn/api/integration/leaderboards) | `tpl_coins`，发布到站点。 | `game/tpl_progress.gd` 中的 `boards` |
+| [商店](/learn/api/integration/store) | 在服务器上，Esc 菜单里的游戏内商店页面。 | `GSGameClient` 上的 `use_store_page` |
+| 表情 | 已登录玩家的站点表情，按名称显示在其圆盘上方。需要服务器，因此单机不可用。 | `game/tpl_view.gd` 中的 `gesture` |
+| [应用积分](/learn/api/integration/points) | 获得成就时上报 `tpl_achievement`，前提是服务器有 `app_id` 和密钥（`user://app_points.json` 或 `GS_POINTS_*`）。 | `game/tpl_module.gd` 中的 `_on_earned` |
+
+在服务器上设置 `stats_report 0` 可让统计、成就和排行榜仅保留在本地。用你的前缀重命名这些 ID，并在站点上声明你为自己应用保留的那些。
+
+[云存档](/learn/godot/addons/gs-save)不在模板中：在你的模块里重写 `_cloud_save_slot()` 和 `_cloud_save_loaded()` 即可使用。
+
+<Callout type="info" title="较旧的插件标签">
+默认开启上报、默认显示商店页面和应用积分需要当前版本的 `gs-game`、`gs-platform` 和 `gs-stats`。使用旧标签的服务器运行游戏时不带这些功能。
+</Callout>
+
+## 7. 发布
+
+推送一个 `v*` 标签，[ci](/learn/godot/tooling#ci) 就会打包游戏；站点为其签名并以 `<your site username>/<repository>` 发布，服务器按该名称安装。插件、lock 和 shell 之间的打标签顺序见[发布版本](/learn/godot/releasing)。
+
+<Related>
+- [GameSpice 入门](/learn/godot/getting-started)
+- [约定](/learn/godot/conventions)
+- [扩展点](/learn/godot/extending)
+- [参考游戏](/learn/godot/games)
+- [机器人长时间稳定性测试](/learn/godot/soak-testing)
+- [发布版本](/learn/godot/releasing)
+</Related>

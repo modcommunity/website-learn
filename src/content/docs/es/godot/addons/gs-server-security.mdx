@@ -1,0 +1,169 @@
+---
+title: gs-server-security
+description: "Endurecer un servidor mediante configuración: reglas de ventana deslizante sobre chat, conexiones, autenticación y RCON que escalan de aviso a silencio, expulsión y baneo, anti-cheat que separa lo que el servidor ha demostrado de lo que un humano debería mirar, y listas de baneos externas encadenadas en gs-server."
+navTitle: gs-server-security
+order: 154
+badge: new
+keywords:
+  - "security"
+  - "anti-cheat"
+  - "anticheat"
+  - "spam"
+  - "flood"
+  - "rate limit"
+  - "ban list"
+  - "dry run"
+  - "RCON"
+source:
+  - dev02:godot/gs-server-security/README.md
+---
+
+Reglas sobre eventos, castigos que escalan y una respuesta cuando alguien pregunta por qué. Vigila el chat, las conexiones, la autenticación, la consola remota y los detectores anti-cheat, y todo lo que hace es un documento JSON que un operador puede leer.
+
+Requiere `gs-core` y [`gs-server`](/learn/godot/addons/gs-server). [`gs-moderation`](/learn/godot/addons/gs-moderation), [`gs-chat`](/learn/godot/addons/gs-chat) y [`gs-auth`](/learn/godot/addons/gs-auth) son opcionales y **no se nombran en ninguna parte del código fuente**: a los tres se llega en tiempo de ejecución.
+
+```gdscript
+var guard := GSSecurityManager.new()
+server.add_child(guard)
+
+var watch := GSSecurityWatch.new()      # wires it to everything worth watching
+server.add_child(watch)
+```
+
+## Se entrega en modo de prueba
+
+Cada regla cuenta, registra y rellena `sec_status`, y no castiga a nadie hasta que tú lo digas. Déjalo una semana, lee `sec_status` y luego `sv_security_dryrun 0`.
+
+<Callout type="warning" title="Un guardián que castiga nada más instalarse es un guardián que se desinstala">
+  Con umbrales que nadie ha elegido, contra una cultura de chat que nunca ha visto, el primer falso positivo es el último día que está activado, y entonces el servidor no tiene ningún guardián.
+</Callout>
+
+## La forma de una regla
+
+**Tantos de ese evento, de un sujeto, dentro de esta ventana: entonces da el siguiente paso de la escalera.**
+
+```json
+{
+  "id": "chat_flood",
+  "event": "chat.message",
+  "threshold": 6,
+  "window_sec": 10,
+  "scope": "uid",
+  "cooldown_sec": 15,
+  "steps": [
+    {"action": "warn", "message": "Slow down, please."},
+    {"action": "gag",  "duration_sec": 300},
+    {"action": "gag",  "duration_sec": 1800},
+    {"action": "kick"}
+  ]
+}
+```
+
+Seis mensajes en diez segundos. La primera vez un aviso, luego cinco minutos, luego media hora, luego fuera. Las faltas se recuerdan durante `offence_memory_sec`, así que quien hizo spam esta mañana no vuelve a empezar en «warn» esta noche, y quien lo hizo hace quince días sí.
+
+**La escalera es la razón de que esto sea más que un limitador de frecuencia.** Una regla plana tiene una sola respuesta para la primera falta y la quincuagésima, así que acabas eligiendo entre castigar a un jugador nuevo por teclear rápido y dejar correr a un spammer.
+
+<Callout type="info" title="`cooldown_sec` es el ajuste en el que no habrías pensado">
+  Sin él, una regla cuya acción no detiene el comportamiento (un aviso) vuelve a dispararse con el siguiente mensaje y recorre toda su escalera en un segundo, baneando a alguien por cuatro líneas.
+</Callout>
+
+## Qué vigila
+
+| | |
+| --- | --- |
+| `chat.message` `chat.duplicate` `chat.caps` `chat.link` `chat.refused` `chat.command` | chat de texto, desde la ruta propia del servidor y desde el router de gs-chat |
+| `connect.attempt` `connect.rejected` `connect.churn` | conexiones, incluido el bucle de reconexión en el que ninguna conexión aislada parece mala |
+| `auth.failed` `auth.rejected` | autenticación, cuando gs-auth está instalado |
+| `rcon.auth_failed` `rcon.command` | la consola remota |
+| `command.denied` | alguien tanteando comandos que no tiene |
+| `cheat.*` | los detectores anti-cheat |
+
+**El vocabulario es abierto.** `guard.report_session(&"fc.buy_menu_spam", session)` es una línea, y ese evento obtiene el motor completo: ventanas, umbrales, escaleras, exenciones, el libro de registro, el modo de prueba y `sec_why`. Un enum cerrado habría obligado a cada juego a hacer un fork.
+
+## Ámbito: una persona o una conexión
+
+Si cuentas contra una conexión, no has contado nada: un id de peer muere con el socket, así que «cinco mensajes en diez segundos» se esquiva reconectando.
+
+| | |
+| --- | --- |
+| `uid` | comportamiento propio de una persona: chat, comandos, votos. La sigue a una dirección nueva; no castiga al hermano en la misma conexión. |
+| `address` | todo lo que ocurre *antes* de que haya identidad, que es la mayor parte de un ataque: inundaciones de conexiones, contraseñas RCON erróneas, autenticaciones que nunca se completaron. |
+| `both` | cuenta dos veces, por separado: una regla atrapa «esta cuenta hace spam» y otra «esta dirección hace spam desde una cuenta nueva cada vez». |
+
+## Anti-cheat y la división que importa
+
+Las detecciones son eventos corrientes, así que toda la maquinaria de reglas se aplica a ellas. **Hay dos tipos, y confundirlos es el error que comete todo anti-cheat casero.**
+
+- **Imposible**: el servidor ha vuelto a simular lo que el cliente afirmó y la afirmación no encaja: moverse en un tick más de lo que el código de movimiento puede producir, disparar más rápido de lo que permite el arma, afirmar más tiempo simulado del transcurrido. Son hechos aritméticos, y una regla puede actuar sobre uno.
+- **Sospechoso**: puntería que salta, puntería demasiado suave para ser una mano, disparar dentro del tiempo de reacción humano, una tasa de disparos a la cabeza a tres desviaciones. Cada uno de estos describe también a un jugador muy bueno en un día muy bueno. Se acumulan, avisan, informan a los administradores.
+
+**Las reglas de comportamiento incluidas nunca castigan**, y el detector se niega al arrancar a dejarte configurar una que castigue por una sola detección, porque una comunidad recuerda a un buen jugador baneado por error mucho más tiempo que a un tramposo.
+
+La comprobación más fuerte es volver a simular:
+
+```gdscript
+ac.movement_reference = func(session, from, velocity, command, delta) -> Vector3:
+    return my_controller.simulate(from, velocity, command, delta)
+```
+
+Dado el comando que envió un cliente y el estado del que partió, el movimiento determinista dice exactamente dónde debería haber acabado; cualquier otra cosa es una afirmación que el servidor puede rechazar. La mitad en primera persona de [`gs-player-controller`](/learn/godot/addons/gs-player-controller) se maneja por comandos y es determinista precisamente para que un servidor pueda reconciliarla. Sin algo así, los umbrales de envolvente son el recurso, y se entregan a `0`, es decir desactivados, porque la forma honesta de fijarlos es leer los picos en `sec_ac_status` tras una semana de tu propio juego.
+
+<Callout type="warning" title="Lo que no puede hacer, dicho claramente">
+  No hay componente en el cliente y no lo habrá: un juego de Godot entrega su código de script al jugador, así que todo lo que se ejecute en su máquina puede leerse, parchearse o reproducirse. El escaneo de memoria y la atestación a nivel de controlador necesitan un anti-cheat nativo firmado y no se pueden construir aquí honradamente.
+
+  No detectará un wallhack bien escrito; nada del lado del servidor lo hace de forma fiable. **La mitigación para eso no es detectar, es no enviar los datos**: gestión de interés, en [gs-net](/learn/godot/addons/gs-net). Un cliente al que nunca se le dice dónde está el enemigo no puede dibujarle un recuadro.
+</Callout>
+
+## Listas de baneos externas
+
+Cualquier número de endpoints, fusionados, en caché y consultados en cada entrada.
+
+```json
+{
+  "id": "network",
+  "url": "https://bans.example.net/api/v1/active",
+  "auth": "bearer",
+  "token_file": "user://cfg/network.token",
+  "list_path": "data.bans",
+  "on_failure": "keep_last"
+}
+```
+
+- **Autenticación**: pública, bearer (clave estática o JWT por igual), basic, una cabecera propia, un parámetro de consulta o un HMAC de marca de tiempo y nonce que no envía nada reutilizable.
+- **Formatos**: un array de cadenas a secas, un array de objetos con cualquiera de varios nombres de campo, un objeto envoltorio o `{"uids": [...], "ips": [...]}`. Una lista de bloqueo a la que no puedas apuntar esto es una que copiarás a mano en un archivo, y entonces queda obsoleta.
+- **IDs, direcciones y rangos CIDR.** Un `/24` se compara, no se expande: expandir un `/16` son sesenta y cinco mil entradas por una línea de la lista de alguien.
+- **Las caducidades se respetan.** Una lista que las publica y un consumidor que las ignora es como alguien sigue baneado una semana después de que venciera su día.
+- **Se guarda en caché en disco**, así que un reinicio durante una caída sigue aplicando la lista.
+- **`on_failure`** es `keep_last` (por defecto), `ignore` o `refuse_all`: fallar en abierto o en cerrado, tú decides.
+
+**Se encadena en lugar de sustituir.** gs-moderation se registra con el mismo nombre `gs_ban_source`, y el que estuviera listo en segundo lugar ganaría en silencio, dejando un despliegue con ambos que aplica exactamente uno. Se pregunta a los dos, y los dos deben decir que sí.
+
+<Callout type="info" title="Las credenciales vienen de un archivo">
+  `token_file`, no el entorno ni la línea de comandos. Ambos son legibles por otros procesos y ambos acaban en la salida de `ps` y en informes de errores pegados: la misma regla que [`GSConfig.sensitive_keys`](/learn/godot/conventions) aplica en todas partes.
+</Callout>
+
+## Con y sin gs-moderation
+
+Con él, un silencio es un registro: almacenado, con caducidad, revocable, sobrevive a una reconexión y a un reinicio, y figura en el listado de ese addon junto a los que puso una persona.
+
+Sin él, un silencio son dos booleanos en un objeto de sesión: real, se nota y se pierde al reconectar. Ambos casos se admiten, porque negarse a actuar sin gs-moderation haría que este addon dependiera de otro opcional, y un silencio de cinco minutos sigue valiendo la pena contra el noventa y nueve por ciento que no pensará en reconectarse para librarse.
+
+## Explicarse
+
+```
+] sec_why Someone
+2 record(s) matching 'Someone':
+  2026-09-12T14:02:11  chat_flood  account u-8813  offence 2: 7 x chat.message in 10s -> gag 5m
+  2026-09-12T14:39:40  chat_repeat account u-8813  offence 1: 3 x chat.duplicate in 30s -> warn
+```
+
+Un castigo automático que nadie puede explicar se levanta a ciegas o se rechaza a ciegas, y a la segunda vez el operador apaga el guardián. `sec_forget` es la otra mitad: borra los contadores de alguien después de levantarle un castigo a mano, o el siguiente evento escalará desde donde quedó la escalera y la persona a la que acabas de perdonar volverá a ser silenciada por un solo mensaje.
+
+También `sec_status`, `sec_rules`, `sec_rule <id>`, `sec_log`, `sec_enable` / `sec_disable`, `sec_reload`, `sec_dump`, `sec_test` (aliméntalo con eventos sintéticos para demostrar que una regla se dispara), `sec_bans`, `sec_bans_refresh`, `sec_bans_check`, `sec_ac_status`, `sec_ac_dryrun`, además de `sv_security` y `sv_security_dryrun`, ambas en caliente.
+
+<Related>
+- [gs-server](/learn/godot/addons/gs-server) — aquello a lo que se acopla
+- [gs-moderation](/learn/godot/addons/gs-moderation) — donde un castigo se convierte en un registro
+- [gs-server-query](/learn/godot/addons/gs-server-query) — lo otro que necesita un puerto expuesto
+- [Alojar un servidor](/learn/godot/hosting) — activarlo en un despliegue real
+</Related>

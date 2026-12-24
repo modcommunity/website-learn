@@ -1,0 +1,125 @@
+---
+title: "gs-npc-ai"
+description: "Hoe een NPC beslist — een gedragsboom waarvan de basis de regel afdwingt die handgeschreven bomen fout doen, een toestandsmachine, een blackboard dat vergeet, crowd steering en een eigenschappentabel in plaats van een moeilijkheidsinstelling."
+navTitle: "gs-npc-ai"
+order: 330
+badge: new
+keywords:
+  - "npc"
+  - "ai"
+  - "behaviour tree"
+  - "behavior tree"
+  - "state machine"
+  - "blackboard"
+  - "steering"
+  - "difficulty"
+  - "aim"
+source:
+  - dev02:godot/gs-npc-ai/README.md
+---
+
+`gs-npc-ai` is de beslissingshelft van [gs-npc](/learn/godot/addons/gs-npc): een gedragsboom met echt geheugen voor de lopende toestand, een toestandsmachine voor de vele gevallen waarvoor een boom overdreven is, een per-NPC blackboard dat vergeet en de steering die een menigte bij een deuropening nodig heeft.
+
+Vereist `gs-core` en `gs-npc`. Eén bestand erin noemt gs-npc.
+
+## Gebruik
+
+Een brein bouwt een machine, een boom of beide:
+
+```gdscript
+extends "res://addons/gs_npc_ai/runtime/gs_npc_ai_brain.gd"
+
+func _build() -> void:
+    initial_state = &"idle"
+
+    tree = GSNpcAiSelector.new(&"root", [
+        GSNpcAiSequence.reactive_with(&"chase", [
+            GSNpcAiLeaf.Condition.new(&"has a target", func(_c): return npc.has_target()),
+            GSNpcAiLeaf.Action.new(&"walk at it", _chase),
+        ]),
+        GSNpcAiLeaf.Action.new(&"wander", _wander),
+    ])
+```
+
+<Details title="Voorbeeld: een toestandsmachine en een actie">
+
+```gdscript
+    machine = GSNpcAiMachine.new()
+    machine.add(GSNpcAiState.make(&"idle")
+        .when(func(_c): return npc.has_target(), &"chasing"))
+    machine.add(GSNpcAiState.make(&"chasing")
+        .when(func(_c): return not npc.has_target(), &"searching"))
+    machine.add(GSNpcAiState.make(&"searching")
+        .when(func(_c): return npc.has_target(), &"chasing")
+        .after(3.0, &"idle"))
+```
+
+```gdscript
+func _chase(ctx: GSNpcAiContext) -> int:
+    ctx.put(&"last_seen", target_position(), 6.0)      # remembered for six seconds
+    steer_with_spacing(target_position(), 4.0, ctx.delta)
+    return GSNpcAiNode.Status.RUNNING
+```
+
+</Details>
+
+## Twee regels over bomen
+
+<Callout type="warning" title="Een node die RUNNING teruggaf, wordt hervat, niet herstart">
+Doe je het fout, dan komt er geen fout: een NPC opent dezelfde deur zestig keer per seconde opnieuw, of een aanval eindigt nooit omdat de aanloop steeds herstart. Alles lijkt levend en niets wordt afgemaakt.
+
+`tick()` is hier niet te overschrijven, en de composites bezitten de hervattingsindex, zodat geen node die kan vergeten.
+</Callout>
+
+<Callout type="warning" title="Een bewaking boven een nooit eindigende actie heeft een reactieve sequentie nodig">
+Anders wordt de bewaking precies één keer gevraagd. `GSNpcAiSequence.reactive_with()` is dat; een gewone sequentie is voor stappen in volgorde.
+</Callout>
+
+## Kaartannotaties
+
+Een bot op een geïmporteerde kaart loopt naar de rand van een balkon en stopt, omdat de mesh in de lucht tussen balkon en vloer geen polygoon heeft. `GSNpcAiNavAnnotator` (API 2) meet na het laden wat de kaart heeft, een gebakken `NavigationMesh` en de fysicaruimte, en vraagt geen auteurswerk. Hij vindt verbindingen die de mesh niet legt (een afsprong, een sprong omhoog, een sprong over een gat), schuil- en dekkingsplekken langs muren en de knelpunten waar routes samendrommen. Hij houdt alleen vloeren die een lichaam kan bereiken (seed-, dak- en solid-tests).
+
+```gdscript
+var job := GSNpcAiNavAnnotator.new(nav.mesh, map.get_world_3d())
+var cached := GSNpcAiNavAnnotations.load_file("user://nav/%s.json" % job.cache_key(), job.cache_key())
+if cached.ok:
+    annotations = cached.value
+else:
+    scheduler.submit(job)
+    var res: GSResult = await job.finished
+    if res.ok:
+        annotations = res.value
+        annotations.save("user://nav/%s.json" % annotations.key)
+```
+
+Het is een `GSJob` die in plakjes vordert, omdat een fysicaquery alleen op de hoofdthread mag en dat de enige thread van een browser is. Elke stap eindigt ook na `slice_ms` (standaard 4); zonder dat duurde één stap 40 tot 80 ms op een grote kaart, en het oude vaste plakje kostte op een dichte kaart tien keer zoveel als op een dunne. Hij is deterministisch, dus de cachesleutel (een SHA-256 over mesh, colliders, instellingen en `random_seed`) betekent dat een gecachet bestand en een verse run overeenkomen. `GSNpcAiNavAnnotations` beantwoordt `hiding_spots()`, `cover_from(threat, near)` en `links_of(kind)`; `GSNpcAiNavDebug` tekent het. Wijs `los_fn` toe voor een spel waarvan glas of gebladerte het zicht maar geen rays blokkeert, overschrijf `_keep_link` en `_hide_score`, of `declare()` de verbindingen die de geometrie niet ziet (ladders, teleports). De instellingen zijn ook de cvars `npc_nav_jump_up`, `npc_nav_drop`, `npc_nav_gap` en `npc_nav_spot_spacing`.
+
+## Squads vragen één keer per tick
+
+`surround` liet vroeger elk wachtend lid alle leden doorlopen en elke houderslijst kopiëren, wat bij tachtig zombies kwadratisch is. De squad bewaart nu een antwoord per klokaflezing (`GSNpcAiSquad.memo` / `remember`), zodat de eerste wachter de wachtende groep, hun posities en de kijkrichting van het doel uitrekent en de rest het hergebruikt; `holder_ids()` somt de houders op. Een brein dat tijdens het sturen met afstand `stuck_seconds` (1,5) niet opschiet, vraagt `GSNpcPath.go_rough` van gs-npc om niet-afgevlakte hoeken, en verdraagt een gs-npc die daarvan ouder is.
+
+## Karakter, niet moeilijkheid
+
+Een boom beslist wat een NPC doet. Hij zorgt niet dat twee ervan als verschillende mensen aanvoelen — zelfde boom, zelfde NPC: ze merken op hetzelfde moment op en schieten met dezelfde nauwkeurigheid.
+
+```gdscript
+brain.character = GSNpcAiCharacter.hard().with_seed(npc.seed)
+
+# In the "shoot at it" branch:
+if not ctx.has_reacted(npc.engaged_at):
+    return GSNpcAiNode.Status.RUNNING       # seen it, not acted on it yet
+
+var at := ctx.character.aim_point(muzzle, target.position, target.velocity, 900.0, shot)
+```
+
+`GSNpcAiCharacter` stelt onder meer reactietijd, richtnauwkeurigheid, richtvaardigheid, draaisnelheid van de blik, agressie, zelfbehoud, wraakzucht en een neiging tot kamperen in, met vier presets: `easy()`, `normal()`, `hard()` en `nightmare()`. Het karakter is de moeilijkheid, per NPC, dus een spel kan ze mengen.
+
+Wat een serverbeheerder er bovenop krijgt is een bijstelling, geen moeilijkheidsinstelling die die getallen vervangt: `GSNpcAiSkill` (de cvar `npc_skill`, -1 tot 1 of een presetnaam, 0 is zoals geschreven) schuift elk karakter een fractie richting `easy()` of `nightmare()`, zodat een bruut op een zware server nog steeds trager opmerkt dan een stalker op dezelfde server.
+
+Alles wat willekeurig is, is een hash van de seed van het karakter en een getal dat jij doorgeeft, zodat hetzelfde schot altijd op dezelfde manier mist en een replay overeenkomt met de server die hem opnam. **Geef elke NPC zijn eigen seed**, anders vuren twintig ervan één salvo. Gebruik `npc.seed`, het nummer per spawn van de spawner (vereist [gs-npc](/learn/godot/addons/gs-npc) API 2), niet het object-id: een object-id verschuift als er eerst iets anders wordt gealloceerd, dus de keuzes van elke NPC verschoven door ongerelateerde wijzigingen. De eigen worpen van het brein (de strafe-periode in `hold_range`, de patrouillekeuze) komen er ook uit.
+
+<Related>
+- [gs-npc](/learn/godot/addons/gs-npc) — waarvoor er beslist wordt
+- [gs-npc-ai-director](/learn/godot/addons/gs-npc-ai-director) — hoeveel, en waar
+- [gs-core](/learn/godot/addons/gs-core#reproduceerbare-willekeur) — de geseede streams, in het algemeen
+</Related>

@@ -1,0 +1,281 @@
+---
+title: "Parties"
+description: "De vijf party-endpoints — status, sessies, matches, aanmaken, beëindigen — plus het lezen van een deelnemerslijst, vernemen dat een server geboekt is en de rijbudgetten die ze begrenzen."
+order: 10
+source:
+  - docs/api/integration-api.md
+  - src/app/api/integration/v1/party/reservation
+---
+
+Elke party-route ontvangt de party als string `partyId` in de body (of in het pad bij het lezen), en elk controleert de party eerst tegen de inloggegevens:
+
+| Status | `error` | Waarom |
+| --- | --- | --- |
+| `400` | `Invalid party id.` | De id is geen party-id |
+| `403` | `Party is not on this server.` / `Party does not belong to this app.` | De party valt buiten het item waaraan de inloggegevens gebonden zijn |
+| `403` | `An integration scoped to a … cannot report party state.` | De inloggegevens zijn gebonden aan een ander soort item |
+| `404` | `Party not found.` | Geen dergelijke party |
+| `409` | `Party has ended.` | Rapportage over een afgelopen party; stop met verzenden |
+
+Een payload die niet door de validatie komt, geeft `400` met `error: "Invalid payload."` en een `detail` dat tot vijf foute velden noemt. Fouten bij authenticatie, scope en snelheidslimiet zijn de vage die onder [fouten](/learn/api/errors#fouten-bij-integratie-zijn-bewust-vaag) worden beschreven.
+
+### Een speler in een rapport
+
+Status-, sessie- en matchrapporten beschrijven een speler op dezelfde manier. Alleen `name` is verplicht.
+
+| Veld | Limiet |
+| --- | --- |
+| `name` | 1 tot 128 tekens |
+| `steamId`, `gameId` | Tekst, tot 32 en 128 tekens |
+| `score` | Geheel getal binnen een miljoen in beide richtingen |
+| `kills`, `deaths`, `assist` | Geheel getal van 0 tot een miljoen |
+| `seconds` | Hele seconden van 0 tot een jaar |
+
+`ts` is een positief geheel getal in Unix-seconden, en `nonce` reist mee voor [bescherming tegen herhaling](/learn/api/authentication#bescherming-tegen-replay-bij-schrijven). In een **match**rapport mag elke speler ook `place` dragen, van 1 tot 1.024. `mapName` is maximaal 128 tekens en `gameMode` maximaal 64; een lege waarde betekent "ik weet het niet" en laat de opgeslagen waarde ongemoeid.
+
+## Status rapporteren
+
+<Endpoint method="POST" path="/api/integration/v1/party/state" auth="Integration" scope="PARTY_STATE">
+Het volledige actuele beeld. Stuur dit op een timer, elke 10 tot 30 seconden, onvoorwaardelijk.
+</Endpoint>
+
+```json
+{
+  "partyId": "4471",
+  "mapName": "de_dust2",
+  "gameMode": "Competitive",
+  "players": [
+    { "name": "Ashley", "steamId": "76561198000000000", "score": 22, "kills": 18, "deaths": 11 },
+    { "name": "Sam", "score": 9 }
+  ],
+  "ts": 1753822800
+}
+```
+
+```json
+{ "ok": true, "matched": 1, "ambiguous": 0, "unmatched": 1 }
+```
+
+`unmatched` is het aantal gerapporteerde spelers dat geen lid van de party is — meestal normaal, omdat er ook andere mensen op de server zijn. Een aanhoudend hoge `matched: 0` is het kenmerk van een probleem met het matchen van namen, en dezelfde cijfers komen in je verzoeklog terecht, zodat je het kunt zien zonder iets te instrumenteren.
+
+Tot **256 spelers** per rapport, in `players`, dat standaard een lege lijst is (een lege lijst markeert iedereen als niet in de game).
+
+## Exacte tijden van deelname en vertrek
+
+<Endpoint method="POST" path="/api/integration/v1/party/session" auth="Integration" scope="PARTY_SESSION">
+Eén deelname of vertrek. Vult statusrapporten aan in plaats van ze te vervangen.
+</Endpoint>
+
+```json
+{
+  "partyId": "4471",
+  "event": "leave",
+  "player": { "name": "Ashley", "steamId": "76561198000000000" },
+  "ts": 1753822812
+}
+```
+
+```json
+{ "ok": true, "applied": true }
+```
+
+`applied: false` betekent dat geen partylid bij die speler paste. Dat is een `200`, geen fout, omdat je niet kunt weten welke van je spelers lid van de site zijn en opnieuw proberen niet helpt.
+
+Statusrapporten houden de deelnemerslijst eerlijk; sessies maken de **timing** exact in plaats van afgerond op je rapportage-interval. Voor een correcte lijst heb je geen sessies nodig.
+
+## Rondes
+
+<Endpoint method="POST" path="/api/integration/v1/party/match" auth="Integration" scope="PARTY_STATE + PARTY_STATS">
+Een ronde is gestart of afgelopen.
+</Endpoint>
+
+```json
+{
+  "partyId": "4471",
+  "event": "end",
+  "mapName": "de_dust2",
+  "gameMode": "Competitive",
+  "players": [
+    { "name": "Ashley", "score": 31, "kills": 24, "deaths": 14, "place": 1, "seconds": 1820 }
+  ],
+  "ts": 1753824600
+}
+```
+
+```json
+{ "ok": true, "matchId": "913", "recorded": 1 }
+```
+
+`event` is `start` of `end`, en er worden maximaal 256 spelers geaccepteerd.
+
+`event: "start"` sluit elke open ronde en opent een nieuwe. `event: "end"` sluit de huidige en legt de resultaten vast.
+
+`end` sturen **zonder open ronde** opent er een en sluit die meteen — zo levert een rapporteur die alleen resultaten uitstuurt toch een bruikbare geschiedenis op.
+
+`recorded` telt de resultaten die aan een gematcht lid zijn toegeschreven. Scores van niet-gematchte spelers worden weggegooid in plaats van bij niemand opgeslagen.
+
+## Een party aanmaken
+
+<Endpoint method="POST" path="/api/integration/v1/party/create" auth="Integration" scope="PARTY_WRITE">
+Een party aanmaken namens de inloggegevens.
+</Endpoint>
+
+```json
+{ "name": "Ranked queue", "maxUsers": 10, "type": "PUBLIC" }
+```
+
+```json
+{ "ok": true, "partyId": "4472", "url": "/parties/4472-ranked-queue" }
+```
+
+<Callout type="warning" title="De host is de eigenaar van de inloggegevens">
+Nooit een speler die je noemt. Een integratie handelt als het lid dat haar heeft aangemaakt — dat is het enige account dat erop aangesproken kan worden en het enige dat haar kan intrekken.
+</Callout>
+
+De body is volledig optioneel: `name` (maximaal 128 tekens), `maxUsers` (2 tot 256, standaard 8), `type` (standaard `PUBLIC`), `serverId` en `categoryId`. Het antwoord bevat `partyId` en `url`.
+
+`type` is beperkt tot `PUBLIC` of `FRIENDS`. Een door een machine aangemaakte wachtwoordparty zou een wachtwoord hebben dat alleen de machine kent; een privéparty zou een uitnodigingslijst hebben die niemand kan beheren.
+
+Inloggegevens met serverscope maken parties op de eigen server aan (en een `404` zegt dat die server niet meer bestaat). Met appscope mogen ze een `serverId` noemen. Elk ander soort inloggegevens wordt geweigerd met `403`.
+
+De controles lopen in deze volgorde: eerst geeft een foute body `400`; dan een eigenaar die al een actieve party host `409` (een `code` van `conflict`, en het kost niets van het dagbudget van de inloggegevens); dan een opgebruikt budget `429` (een `code` van `rate_limited`). De `429` draagt `retryAfter` in seconden in de body en als `Retry-After`-header als de weigering een wachttijd noemt (het eigen budget van de inloggegevens doet dat altijd; het dagcijfer van de eigenaar spreekt van uren en heeft er dus geen). Een `409` of `429` bij het aanmaken betekent: niet meteen opnieuw proberen.
+
+## Een party beëindigen
+
+<Endpoint method="POST" path="/api/integration/v1/party/end" auth="Integration" scope="PARTY_WRITE">
+De party beëindigen.
+</Endpoint>
+
+```json
+{ "partyId": "4471" }
+```
+
+Het antwoord is `{ "ok": true, "ended": true, "members": 4, "seconds": 5400 }`, waarbij `ended` `false` is als iets anders haar al had beëindigd. Beëindigt haar met reden `SERVER` — **niet** `HOST`. De geschiedenis van de party moet zeggen wat er werkelijk gebeurde, en "de gamekant heeft haar gesloten" is niet hetzelfde als de host die op Beëindigen drukt.
+
+## Een party lezen
+
+<Endpoint method="GET" path="/api/integration/v1/party/{id}" auth="Integration" scope="PARTY_READ">
+De party en haar deelnemerslijst.
+</Endpoint>
+
+```json
+{
+  "ok": true,
+  "party": {
+    "id": "4471",
+    "name": "Ranked queue",
+    "type": "PUBLIC",
+    "techType": "THIRD_PARTY_SUPPORTED",
+    "maxUsers": 10,
+    "users": 4,
+    "stage": "PLAYING",
+    "startTime": "2026-07-29T20:00:00.000Z",
+    "endTime": null,
+    "mapName": "de_dust2",
+    "gameMode": "Competitive",
+    "hostId": "clx…",
+    "appId": 3,
+    "serverId": 4821
+  },
+  "members": [
+    {
+      "userId": "clx…",
+      "displayName": "Ashley",
+      "gameName": "Ashley",
+      "role": "HOST",
+      "presence": "CONFIRMED",
+      "score": 22,
+      "kills": 18,
+      "deaths": 11,
+      "assist": 0,
+      "joinedAt": "2026-07-29T20:00:00.000Z"
+    }
+  ]
+}
+```
+
+`stage` is `LOBBY`, `SEARCHING`, `READY` (de ronde verbinden en klaarstaan) of `PLAYING` — hetzelfde veld dat de [party van de app-API](/learn/api/app/social#het-party-object) meldt. Het is na de rest van deze structuur toegevoegd, dus een oudere lezer die onbekende velden negeert, merkt er niets van.
+
+<Callout type="info" title="Dit is de enige plek waar anonimiteit niet wordt toegepast">
+Je hele taak is onze deelnemerslijst te vergelijken met de spelerslijst van de game, en een voor jou verborgen lid zou nooit gematcht kunnen worden — zijn speeltijd en score zouden dus stilletjes nooit worden vastgelegd. [De boekingsfeed](#vernemen-dat-een-server-geboekt-is) is om dezelfde reden de andere uitzondering.
+
+*Bezoekers* van de site zien de geanonimiseerde lijst; de gameserver waarmee een lid bewust verbinding maakte, ziet wie er is. Hij geeft weergavenamen en id's terug en **verder niets** — geen e-mail, geen profiel.
+</Callout>
+
+## Vernemen dat een server geboekt is
+
+<Endpoint method="GET" path="/api/integration/v1/party/reservation" auth="Integration" scope="PARTY_READ">
+De boeking waaronder deze server **op dit moment** valt, en voor wie. Alleen inloggegevens met serverscope.
+</Endpoint>
+
+Een party die via het speelcentrum een server boekt — ook een privé, vergrendelde boeking — bereikt de gameserver via dit en niets anders. Zo verneemt een server die zijn plekken voor een party moet vasthouden *welke* party. [gs-party](/learn/godot/addons/gs-party) vraagt het elke 30 seconden op.
+
+Niets in het verzoek noemt een server: het is die van de inloggegevens zelf. Inloggegevens met appscope worden geweigerd met een `400`, omdat een reservering bij één server hoort.
+
+```json
+{
+  "ok": true,
+  "reservation": {
+    "id": "88", "partyId": "4471", "serverId": 4821, "status": "ACTIVE", "private": true,
+    "startsAt": "2026-09-23T20:00:00.000Z", "endsAt": "2026-09-23T22:00:00.000Z",
+    "releasedAt": null, "requestedById": "clx…", "note": null
+  },
+  "party": { "id": "4471", "name": "Scrim", "maxUsers": 10, "hostId": "clx…", "endTime": null },
+  "members": [ { "userId": "clx…", "displayName": "Ashley", "role": "HOST" } ]
+}
+```
+
+`{ "ok": true, "reservation": null }` als er geen is.
+
+<Callout type="warning" title="Alleen een nu geldende boeking wordt gemeld">
+Een `ACTIVE` boeking waarvan het venster het heden bevat. Een voor later goedgekeurde boeking wordt niet vroeg gemeld, anders zou de server vóór de tijd van de party zijn vaste spelers gaan weigeren.
+</Callout>
+
+`members` zijn de deelgenomen leden van de party, **niet geanonimiseerd**, omdat het de taak van de server is ze te herkennen. Match op `userId` — de uid van een gs-server-sessie na gs-auth is `backbone:<userId>` — nooit op `displayName`, dat voor de eigen berichten van de server is: matchen op namen zou een vreemdeling binnenlaten die zich de host noemt.
+
+## Een speler opzoeken
+
+<Endpoint method="GET" path="/api/integration/v1/user/lookup" auth="Integration" scope="USER_LOOKUP">
+Een naam in de game naar een lid herleiden.
+</Endpoint>
+
+```
+GET /api/integration/v1/user/lookup?partyId=4471&name=Ashley
+```
+
+`partyId` is verplicht, plus minstens `name` of `steamId` (anders zegt een `400` `Provide a name or a steamId.`). Een speler die bij niemand past, antwoordt `{ "ok": true, "found": false, "ambiguous": false }`.
+
+```json
+{
+  "ok": true,
+  "found": true,
+  "ambiguous": false,
+  "via": "steamId",
+  "user": { "id": "clx…", "displayName": "Ashley" }
+}
+```
+
+Bewust het smalst mogelijke orakel. Het antwoordt **alleen** binnen een party waarop je inloggegevens recht hebben, **alleen** voor leden die al zelf aan die party deelnemen, en geeft een id en weergavenaam en verder niets. Een algemene zoekactie van naam naar account zou voor een aanvaller meer waard zijn dan al het andere in deze API samen.
+
+`ambiguous: true` betekent dat meer dan één lid die naam zou kunnen zijn, dus we zeggen niet wie.
+
+## Rijbudgetten
+
+Elk hiervan **degradeert in plaats van te weigeren**, behalve waar vermeld — een echte, langdurige implementatie overschrijdt er uiteindelijk een aantal, en daar een fout van maken zou werkende software kapotmaken op precies het moment dat niemand kijkt.
+
+| Limiet | Standaard | Bij het plafond |
+| --- | --- | --- |
+| Vastgelegde matches per party | 500 | `match start` opent niets. Het antwoord bevat `capped: true`, een `note` en een null-`matchId` |
+| Aangemaakte parties per inloggegevens per dag | 200 | **`429`** met `retryAfter` in seconden — dit IS een fout, omdat alles wat je daarna doet over een party gaat die niet bestaat |
+| Aangemaakte parties per eigenaar per dag | 50, per rol | Geweigerd. Jouw parties zijn de parties van je eigenaar en tellen mee voor hetzelfde cijfer als zijn eigen account; de `429` wordt benoemd, zie hierboven |
+
+<Callout type="info" title="Waarom er een dagbudget voor parties bestaat">
+De regel van één actieve party voorkomt al dat inloggegevens er tegelijk meer dan één houden — maar aanmaken → beëindigen → aanmaken overtreedt die nooit en voegt elke keer een rij toe.
+</Callout>
+
+<Related>
+- [Chatrelay](/learn/api/integration/chat)
+- [Een game integreren](/learn/parties/integration)
+- [Parties, conceptueel](/learn/parties)
+- [Parties in de app-API](/learn/api/app/social) — de spelerhelft
+</Related>

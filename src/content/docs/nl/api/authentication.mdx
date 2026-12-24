@@ -1,0 +1,205 @@
+---
+title: Authenticatie
+description: De drie tokennaamruimten, bearer tegenover ondertekende assertions, en hoe je een verzoek ondertekent zonder ooit een geheim te versturen.
+order: 10
+keywords:
+  - "api key"
+  - "token"
+  - "bearer"
+  - "hmac"
+  - "signature"
+  - "oauth"
+  - "secret"
+  - "credentials"
+source:
+  - docs/api/public-content-api.md
+  - docs/api/integration-api.md
+---
+
+## Drie naamruimten
+
+| Voorvoegsel | Oppervlak | Vertegenwoordigt |
+| --- | --- | --- |
+| `tmc_` | [Openbare content-API](/learn/api/content) | Een lid dat zijn eigen content scriptt |
+| `tmci_` | [Integratie-API](/learn/api/integration) | Een programma dat over één item rapporteert |
+| — | [App API](/learn/api/app) | De officiële client die namens een lid handelt |
+
+De voorvoegsels verschillen **bewust**, zodat inloggegevens nooit aan het verkeerde
+oppervlak kunnen worden aangeboden: een contentsleutel die naar de integratie-API gaat, wordt
+op zijn voorvoegsel geweigerd, voordat iets hem opzoekt.
+
+## Een contentsleutel maken
+
+Ga naar **Dashboard → API keys** (`/dashboard/api-keys`), vul het formulier in en klik op
+**Create key**.
+
+![Het formulier Create a new key](/learn/img/api/api-key-form.webp)
+
+| Veld | Wat je invult |
+| --- | --- |
+| **Name** | Een label zodat je weet welke sleutel welke is |
+| **Authentication** | Bearertoken of ondertekende assertion, beide hieronder beschreven |
+| **Scope** | **User (all my content)** of **Single content item** |
+| **Rate limit (per hour)** | Begint op 3000 |
+| **Read**, **Write**, **Delete** | Wat de sleutel mag. In het begin is alleen Read aangevinkt |
+| **Expiration** | Optioneel |
+| **IP whitelist** | Optioneel, één adres per regel of gescheiden door komma's. Leeg staat elk adres toe |
+
+Je sleutels staan onder het formulier, elk met **Regenerate** en **Delete**, en
+een auditlog legt de gedane verzoeken vast. Een verzoek waarvoor de sleutel geen toestemming heeft
+is een `403`, en een ingetrokken sleutel een `401`.
+
+![Een ingetrokken sleutel bij Your keys, onder de gebruikstellers](/learn/img/api/api-key-list.webp)
+
+Een contentsleutel werkt niet op de integratie-API, die met `401` antwoordt.
+
+## Bearertokens
+
+De standaard, en wat elke bestaande sleutel gebruikt.
+
+```
+Authorization: Bearer tmc_xxxxxxxxxxxxxxxxxxxxxxxx
+```
+
+De content-API accepteert ook een kaal token zonder het voorvoegsel `Bearer `. De
+integratie-API accepteert daarnaast `X-TMC-Integration: <token>`, voor HTTP-clients
+die `Authorization` niet kunnen instellen.
+
+**Het token wordt één keer getoond, bij het aanmaken.** Alleen de SHA-256 wordt opgeslagen, dus een verloren
+token wordt vervangen in plaats van teruggehaald.
+
+## Ondertekende assertions (Ed25519)
+
+De sterkere optie, beschikbaar voor zowel contentsleutels als integraties. Inloggegevens
+die in **JWT-modus zijn gemaakt, versturen nooit een geheim**: jij houdt de
+privésleutel, wij slaan alleen de openbare helft op, zodat een volledige dump van onze database
+niets oplevert.
+
+Elk verzoek draagt in plaats daarvan een kortlevende ondertekende assertion:
+
+```
+header   { "alg": "EdDSA", "typ": "JWT", "kid": "<your key id>" }
+payload  { "iss": "<your key id>", "iat": <unix>, "exp": <unix>, "jti": "<random>" }
+
+Authorization: Bearer <base64url header>.<base64url payload>.<base64url signature>
+```
+
+Elk van deze regels wordt afgedwongen:
+
+<Params>
+  <Param name="alg" required>
+    **`EdDSA` is het enige geaccepteerde algoritme.** Er valt niet over te onderhandelen en het
+    token mag er geen kiezen — `alg: none` en elke aanval met algoritmeverwarring
+    worden geweigerd voordat een sleutel wordt geladen.
+  </Param>
+  <Param name="iss" required>
+    Moet gelijk zijn aan `kid`, en `kid` moet de sleutel-id zijn die bij je inloggegevens staat. Die
+    heeft het voorvoegsel `tmcak_` bij een contentsleutel en `tmck_` bij een integratie, en is **geen** geheim.
+  </Param>
+  <Param name="iat" type="unix seconds" required>
+    Binnen 300 seconden van onze klok.
+  </Param>
+  <Param name="exp" type="unix seconds" required>
+    `exp - iat` mag niet meer dan **300 seconden** zijn, wat het token ook beweert. Het
+    doel van de modus is dat een onderschept verzoek snel onbruikbaar wordt.
+  </Param>
+  <Param name="jti" required>
+    Uniek per verzoek en onthouden zolang het venster duurt, dus een
+    onderschepte assertion kan daarbinnen ook niet opnieuw worden afgespeeld. Hergebruik is een
+    `400`.
+  </Param>
+</Params>
+
+### Er een ondertekenen
+
+```js
+import { createPrivateKey, randomBytes, sign } from 'node:crypto'
+
+const b64u = (v) => Buffer.from(JSON.stringify(v)).toString('base64url')
+const now = Math.floor(Date.now() / 1000)
+
+const head = b64u({ alg: 'EdDSA', typ: 'JWT', kid: KEY_ID })
+const body = b64u({
+    iss: KEY_ID,
+    iat: now,
+    exp: now + 60,
+    jti: randomBytes(16).toString('hex'),
+})
+const sig = sign(
+    null,
+    Buffer.from(`${head}.${body}`),
+    createPrivateKey(PRIVATE_KEY_PEM)
+).toString('base64url')
+
+const assertion = `${head}.${body}.${sig}`
+```
+
+De privésleutel (PKCS#8 PEM) wordt één keer getoond, bij het aanmaken, en is niet te herstellen.
+Raak je hem kwijt, dan genereer je de sleutel opnieuw, wat een nieuw sleutelpaar en een nieuwe sleutel-id oplevert.
+
+### De modus staat vast
+
+Welke vorm je hebt gestuurd, wordt bepaald door de **syntaxis**, niet door iets wat je opgeeft:
+een bearergeheim is het voorvoegsel plus hex; een assertion bestaat uit drie
+base64url-segmenten.
+
+Inloggegevens kunnen alleen in hun eigen modus worden gebruikt. Een bearergeheim
+aanbieden voor een JWT-sleutel, of een assertion voor een bearersleutel, geeft `401`. Van modus
+wisselen betekent nieuwe inloggegevens maken — het geheime materiaal is anders.
+
+Alles na de authenticatie is voor beide gelijk: dezelfde rechten, dezelfde
+scopebinding, dezelfde rate limits.
+
+## Wat inloggegevens mogen
+
+### Contentsleutels
+
+| Instelling | Regelt |
+| --- | --- |
+| `canRead` | `GET` |
+| `canWrite` | `POST`, `PUT`, `PATCH` |
+| `canDelete` | `DELETE` |
+
+Daarbovenop geldt: **een sleutel kan nooit meer dan zijn eigenaar in de interface kan**. Elke
+schrijfactie doorloopt dezelfde toegangscontrole als het bewerkformulier: je moet de
+eigenaar van het item zijn, er schrijfrecht op hebben of tot het team behoren.
+
+Er kunnen nog twee beperkingen gelden:
+
+- **Scope.** Een sleutel met scope `CONTENT` is vastgezet op één item. Hij werkt voor het
+  type en id van dat item en niets anders.
+- **IP whitelist.** Verzoeken van andere adressen worden geweigerd. Een lege
+  whitelist staat alle adressen toe.
+
+### Integraties
+
+Een integratie is gekoppeld aan **precies één contentitem** en aan een reeks
+[scopes](/learn/api/integration#scopes). Inloggegevens met serverscope mogen alleen
+parties op die server aanraken; met app-scope alleen parties voor die app.
+
+Een integratie met een **lege** scopelijst kan zich authenticeren en niets lezen —
+een handige verbindingstest die geen toegang weggeeft.
+
+## Bescherming tegen replay bij schrijven
+
+Schrijf-endpoints van de integratie accepteren twee optionele velden:
+
+```json
+{ "ts": 1753822800, "nonce": "a1b2c3" }
+```
+
+- **`ts`** — Unix-**seconden**, geen milliseconden. Moet binnen vijf minuten van
+  onze klok liggen.
+- **`nonce`** — een willekeurige string, uniek per verzoek. Wordt onthouden zolang het
+  venster duurt.
+
+De nonce is optioneel, zodat de eenvoudigste rapporteur toch werkt, maar een
+plugin die er een kan genereren, zou dat moeten doen. Een tijdstempel zonder nonce geeft een
+aanvaller een replayvenster van vijf minuten; een nonce zonder tijdstempel zou betekenen
+dat elke nonce voor altijd onthouden moet worden.
+
+<Related>
+- [Rate limits](/learn/api/rate-limits)
+- [Fouten](/learn/api/errors)
+- [Je inloggegevens beheren](/learn/account/credentials)
+</Related>

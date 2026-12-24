@@ -1,0 +1,182 @@
+---
+title: "Statistieken"
+description: "Cijfers per speler die een game bijhoudt: declareren, metingen indienen en hoe een meting de al opgeslagen waarde ontmoet."
+navTitle: "Statistieken"
+order: 40
+keywords:
+  - "counter"
+  - "gauge"
+  - "kills"
+  - "playtime"
+  - "metrics"
+  - "telemetry"
+  - "player stats"
+source:
+  - docs/api/integration-api.md
+  - src/app/api/integration/v1/stats
+  - src/app/api/app/v1/stats
+---
+
+Statistieken zijn de getallen die een game **per speler** bijhoudt: kills, sprongen, gelopen meters, gespeelde seconden, een level, een topsnelheid.
+
+<Callout type="info" title="Een statistiek is geen ranglijst">
+Een [ranglijst](/learn/api/integration/leaderboards) is één getal per speler, geordend. Een statistiek is veel getallen per speler, opgeteld, en niets hier ordent iets bij het schrijven.
+
+‘Meeste kills’ is een lijst die een game over haar statistiek `kills` kan declareren, of de `top`-uitlezing hieronder. **De statistiek is het feit en de lijst is een weergave ervan.**
+</Callout>
+
+Net als bij ranglijsten noemt niets in de body een app of server: het token bepaalt van wie de statistieken zijn. Inloggegevens met app-scope houden die van de game; met serverscope die van die server zelf.
+
+## Een statistiek declareren
+
+<Endpoint method="POST" path="/api/integration/v1/stats/define" auth="Integration" scope="STATS_WRITE">
+De statistieken declareren die de game bijhoudt. Idempotent: stuur bij het opstarten de hele tabel en alleen de gewijzigde bewegen.
+</Endpoint>
+
+```json
+{
+  "stats": [
+    { "key": "kills",     "name": "Kills",     "kind": "COUNTER" },
+    { "key": "level",     "name": "Level",     "kind": "GAUGE" },
+    { "key": "top_speed", "name": "Top speed", "kind": "BEST", "unit": "m/s", "decimals": 1 },
+    { "key": "best_lap",  "name": "Best lap",  "kind": "LOWEST", "decimals": 3 }
+  ],
+  "ts": 1735689600,
+  "nonce": "…"
+}
+```
+
+```json
+{ "ok": true, "created": 4, "updated": 0 }
+```
+
+Limieten: **25 statistieken per verzoek, 200 per eigenaar.** Per statistiek is `key` een identificatie van hoogstens 64 tekens (letters, cijfers, punt, underscore, dubbele punt, koppelteken, beginnend met een letter of cijfer), `name` 1 tot 120 tekens, `description` hoogstens 500, `kind` standaard `COUNTER`, `decimals` 0 tot 6 (standaard 0), `unit` hoogstens 16 tekens en `visible` standaard `true`. `define` en `submit` accepteren `POST` en `PUT`; de twee uitlezingen zijn alleen `GET`, en elk ander werkwoord is een `405` met een `Allow`-header. Inloggegevens die niet aan een app of een van haar servers zijn gebonden geven `400`.
+
+### Het soort is het hele contract
+
+Het zegt hoe een nieuwe meting de opgeslagen waarde ontmoet, en het is het enige waarover de tellende server, de bundelende melder en deze site het allemaal eens moeten zijn:
+
+| Soort | Bij een nieuwe meting |
+| --- | --- |
+| `COUNTER` | **Telt** die op. Kills, sprongen, meters, gespeelde seconden |
+| `GAUGE` | **Vervangt** de opgeslagen waarde. Een level, een rang, een rating |
+| `BEST` | Behoudt de **hoogste**. Topsnelheid, langste reeks |
+| `LOWEST` | Behoudt de **laagste**. Een persoonlijk record waarbij lager wint |
+
+Een eerste meting blijft staan zoals ze is, ongeacht het soort: de eerste delta van een teller is zijn eerste totaal, en een `LOWEST` vergeleken met een impliciete nul zou nooit verslagen kunnen worden.
+
+<Callout type="danger" title="Een soort verandert nooit">
+Een `define` die een bestaande statistiek met een ander soort noemt, wordt voor die statistiek geweigerd in `refused[]`, en de rest wordt toegepast.
+
+Bij een teller die als gauge wordt geherdefinieerd zou elk opgeslagen totaal als meting worden herlezen, en elke waarde zou vanaf dan fout zijn **zonder dat er iets faalt**. Declareer liever een nieuwe sleutel.
+</Callout>
+
+## Metingen indienen
+
+<Endpoint method="POST" path="/api/integration/v1/stats/submit" auth="Integration" scope="STATS_WRITE">
+Tot vijftig spelers per verzoek, elk één meting per statistiek.
+</Endpoint>
+
+```json
+{
+  "players": [
+    {
+      "player": "srv-scoped-pseudonym",
+      "name": "Christian",
+      "stats": { "kills": 3, "level": 5, "top_speed": 41.2, "best_lap": 40.117 }
+    }
+  ],
+  "ts": 1735689600,
+  "nonce": "…"
+}
+```
+
+```json
+{ "ok": true, "players": 1, "readings": 4 }
+```
+
+`players` bevat 1 tot 50 items. Elke `player` is de sleutel van de server (tot 64 tekens uit letters, cijfers, punt, underscore, dubbele punt, koppelteken), `name` is 1 tot 64 tekens en `stats` is een map van 1 tot 200 metingen, elk een eindig getal binnen ±1e12. Een geweigerde meting wordt genoemd in `refused`, dat wordt weggelaten als het leeg is.
+
+**Wat binnenkomt is een delta, geen totaal.** Een melder voegt alles wat een speler overkwam sinds de vorige verzending samen tot één rij, volgens dezelfde soortregels: `kills: 3` betekent ‘tel drie op’ en `top_speed: 41.2` betekent ‘de beste sinds de vorige keer was 41.2’. Elke meting wordt vervolgens volgens het soort van de statistiek met de opgeslagen waarde samengevoegd.
+
+Daardoor kunnen twee servers dezelfde speler melden zonder elkaar te overschrijven, en maakt de volgorde waarin batches aankomen niet uit.
+
+**De statistiek moet al bestaan.** Een meting voor een niet-gedeclareerde wordt op naam geweigerd in `refused[]` — ze heeft geen soort, dus niets zou de tweede meting kunnen samenvoegen —, en de rest van de batch wordt toegepast.
+
+Een samengevoegde waarde voorbij ±1e12 wordt **afgekapt in plaats van geweigerd**, omdat de delta die haar eroverheen duwde op zich in orde was. Een statistiek bewaart waarden voor **50 000 spelers** en snoeit daarboven de slechtste volgens het eigen soort.
+
+`player` is nooit een gebruikers-id van de site en wordt nooit daartoe herleid — dezelfde regel als bij een [ranglijstvermelding](/learn/api/integration/leaderboards#player-is-nooit-een-siteaccount), om dezelfde reden. Omdat de sleutel tot de *inloggegevens* is beperkt, is een speler op twee servers van één game twee sleutels die niets kan koppelen. **Dat is de privacy-eigenschap, geen gat.**
+
+## Ze teruglezen
+
+<Endpoint method="GET" path="/api/integration/v1/stats/player" auth="Integration" scope="STATS_READ">
+Alle waarden die één speler onder de eigenaar van de inloggegevens heeft.
+</Endpoint>
+
+```
+GET /api/integration/v1/stats/player?player=srv-scoped-pseudonym
+```
+
+```json
+{
+  "ok": true,
+  "player": "…",
+  "name": "Christian",
+  "stats": [
+    { "key": "kills", "name": "Kills", "kind": "COUNTER", "unit": "", "decimals": 0, "value": 412 }
+  ]
+}
+```
+
+`player` is verplicht. Voor een scorebord dat cijfers over de hele speeltijd naast die van de sessie toont. Een speler zonder gegevens levert een lege `stats`-lijst en een `name` `null` op.
+
+<Endpoint method="GET" path="/api/integration/v1/stats/top" auth="Integration" scope="STATS_READ">
+Eén statistiek gelezen als rangschikking.
+</Endpoint>
+
+```
+GET /api/integration/v1/stats/top?stat=kills&offset=0&limit=25&player=srv-scoped-pseudonym
+```
+
+```json
+{
+  "ok": true,
+  "stat": { "key": "kills", "name": "Kills", "kind": "COUNTER", "unit": "", "decimals": 0, "players": 1204 },
+  "rows": [ { "rank": 1, "player": "…", "name": "…", "value": 9130 } ],
+  "self": { "rank": 37, "player": "…", "name": "…", "value": 412 }
+}
+```
+
+`stat` is verplicht, `offset` is 0 tot 100.000 (standaard 0), `limit` is 1 tot 100 (standaard 25), en `player` is optioneel en vult `self` (anders is het `null`). Een nooit gedeclareerde statistiek is een `404` met `No such stat.`
+
+Een `LOWEST` wordt oplopend gerangschikt, al het andere aflopend. Rangen zijn afgeleid en `self` is het aantal strikt betere waarden plus één, precies zoals [de ranglijstuitlezing](/learn/api/integration/leaderboards#een-lijst-teruglezen) het doet.
+
+## Zelfgerapporteerde cijfers
+
+De **eigen client** van een speler mag metingen over zichzelf indienen, met de inloggegevens van de speler in plaats van die van een integratie:
+
+<Endpoint method="POST" path="/api/app/v1/stats/submit" auth="App token">
+`{ "app": 12, "stats": { "launches": 1 } }`
+</Endpoint>
+
+`GET /api/app/v1/stats/me?app=<id>` en `GET /api/app/v1/stats/top?app=<id>&stat=<key>` lezen ze terug. De `app` komt uit een gamesessietoken als dat er is en is verplicht bij een apparaattoken; een gamesessie die een andere app noemt, wordt geweigerd in plaats van gehoorzaamd.
+
+De statistiek moet er een zijn die de app via `define` heeft gedeclareerd — **een client kan niet declareren.**
+
+Ze komen op **dezelfde rijen** die een integratie met app-scope indient en leest, omdat de sleutel van de client de sleutel van het lid is voor de scope `app:<id>`: precies waar het doel van inloggegevens met app-scope naar herleidt, en precies wat [`play/scope-key`](/learn/api/app/play#de-spelersleutel-met-scope) de client voor die scope geeft. De eigen dienst van de app leest dus het zelfgerapporteerde dagboek van een speler en de cijfers van haar servers met één `stats/player`-aanroep, en een server die de game draait ziet die speler onder hetzelfde id.
+
+<Callout type="warning" title="Niets bewijst een zelfgerapporteerd cijfer">
+Een game houdt alles wat competitief is op haar server en gebruikt dit voor opstarts, tijd in menu's, voorkeuren — **een dagboek, geen scorebord.**
+</Callout>
+
+## Waarom dit geen kolom in een tabel is
+
+De eigen rostertabel van de site telt meer dan honderd miljoen rijen, krijgt geen nieuwe indexen en elke kolom erop wordt voor altijd op elke rosterrij die de scanner schrijft in rekening gebracht. De kolommen zijn wat *wij* meten over elke server van elke game; de statistieken van een game benoemt de game zelf, en een vaste set nullable kolommen overleeft noch de tweede game noch het derde jaar.
+
+Een tabel per game is het andere foute antwoord — een migratie per game en geen gedeeld oppervlak. Dus: **een gedeclareerd schema, en rijen die daarop gesleuteld zijn.**
+
+<Related>
+- [Ranglijsten](/learn/api/integration/leaderboards)
+- [Avatars](/learn/api/integration/avatars): waar de spelersleutel met scope vandaan komt
+- [Integratie-API](/learn/api/integration)
+</Related>

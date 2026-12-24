@@ -1,0 +1,255 @@
+---
+title: "队伍、好友与在线状态"
+description: "游戏客户端的社交接口：加入和管理队伍、准备回合、预订、好友请求，以及告诉好友玩家在哪里。"
+navTitle: "队伍与好友"
+order: 45
+badge: new
+keywords:
+  - "party"
+  - "friends"
+  - "friend request"
+  - "presence"
+  - "online status"
+  - "ready check"
+  - "invite"
+  - "reservation"
+  - "gs-party"
+  - "gs-friends"
+source:
+  - docs/api/app-social.md
+  - src/app/api/app/v1/party
+  - src/app/api/app/v1/friends
+  - src/app/api/app/v1/presence
+  - src/lib/party/limits.ts
+---
+
+这些是**游戏客户端**为社交功能调用的路由：[gs-party](/learn/godot/addons/gs-party) 的 `GSPartyBackendApp` 调用的队伍路由，以及 [gs-friends](/learn/godot/addons/gs-friends) 的 `GSFriendsBackendApp` 调用的好友和在线状态路由。
+
+它们都位于 `/api/app/v1` 之下，使用玩家自己的令牌，支持跨域应答（含预检），并且**接受游戏令牌**——即[网页播放器](/learn/api/app/auth#网页播放器交接)中的游戏所持有的凭据。设备令牌也可以。
+
+游戏*服务器*那一半（读取队伍名单、上报状态、得知自己已被预订）是集成 API：见[队伍](/learn/api/integration/parties)。
+
+## 一套实现，两扇大门
+
+**每个路由都是网站自身队伍或好友过程所调用函数的一层薄封装**，带有该过程的校验和速率限制，并使用相同的 bucket 名称。在浏览器标签页和游戏之间切换的成员得到的额度与单独使用任一方相同，而非两倍。
+
+这也是拒绝呈现为这种形式的原因。
+
+<Params>
+  <Param name="code 是网站自己的翻译键">
+    `party.join.deny.full`、`friends.request.deny.cooldown`——正是网站抛出并由其页面翻译的键。`message` 是其对应的英文句子。请按 `code` 分支；gs-party 和 gs-friends 会将它放入 `GSError.detail`。
+  </Param>
+  <Param name="没有专属键的拒绝">
+    回退到其类别的通用代码：`not_found`、`forbidden`、`conflict`、`invalid`、`rate_limited`。
+  </Param>
+  <Param name="管线自身的拒绝保持不变">
+    `unauthorized`、`token_expired`、`wrong_credential`、`bad_request`（请求体不匹配）、带 `retryAfter` 的 `rate_limited`，以及 `internal_error`。见[响应信封](/learn/api/app#响应信封)。
+  </Param>
+</Params>
+
+<Callout type="info" title="游戏凭据只能访问自己的游戏">
+每个指向某个队伍的路由都会以 `party.deny.otherApp` 拒绝其他应用中的队伍；`party/mine` 和 `party/invites` 只列出本游戏的；`party/create` 从令牌中取得应用，并拒绝不一致的 `appId`。设备凭据不绑定任何应用，不受限制。
+</Callout>
+
+## 队伍
+
+id 是十进制**字符串**——它们可能超过 2^53。日期是 ISO 字符串。各阶段和角色的含义见[队伍生命周期](/learn/parties/lifecycle)。
+
+| 路由 | 请求体 / 查询 | `data` | 每 5 分钟 |
+| --- | --- | --- | --: |
+| `GET party/mine` | — | 队伍，或 `null` | 600 |
+| `GET party/{id}` | — | 队伍 | 200 |
+| `POST party/create` | 网站的创建输入；使用游戏令牌时 `appId` 可选 | 队伍 | 5 |
+| `POST party/join` | `{ id, password?, token? }` | `{ partyId, role, leftPartyId }` | 30 |
+| `POST party/leave` | `{ id, silent? }` | `{ left, ended }` | 60 |
+| `POST party/heartbeat` | `{ id }` | `null` | 120 |
+| `POST party/kick` | `{ id, userId, ban? }` | `null` | 60 |
+| `POST party/role` | `{ id, userId, role }`——`CO_HOST` 或 `MEMBER` | `null` | 60 |
+| `POST party/transfer` | `{ id, userId }` | `null` | 10 |
+| `POST party/invite` | `{ id, userIds[1..25], message? }` | 创建的邀请 id | 3 |
+| `GET party/invites` | — | `[{ id, partyId, partyName, inviterId, message }]` | 240 |
+| `POST party/invite/respond` | `{ inviteId, accept }` | `null`，接受时同 `join` | 60 |
+| `POST party/start` | `{ id, serverId? }` | 准备视图 | 20 |
+| `GET party/{id}/ready` | — | 准备视图 | 400 |
+| `POST party/ready` | `{ id, ready? }`——`ready` 默认为 `true` | 准备视图 | 60 |
+| `POST party/connected` | `{ id }` | `null` | 60 |
+| `POST party/force-start` | `{ id }` | `null` | 20 |
+| `POST party/cancel` | `{ id }` | `null` | 30 |
+| `POST party/end` | `{ id }` | `null` | 20 |
+| `GET party/{id}/reserve/offer?serverId=` | — | 预订报价 | 240 |
+| `POST party/reserve` | `{ partyId, serverId, minutes, private?, note? }` | 预订 | 10 |
+| `POST party/reserve/cancel` | `{ reservationId }` | 预订 | 30 |
+
+每项限制按成员计算，除下面两个轮询读取外，与网站同名的 bucket 共享。带 `serverId` 的 `POST party/start` 还会消耗网站的设置服务器 bucket（每 5 分钟 30 次），因此无法借此以超过网站允许的速度更换队伍服务器。`POST party/create` 也带有网站的校验：已有活跃队伍的队长会以 `409`（`conflict`）被拒绝，超出每日队伍预算者会收到 `429`（`rate_limited`），等待时间写在消息中。两者在这里都是有名称的拒绝，而集成 API 的创建接口目前仍对它们返回裸的 `500`。触发限制返回带 `retryAfter` 的 `429`。
+
+### 队伍对象
+
+扁平结构：[集成 API 的队伍](/learn/api/integration/parties#读取队伍)，内含 `stage` 和 `members`。
+
+```json
+{
+  "id": "4471", "name": "Scrim", "type": "PUBLIC", "techType": "NATIVE",
+  "maxUsers": 10, "users": 4, "stage": "LOBBY",
+  "startTime": "2026-09-23T20:00:00.000Z", "endTime": null,
+  "mapName": null, "gameMode": null, "hostId": "clx…", "appId": 3, "serverId": null,
+  "members": [
+    {
+      "userId": "clx…", "displayName": "Ashley", "gameName": null,
+      "role": "HOST", "state": "JOINED", "presence": "NONE",
+      "joinedAt": "…", "leftAt": null, "readyAt": null, "connectedAt": null,
+      "score": 0, "kills": 0, "deaths": 0, "assist": 0
+    }
+  ]
+}
+```
+
+它的访问控制与队伍页面完全一致。队伍是否可见、名单是否下发，以及每个成员都经过查看者自身的[隐私判定](/learn/account/privacy)——匿名成员、退出列表展示的成员、被任一方屏蔽的成员都会被**省略**而不是列出名字。当队长是该查看者无权指名的人时，`hostId` 为 `null`。
+
+<Callout type="warning" title="调用者自己的那一行始终存在">
+无论处于何种状态，即使队伍已对其不可见。游戏轮询它以了解自己的玩家发生了什么，而被踢、被封和离开是需要分别告知的。按普通规则，被 `PRIVATE` 队伍踢出的成员再也看不到它——没有这一点，被踢会看起来像队伍消失了。
+</Callout>
+
+### 与网站的不同之处
+
+<Params>
+  <Param name="heartbeat">
+    当玩家已不在队伍中（被踢，或长时间无响应后被清理）时，以 `party.heartbeat.deny.member` 拒绝，而网站的过程返回 `{ alive: false }`。客户端将该拒绝视为“你已出局”。
+  </Param>
+  <Param name="invite/respond">
+    接受邀请也会通过普通加入流程**加入**，因此容量和封禁仍然起决定作用。邀请之后已满员的队伍返回 `party.join.deny.full`，邀请仍可使用。
+  </Param>
+  <Param name="start">
+    在服务器上开启准备回合——有 `serverId` 则用它（必须是队伍的游戏），否则用队伍已有的服务器，没有时返回 `party.search.err.noServer`。这里**不**提供网站按条件[搜索](/learn/parties/matchmaking)的功能：想找服务器的游戏需自行挑选。
+  </Param>
+  <Param name="{id}/ready">
+    一个会**推进**回合的 `GET`，与网站相同：读取它会触发倒计时已到期的自动开始。它是幂等的，因此轮询是安全的。
+  </Param>
+  <Param name="create">
+    跳过网站表单的验证码——调用者持有为已登录成员签发的令牌，验证码要证明的正是这一点——其他校验全部保留，包括每日队伍预算。
+  </Param>
+</Params>
+
+预订结构为 `{ id, partyId, serverId, status, private, startsAt, endsAt, releasedAt, requestedById, note }`——与被预订服务器从 [`GET /party/reservation`](/learn/api/integration/parties#得知服务器已被预订) 读取到的结构相同。
+
+### 轮询预算
+
+有两个读取没有可借用限制的网站过程，因此使用仅限应用的 bucket：
+
+| 路由 | Bucket |
+| --- | --- |
+| `GET party/mine` | `app:party-mine` |
+| `GET party/invites` | `app:party-read` |
+
+限制见上表（每 5 分钟 600 和 240）。`party/mine` 按**同一账户三个客户端**每 1.5 秒轮询准备回合来设定。两者过去共享一个 bucket，直到有玩家在标签页开着网页播放器、*同时*运行桌面游戏，在回合中途把自己触发了 429。
+
+## 好友
+
+网站的好友流程，逐条一致：
+
+- **每对用户一行**，不论谁先发起。
+- **向已经向你发起请求的人发请求，即为接受。**
+- 被拒绝后，**只有被拒绝的发送方需要等待**七天；再次请求会复用该行，并翻转为指向新的请求方。
+- 只有收件人可以答复。删除会移除该行。
+
+| 路由 | 请求体 / 查询 | `data` | 限制 |
+| --- | --- | --- | --- |
+| `GET friends` | — | `[{ userId, displayName, avatarUrl, presence }]` | 每分钟 120 次 |
+| `GET friends/requests` | — | `{ incoming: [Request], outgoing: [Request] }` | 每分钟 120 次 |
+| `POST friends/request` | `{ userId }` | `{ id }` | 每 5 分钟 20 次，持久化 |
+| `POST friends/respond` | `{ requestId, accept }` | `null` | 每 5 分钟 60 次，持久化 |
+| `POST friends/cancel` | `{ requestId }`——`outgoing` 请求的 `id` | `null` | 每 5 分钟 20 次，持久化 |
+| `POST friends/remove` | `{ userId }` | `null` | 每 5 分钟 30 次，持久化 |
+
+`Request` 为 `{ id, userId, displayName, createdAt }`。`id` 是**整数**，作为 `requestId` 传回；`userId` 始终是*对方*。
+
+`GET friends` 列出网站好友栏所列的人：任一方向的屏蔽，或退出社交列表展示的成员，都会被省略。
+
+<Details title="拒绝代码">
+
+| `code` | 触发条件 |
+| --- | --- |
+| `friends.request.deny.self` | 向自己发请求 |
+| `friends.request.deny.notFound` | 没有该成员，**或被屏蔽**——两者从不区分 |
+| `friends.request.deny.closed` | 对方已关闭好友请求 |
+| `friends.request.deny.already` | 已是好友 |
+| `friends.request.deny.pending` | 你已发过请求，对方尚未答复 |
+| `friends.request.deny.cooldown` | 对方在七天内拒绝过你 |
+| `friends.respond.deny.notFound` | 不是发给你的待处理请求（被屏蔽的请求方看到的相同） |
+| `friends.cancel.deny.notFound` | 不是你发出的待处理请求——已答复、已撤回或属于他人 |
+| `friends.remove.deny.notFriends` | 不是好友 |
+
+</Details>
+
+<Callout type="info" title="“未找到”和“被屏蔽”刻意呈现相同结果">
+单独的“已屏蔽”应答会让任何被屏蔽的人知道自己被屏蔽了。
+</Callout>
+
+## 在线状态
+
+游戏上报玩家所在位置，以便好友跟随加入。
+
+<Endpoint method="POST" path="/api/app/v1/presence" auth="Token">
+上报玩家所在位置。返回 `{ ttlSec }`。限制为每分钟 60 次。
+</Endpoint>
+
+```json
+{ "status": "in_game", "serverId": 4821, "partyId": "4471", "joinable": true, "detail": "Round 3" }
+```
+
+<Endpoint method="GET" path="/api/app/v1/presence?userIds=a,b" auth="Token">
+按用户 id 索引的好友在线状态。最多 100 个 id，以逗号分隔。限制为每分钟 120 次。
+</Endpoint>
+
+```json
+{
+  "status": "in_game",
+  "appId": 3, "appName": "Fatal Contact",
+  "serverId": 4821, "serverName": "EU #1",
+  "partyId": "4471",
+  "joinable": true,
+  "detail": "Round 3",
+  "updatedAt": "2026-09-23T20:00:10.000Z"
+}
+```
+
+`status` 为 `offline`、`online`、`in_game` 或 `away`。
+
+<Params>
+  <Param name="每次上报在最后一次之后存活 ttlSec">
+    之后会读作离线；提交 `offline` 会立即清除。请在时间窗口内充裕地发送心跳——gs-friends 的发送频率足够高，丢失两次也不会让玩家瞬间显示离线。
+  </Param>
+  <Param name="每次上报都会替换整个在线状态">
+    省略的字段会被清除，而不是保留。
+  </Param>
+  <Param name="应用取自令牌，绝不取自上报内容">
+    被隐藏或属于其他游戏的 `serverId`，以及玩家不在其中的 `partyId`，会从提交中**丢弃**而非拒绝。没有二者之一时 `joinable` 毫无意义，会一并丢弃。
+  </Param>
+  <Param name="只有游戏令牌能标明玩家所在位置">
+    设备令牌不绑定任何游戏，因此其提交保留 `status` 和 `detail`，丢弃 `serverId`、`partyId` 和 `joinable`——没有可供核对的游戏，否则它可以指定任意游戏的服务器。
+  </Param>
+  <Param name="没有新的游戏上报时">
+    好友读取网站自身的在线状态：在网站活跃为 `online`，空闲为 `away`，其他一律离线。
+  </Param>
+</Params>
+
+**离线即空白**：所有可空字段为 null，`joinable` 为 false，`updatedAt` 为 null。过期的提交、提交的 `offline`，以及**[隐私设置](/learn/account/privacy)隐藏了活动的成员**都返回此结果——对所有人（包括好友）都显示为离线。
+
+告知读取方的内容会对照其在网站上能看到的范围进行检查：`PRIVATE` 队伍或已结束的队伍不会被指出，隐藏服务器也不会。
+
+<Callout type="warning" title="仅限好友——对陌生人也不返回“离线”">
+`GET presence` 会**省略**任何不是调用者好友的人，而不是为他们返回离线。“离线”仍会证实该 id 确有其人。
+</Callout>
+
+| 拒绝 `code` | 触发条件 |
+| --- | --- |
+| `presence.deny.status` | `status` 不是四者之一 |
+| `presence.deny.detail` | `detail` 超过 128 个字符 |
+| `presence.deny.batch` | 超过 100 个 id |
+
+<Related>
+- [队伍概念](/learn/parties)
+- [加入队伍](/learn/parties/joining)
+- [集成 API 上的队伍](/learn/api/integration/parties)——服务器一侧
+- [隐私](/learn/account/privacy)
+- [gs-party](/learn/godot/addons/gs-party) 和 [gs-friends](/learn/godot/addons/gs-friends)
+</Related>

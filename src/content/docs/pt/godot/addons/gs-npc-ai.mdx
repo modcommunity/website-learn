@@ -1,0 +1,125 @@
+---
+title: "gs-npc-ai"
+description: "Como um NPC decide — uma árvore de comportamento cuja base impõe a regra que árvores escritas à mão erram, uma máquina de estados, um blackboard que esquece, condução de multidões e uma tabela de características em vez de um ajuste de dificuldade."
+navTitle: "gs-npc-ai"
+order: 330
+badge: new
+keywords:
+  - "npc"
+  - "ai"
+  - "behaviour tree"
+  - "behavior tree"
+  - "state machine"
+  - "blackboard"
+  - "steering"
+  - "difficulty"
+  - "aim"
+source:
+  - dev02:godot/gs-npc-ai/README.md
+---
+
+`gs-npc-ai` é a metade de decisão do [gs-npc](/learn/godot/addons/gs-npc): uma árvore de comportamento com memória real do estado em execução, uma máquina de estados para os muitos casos em que uma árvore é exagero, um blackboard por NPC que esquece e a condução de que uma multidão precisa numa porta.
+
+Requer `gs-core` e `gs-npc`. Um ficheiro dele nomeia o gs-npc.
+
+## Uso
+
+Um cérebro constrói uma máquina, uma árvore ou ambas:
+
+```gdscript
+extends "res://addons/gs_npc_ai/runtime/gs_npc_ai_brain.gd"
+
+func _build() -> void:
+    initial_state = &"idle"
+
+    tree = GSNpcAiSelector.new(&"root", [
+        GSNpcAiSequence.reactive_with(&"chase", [
+            GSNpcAiLeaf.Condition.new(&"has a target", func(_c): return npc.has_target()),
+            GSNpcAiLeaf.Action.new(&"walk at it", _chase),
+        ]),
+        GSNpcAiLeaf.Action.new(&"wander", _wander),
+    ])
+```
+
+<Details title="Exemplo: uma máquina de estados e uma ação">
+
+```gdscript
+    machine = GSNpcAiMachine.new()
+    machine.add(GSNpcAiState.make(&"idle")
+        .when(func(_c): return npc.has_target(), &"chasing"))
+    machine.add(GSNpcAiState.make(&"chasing")
+        .when(func(_c): return not npc.has_target(), &"searching"))
+    machine.add(GSNpcAiState.make(&"searching")
+        .when(func(_c): return npc.has_target(), &"chasing")
+        .after(3.0, &"idle"))
+```
+
+```gdscript
+func _chase(ctx: GSNpcAiContext) -> int:
+    ctx.put(&"last_seen", target_position(), 6.0)      # remembered for six seconds
+    steer_with_spacing(target_position(), 4.0, ctx.delta)
+    return GSNpcAiNode.Status.RUNNING
+```
+
+</Details>
+
+## Duas regras sobre árvores
+
+<Callout type="warning" title="Um nó que retornou RUNNING é retomado, não reiniciado">
+Erre isso e nada acusa erro: um NPC reabre a mesma porta sessenta vezes por segundo, ou um ataque nunca termina porque a preparação fica reiniciando. Tudo parece vivo e nada se completa.
+
+`tick()` não pode ser sobrescrito aqui, e os compostos são donos do índice de retomada, então nenhum nó consegue esquecer.
+</Callout>
+
+<Callout type="warning" title="Uma guarda sobre uma ação que nunca termina precisa de uma sequência reativa">
+Senão a guarda é consultada exatamente uma vez. `GSNpcAiSequence.reactive_with()` é isso; uma sequência simples é para passos em ordem.
+</Callout>
+
+## Anotações de mapa
+
+Um bot num mapa importado anda até a beira de uma sacada e para, porque a malha não tem polígono no ar entre a sacada e o chão. `GSNpcAiNavAnnotator` (API 2) mede o que o mapa tem depois de carregado, um `NavigationMesh` assado e o espaço de física, e não exige autoria. Ele encontra ligações que a malha não une (uma queda, um pulo para cima, um pulo sobre um vão), esconderijos e coberturas junto a paredes e os gargalos por onde as rotas se amontoam. Mantém só os pisos que um corpo alcança (testes de semente, teto e sólido).
+
+```gdscript
+var job := GSNpcAiNavAnnotator.new(nav.mesh, map.get_world_3d())
+var cached := GSNpcAiNavAnnotations.load_file("user://nav/%s.json" % job.cache_key(), job.cache_key())
+if cached.ok:
+    annotations = cached.value
+else:
+    scheduler.submit(job)
+    var res: GSResult = await job.finished
+    if res.ok:
+        annotations = res.value
+        annotations.save("user://nav/%s.json" % annotations.key)
+```
+
+É um `GSJob` que avança em fatias, porque uma consulta de física só pode ser feita na thread principal, a única que um navegador tem. Cada passo também termina após `slice_ms` (4 por predefinição); sem isso um passo levava de 40 a 80 ms num mapa grande, e a antiga fatia fixa custava dez vezes mais num mapa denso que num esparso. É determinístico, então a chave de cache (um SHA-256 sobre malha, colisores, configurações e `random_seed`) significa que um ficheiro em cache e uma execução nova concordam. `GSNpcAiNavAnnotations` responde `hiding_spots()`, `cover_from(threat, near)` e `links_of(kind)`; `GSNpcAiNavDebug` o desenha. Atribua `los_fn` para um jogo cujo vidro ou folhagem bloqueia a visão mas não os raios, sobrescreva `_keep_link` e `_hide_score`, ou `declare()` as ligações que a geometria não vê (escadas, teletransportes). As configurações também são as cvars `npc_nav_jump_up`, `npc_nav_drop`, `npc_nav_gap` e `npc_nav_spot_spacing`.
+
+## Esquadrões perguntam uma vez por tick
+
+`surround` fazia cada membro em espera percorrer todos os membros e copiar cada lista de detentores, o que é quadrático com oitenta zumbis. O esquadrão agora guarda uma resposta por leitura do relógio (`GSNpcAiSquad.memo` / `remember`), então o primeiro a esperar calcula o grupo em espera, suas posições e a orientação do alvo, e os demais reaproveitam; `holder_ids()` lista os detentores. Um cérebro que não progride por `stuck_seconds` (1,5) enquanto se conduz com espaçamento pede ao `GSNpcPath.go_rough` do gs-npc cantos sem suavização, e tolera um gs-npc anterior a isso.
+
+## Personalidade, não dificuldade
+
+Uma árvore decide o que um NPC faz. Ela não faz dois deles parecerem pessoas diferentes — mesma árvore, mesmo NPC: percebem no mesmo instante e atiram com a mesma precisão.
+
+```gdscript
+brain.character = GSNpcAiCharacter.hard().with_seed(npc.seed)
+
+# In the "shoot at it" branch:
+if not ctx.has_reacted(npc.engaged_at):
+    return GSNpcAiNode.Status.RUNNING       # seen it, not acted on it yet
+
+var at := ctx.character.aim_point(muzzle, target.position, target.velocity, 900.0, shot)
+```
+
+`GSNpcAiCharacter` define tempo de reação, precisão de mira, habilidade de mira, velocidade de giro da visão, agressividade, autopreservação, rancor e uma tendência a acampar, entre outros, com quatro predefinições: `easy()`, `normal()`, `hard()` e `nightmare()`. A personalidade é a dificuldade, por NPC, então um jogo pode misturá-las.
+
+O que o operador de um servidor ganha por cima é um ajuste, não uma dificuldade que substitui esses números: `GSNpcAiSkill` (a cvar `npc_skill`, de -1 a 1 ou o nome de uma predefinição, sendo 0 como foi escrito) move cada personalidade uma fração em direção a `easy()` ou `nightmare()`, então um brutamontes num servidor difícil ainda percebe mais devagar que um perseguidor no mesmo servidor.
+
+Tudo o que é aleatório é um hash da semente da personalidade e de um número que passa, então o mesmo tiro sempre erra do mesmo jeito e um replay concorda com o servidor que o gravou. **Dê a cada NPC sua própria semente**, ou vinte deles disparam uma única guarda. Use `npc.seed`, o número por spawn do spawner (requer [gs-npc](/learn/godot/addons/gs-npc) API 2), não o id do objeto: um id de objeto muda quando qualquer outra coisa é alocada antes, então as escolhas de cada NPC mudavam com alterações sem relação. Os sorteios do próprio cérebro (o período de strafe em `hold_range`, a escolha de patrulha) também saem dela.
+
+<Related>
+- [gs-npc](/learn/godot/addons/gs-npc) — para quem se decide
+- [gs-npc-ai-director](/learn/godot/addons/gs-npc-ai-director) — quantos, e onde
+- [gs-core](/learn/godot/addons/gs-core#aleatoriedade-reproduzível) — os fluxos com semente, em geral
+</Related>

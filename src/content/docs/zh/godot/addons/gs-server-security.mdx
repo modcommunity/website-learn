@@ -1,0 +1,169 @@
+---
+title: gs-server-security
+description: "以配置方式加固服务器——针对聊天、连接、认证和 RCON 的滑动窗口规则，从 warn 逐级升级到 gag、kick、ban；反作弊区分服务器已证明的事实与需要人来查看的情况；外部封禁源串接进 gs-server。"
+navTitle: gs-server-security
+order: 154
+badge: new
+keywords:
+  - "security"
+  - "anti-cheat"
+  - "anticheat"
+  - "spam"
+  - "flood"
+  - "rate limit"
+  - "ban list"
+  - "dry run"
+  - "RCON"
+source:
+  - dev02:godot/gs-server-security/README.md
+---
+
+针对事件的规则、逐级升级的惩罚，以及当有人问为什么时给出的答案。它监视聊天、连接、认证、远程控制台和反作弊检测器，它做的一切都是运营者能读懂的 JSON 文档。
+
+需要 `gs-core` 和 [`gs-server`](/learn/godot/addons/gs-server)。[`gs-moderation`](/learn/godot/addons/gs-moderation)、[`gs-chat`](/learn/godot/addons/gs-chat) 和 [`gs-auth`](/learn/godot/addons/gs-auth) 是可选的，**源码中任何地方都没有点名**——三者都在运行时访问。
+
+```gdscript
+var guard := GSSecurityManager.new()
+server.add_child(guard)
+
+var watch := GSSecurityWatch.new()      # wires it to everything worth watching
+server.add_child(watch)
+```
+
+## 出厂即为演练模式
+
+每条规则都会计数、记录日志并填充 `sec_status`，在你下令之前不惩罚任何人。运行一周，读一读 `sec_status`，然后 `sv_security_dryrun 0`。
+
+<Callout type="warning" title="一装上就惩罚人的守卫，是会被卸载的守卫">
+  用着没人挑选过的阈值，面对它从未见过的聊天文化，第一次误判就是它保持开启的最后一天——之后服务器就完全没有守卫了。
+</Callout>
+
+## 规则的形态
+
+**来自同一主体的某事件在此窗口内达到这么多次——就沿阶梯走下一步。**
+
+```json
+{
+  "id": "chat_flood",
+  "event": "chat.message",
+  "threshold": 6,
+  "window_sec": 10,
+  "scope": "uid",
+  "cooldown_sec": 15,
+  "steps": [
+    {"action": "warn", "message": "Slow down, please."},
+    {"action": "gag",  "duration_sec": 300},
+    {"action": "gag",  "duration_sec": 1800},
+    {"action": "kick"}
+  ]
+}
+```
+
+十秒内六条消息。第一次警告，然后五分钟，然后半小时，然后请出去。违规记录保留 `offence_memory_sec`，所以今早刷过屏的人今晚不会又从“warn”开始——而两周前刷过屏的人会。
+
+**正因为有阶梯，这才不只是一个限速器。** 扁平的规则对第一次违规和第五十次只有一个答案，于是你只能在“因为打字快惩罚新玩家”和“放任刷屏者”之间做选择。
+
+<Callout type="info" title="`cooldown_sec` 是你想不到的那个设置">
+  没有它，处置并不能阻止行为的规则（警告）会在紧接着的下一条消息上再次触发，一秒内走完整个阶梯，因为四行文字就把人封了。
+</Callout>
+
+## 监视哪些内容
+
+| | |
+| --- | --- |
+| `chat.message` `chat.duplicate` `chat.caps` `chat.link` `chat.refused` `chat.command` | 文字聊天，来自服务器自身的路径和 gs-chat 的路由器 |
+| `connect.attempt` `connect.rejected` `connect.churn` | 连接，包括单看任何一次都没问题的重连循环 |
+| `auth.failed` `auth.rejected` | 认证（安装了 gs-auth 时） |
+| `rcon.auth_failed` `rcon.command` | 远程控制台 |
+| `command.denied` | 试探自己无权使用的命令的人 |
+| `cheat.*` | 反作弊检测器 |
+
+**词汇表是开放的。** `guard.report_session(&"fc.buy_menu_spam", session)` 只要一行，该事件就能用上整套引擎：窗口、阈值、阶梯、豁免、台账、演练模式和 `sec_why`。封闭的 enum 意味着每个游戏都得 fork 它。
+
+## 范围：一个人，还是一个连接
+
+按连接计数等于什么都没数——peer id 随 socket 一起消亡，所以“十秒内五条消息”只要重连就能绕过。
+
+| | |
+| --- | --- |
+| `uid` | 属于个人的行为：聊天、命令、投票。换了地址也跟着他；不惩罚同一连接上的兄弟姐妹。 |
+| `address` | 身份出现*之前*发生的一切，攻击的大部分正是如此：连接洪泛、错误的 RCON 密码、从未完成的认证。 |
+| `both` | 分别计两次——一条规则抓“这个账号在刷屏”，另一条抓“这个地址每次换新账号刷屏”。 |
+
+## 反作弊，以及关键的区分
+
+检测结果是普通事件，所以全部规则机制都适用。**它们分两种，混为一谈是每个自制反作弊都会犯的错误。**
+
+- **不可能**——服务器重新模拟了客户端声称的内容，对不上：一个 tick 内移动得比移动代码能产生的更远、射速超过武器允许值、声称的模拟时间多于实际流逝的时间。这些是算术事实，规则可以据此行动。
+- **可疑**——瞬间吸附的瞄准、平滑得不像人手的瞄准、在人类反应时间内开火、高出三个标准差的爆头率。其中每一项也都可以描述一位状态极佳的高手。它们会累积、会警告、会通知管理员。
+
+**出厂自带的行为规则从不惩罚**，而且检测器在启动时拒绝让你配置单次检测就惩罚的规则——因为社区记住一个被错封的好玩家，远比记住一个作弊者久。
+
+最强的检查是重新模拟：
+
+```gdscript
+ac.movement_reference = func(session, from, velocity, command, delta) -> Vector3:
+    return my_controller.simulate(from, velocity, command, delta)
+```
+
+给定客户端发送的指令和起始状态，确定性的移动能准确说出它本应到达哪里；其他任何结果都是服务器可以拒绝的声明。[`gs-player-controller`](/learn/godot/addons/gs-player-controller) 的第一人称部分由指令驱动且是确定性的，正是为了让服务器能够校对。没有它时，包络阈值是后备手段——出厂值为 `0`，即关闭，因为诚实的设定方法是让自己的游戏跑一周后从 `sec_ac_status` 读出峰值。
+
+<Callout type="warning" title="它做不到什么，直说">
+  没有客户端组件，以后也不会有：Godot 游戏把脚本代码交给了玩家，因此在他机器上运行的任何东西都可以被读取、修改或重放。内存扫描和驱动级证明需要经过签名的原生反作弊，在这里无法老老实实地做出来。
+
+  它检测不到编写精良的 wallhack——服务器端没有任何东西能可靠地做到。**应对办法不是检测，而是不发送数据**：[gs-net](/learn/godot/addons/gs-net) 中的兴趣管理。从未被告知敌人位置的客户端，无法给敌人画框。
+</Callout>
+
+## 外部封禁列表
+
+任意数量的端点，合并、缓存，并在每次加入时查询。
+
+```json
+{
+  "id": "network",
+  "url": "https://bans.example.net/api/v1/active",
+  "auth": "bearer",
+  "token_file": "user://cfg/network.token",
+  "list_path": "data.bans",
+  "on_failure": "keep_last"
+}
+```
+
+- **认证**：公开、bearer（静态密钥或 JWT 均可）、basic、自定义请求头、查询参数，或不发送任何可重放内容的时间戳-nonce-HMAC。
+- **格式**：纯字符串数组、使用若干字段名之一的对象数组、包装对象，或 `{"uids": [...], "ips": [...]}`。无法让它直接读取的封禁名单，你只能手动抄进文件，然后它就过时了。
+- **ID、地址和 CIDR 网段。** `/24` 是做匹配而不是展开——展开一个 `/16`，别人名单里的一行就变成六万五千条。
+- **过期时间会被遵守。** 名单发布了过期时间而使用方忽略它，就会有人在刑期结束后又被封一周。
+- **缓存到磁盘**，因此故障期间重启仍然会执行封禁。
+- **`on_failure`** 为 `keep_last`（默认）、`ignore` 或 `refuse_all`——故障时放行还是拒绝，由你决定。
+
+**它是串接而非替换。** gs-moderation 以同一个 `gs_ban_source` 名称注册，否则后就绪的一方会悄悄胜出——导致两者都部署时实际只执行一个。两者都会被询问，且都必须同意。
+
+<Callout type="info" title="凭据来自文件">
+  用 `token_file`，不用环境变量，也不用命令行。这两者都能被其他进程读取，也都会出现在 `ps` 输出和贴出来的错误报告里——这与 [`GSConfig.sensitive_keys`](/learn/godot/conventions) 在其他各处执行的是同一条规则。
+</Callout>
+
+## 有无 gs-moderation 的区别
+
+有它时，gag 是一条记录：会存储、会过期、可撤销，重连和重启后依然有效，并和人工下达的记录一起列在那个 addon 的清单里。
+
+没有它时，gag 是会话对象上的两个布尔值——真实生效、能感觉到，重连即消失。两种情况都支持，因为没有 gs-moderation 就拒绝行动会让这个 addon 依赖另一个可选组件，而对那百分之九十九想不到靠重连脱身的人来说，五分钟的 gag 仍然值得。
+
+## 解释自己
+
+```
+] sec_why Someone
+2 record(s) matching 'Someone':
+  2026-09-12T14:02:11  chat_flood  account u-8813  offence 2: 7 x chat.message in 10s -> gag 5m
+  2026-09-12T14:39:40  chat_repeat account u-8813  offence 1: 3 x chat.duplicate in 30s -> warn
+```
+
+没人能解释的自动惩罚会被盲目解除或盲目驳回，到第二次运营者就会关掉守卫。`sec_forget` 是另一半：手动解除惩罚后清掉此人的计数器，否则下一个事件会从阶梯停下的位置继续升级，你刚原谅的人又因为一条消息被 gag。
+
+另有 `sec_status`、`sec_rules`、`sec_rule <id>`、`sec_log`、`sec_enable` / `sec_disable`、`sec_reload`、`sec_dump`、`sec_test`（喂给它合成事件，证明规则会触发）、`sec_bans`、`sec_bans_refresh`、`sec_bans_check`、`sec_ac_status`、`sec_ac_dryrun`——以及 `sv_security` 和 `sv_security_dryrun`，两者都可实时修改。
+
+<Related>
+- [gs-server](/learn/godot/addons/gs-server)——它所挂接的对象
+- [gs-moderation](/learn/godot/addons/gs-moderation)——惩罚变成记录的地方
+- [gs-server-query](/learn/godot/addons/gs-server-query)——开放端口需要的另一样东西
+- [托管服务器](/learn/godot/hosting)——在实际部署中启用它
+</Related>

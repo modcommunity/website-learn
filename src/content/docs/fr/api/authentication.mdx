@@ -1,0 +1,205 @@
+---
+title: Authentification
+description: Les trois espaces de noms de jetons, bearer contre assertions signées, et comment signer une requête sans jamais envoyer de secret.
+order: 10
+keywords:
+  - "api key"
+  - "token"
+  - "bearer"
+  - "hmac"
+  - "signature"
+  - "oauth"
+  - "secret"
+  - "credentials"
+source:
+  - docs/api/public-content-api.md
+  - docs/api/integration-api.md
+---
+
+## Trois espaces de noms
+
+| Préfixe | Surface | Représente |
+| --- | --- | --- |
+| `tmc_` | [API de contenu publique](/learn/api/content) | Un membre qui scripte son propre contenu |
+| `tmci_` | [API d'intégration](/learn/api/integration) | Un programme qui fait un rapport sur un élément |
+| — | [App API](/learn/api/app) | Le client officiel agissant pour un membre |
+
+Les préfixes sont distincts **volontairement**, pour qu'un identifiant ne puisse jamais être
+présenté à la mauvaise surface : une clé de contenu envoyée à l'API d'intégration est
+rejetée sur son préfixe, avant même d'être recherchée.
+
+## Créer une clé de contenu
+
+Allez dans **Dashboard → API keys** (`/dashboard/api-keys`), remplissez le formulaire et appuyez sur
+**Create key**.
+
+![Le formulaire Create a new key](/learn/img/api/api-key-form.webp)
+
+| Champ | Ce qu'il faut saisir |
+| --- | --- |
+| **Name** | Un libellé pour savoir quelle clé est laquelle |
+| **Authentication** | Jeton bearer ou assertion signée, les deux décrits ci-dessous |
+| **Scope** | **User (all my content)** ou **Single content item** |
+| **Rate limit (per hour)** | Commence à 3000 |
+| **Read**, **Write**, **Delete** | Ce que la clé peut faire. Seul Read est coché au départ |
+| **Expiration** | Facultatif |
+| **IP whitelist** | Facultatif, une adresse par ligne ou séparées par des virgules. Vide autorise toute adresse |
+
+Vos clés sont listées sous le formulaire, chacune avec **Regenerate** et **Delete**, et
+un journal d'audit enregistre les requêtes effectuées. Une requête pour laquelle la clé n'a pas l'autorisation
+donne un `403`, et une clé révoquée un `401`.
+
+![Une clé révoquée dans Your keys, sous les compteurs d'utilisation](/learn/img/api/api-key-list.webp)
+
+Une clé de contenu ne fonctionne pas sur l'API d'intégration, qui répond `401`.
+
+## Jetons bearer
+
+Le mode par défaut, celui qu'utilisent toutes les clés existantes.
+
+```
+Authorization: Bearer tmc_xxxxxxxxxxxxxxxxxxxxxxxx
+```
+
+L'API de contenu accepte aussi un jeton nu sans préfixe `Bearer `. L'API
+d'intégration accepte en plus `X-TMC-Integration: <token>`, pour les clients HTTP
+qui ne peuvent pas définir `Authorization`.
+
+**Le jeton n'est affiché qu'une fois, à la création.** Seul son SHA-256 est stocké : un jeton
+perdu se remplace, il ne se récupère pas.
+
+## Assertions signées (Ed25519)
+
+L'option la plus robuste, disponible pour les clés de contenu comme pour les intégrations. Un
+identifiant créé en **mode JWT n'envoie jamais aucun secret** : vous détenez la
+clé privée, nous ne stockons que la moitié publique, de sorte qu'une copie complète de notre base de données
+n'accorde rien.
+
+Chaque requête transporte à la place une assertion signée de courte durée :
+
+```
+header   { "alg": "EdDSA", "typ": "JWT", "kid": "<your key id>" }
+payload  { "iss": "<your key id>", "iat": <unix>, "exp": <unix>, "jti": "<random>" }
+
+Authorization: Bearer <base64url header>.<base64url payload>.<base64url signature>
+```
+
+Chacune de ces règles est appliquée :
+
+<Params>
+  <Param name="alg" required>
+    **`EdDSA` est le seul algorithme accepté.** Il n'est pas négociable et le
+    jeton ne peut pas en choisir un — `alg: none` et toute attaque par confusion
+    d'algorithme sont refusés avant qu'une clé ne soit chargée.
+  </Param>
+  <Param name="iss" required>
+    Doit être égal à `kid`, et `kid` doit être l'identifiant de clé affiché sur votre identifiant. Il
+    est préfixé par `tmcak_` pour une clé de contenu et `tmck_` pour une intégration, et n'est **pas** un secret.
+  </Param>
+  <Param name="iat" type="unix seconds" required>
+    À moins de 300 secondes de notre horloge.
+  </Param>
+  <Param name="exp" type="unix seconds" required>
+    `exp - iat` ne peut pas dépasser **300 secondes**, quoi que déclare le jeton. L'intérêt
+    du mode est qu'une requête interceptée cesse vite d'être utile.
+  </Param>
+  <Param name="jti" required>
+    Unique par requête et mémorisé pendant la durée de la fenêtre : une
+    assertion interceptée ne peut donc pas non plus y être rejouée. En réutiliser un donne un
+    `400`.
+  </Param>
+</Params>
+
+### En signer une
+
+```js
+import { createPrivateKey, randomBytes, sign } from 'node:crypto'
+
+const b64u = (v) => Buffer.from(JSON.stringify(v)).toString('base64url')
+const now = Math.floor(Date.now() / 1000)
+
+const head = b64u({ alg: 'EdDSA', typ: 'JWT', kid: KEY_ID })
+const body = b64u({
+    iss: KEY_ID,
+    iat: now,
+    exp: now + 60,
+    jti: randomBytes(16).toString('hex'),
+})
+const sig = sign(
+    null,
+    Buffer.from(`${head}.${body}`),
+    createPrivateKey(PRIVATE_KEY_PEM)
+).toString('base64url')
+
+const assertion = `${head}.${body}.${sig}`
+```
+
+La clé privée (PKCS#8 PEM) n'est affichée qu'une fois, à la création, et n'est pas récupérable.
+Si vous la perdez, vous régénérez la clé, ce qui crée une nouvelle paire et un nouvel identifiant de clé.
+
+### Le mode est fixe
+
+La forme envoyée est déterminée par sa **syntaxe**, et non par ce que vous déclarez :
+un secret bearer est le préfixe suivi d'hexadécimal ; une assertion est faite de trois segments
+base64url.
+
+Un identifiant ne peut être utilisé que dans son propre mode. Présenter un secret bearer
+pour une clé JWT, ou une assertion pour une clé bearer, donne un `401`. Changer de mode
+implique de créer un nouvel identifiant — le matériel secret est différent.
+
+Tout ce qui suit l'authentification est identique dans les deux cas : mêmes permissions, même
+liaison de portée, mêmes limites de débit.
+
+## Ce qu'un identifiant peut faire
+
+### Clés de contenu
+
+| Réglage | Régit |
+| --- | --- |
+| `canRead` | `GET` |
+| `canWrite` | `POST`, `PUT`, `PATCH` |
+| `canDelete` | `DELETE` |
+
+De plus, **une clé ne peut jamais dépasser ce que son propriétaire pourrait faire dans l'interface**. Chaque
+écriture passe par la même vérification d'accès que le formulaire de modification : vous devez être le
+propriétaire de l'élément, détenir un droit d'écriture dessus ou faire partie de l'équipe.
+
+Deux restrictions supplémentaires peuvent s'appliquer :
+
+- **Scope.** Une clé de portée `CONTENT` est liée à un élément. Elle répond pour le
+  type et l'id de cet élément, et rien d'autre.
+- **IP whitelist.** Les requêtes venant d'autres adresses sont refusées. Une liste
+  vide autorise toutes les adresses.
+
+### Intégrations
+
+Une intégration est liée à **exactement un élément de contenu** et à un ensemble de
+[scopes](/learn/api/integration#scopes). Un identifiant de portée serveur ne peut
+toucher que les parties de ce serveur ; un identifiant de portée application, que les parties de cette application.
+
+Une intégration dont la liste de scopes est **vide** peut s'authentifier sans rien lire —
+une vérification de connectivité utile qui ne cède aucun accès.
+
+## Protection contre le rejeu des écritures
+
+Les points de terminaison d'écriture de l'intégration acceptent deux champs facultatifs :
+
+```json
+{ "ts": 1753822800, "nonce": "a1b2c3" }
+```
+
+- **`ts`** — **secondes** Unix, pas des millisecondes. Doit être à moins de cinq minutes de
+  notre horloge.
+- **`nonce`** — une chaîne quelconque, unique par requête. Mémorisée pendant la durée de la
+  fenêtre.
+
+Le nonce est facultatif pour que le rapporteur le plus simple fonctionne, mais un
+plugin capable d'en générer un devrait le faire. Un horodatage sans nonce offre à un
+attaquant une fenêtre de rejeu de cinq minutes ; un nonce sans horodatage obligerait à
+mémoriser tous les nonces pour toujours.
+
+<Related>
+- [Limites de débit](/learn/api/rate-limits)
+- [Erreurs](/learn/api/errors)
+- [Gérer vos identifiants](/learn/account/credentials)
+</Related>

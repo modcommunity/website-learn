@@ -1,0 +1,100 @@
+---
+title: "gs-match"
+description: "De wedstrijdlus: warming-up, aftellen, rondes, score, teams, autobalance, spawnkeuze en respawnen, geteld in ticks en aangedreven door één aanroep."
+navTitle: "gs-match"
+order: 290
+keywords:
+  - "match"
+  - "rounds"
+  - "game mode"
+  - "scoreboard"
+  - "teams"
+  - "autobalance"
+  - "respawn"
+  - "spawn point"
+  - "kill feed"
+  - "warmup"
+source:
+  - dev02:godot/gs-match/README.md
+  - dev02:godot/gs-match/CLAUDE.md
+  - dev02:godot/gs-match/docs/design.md
+---
+
+Een wedstrijd is een toestandsmachine (`WARMUP → COUNTDOWN → LIVE → INTERMISSION → MATCH_END`) en **één aanroep beweegt haar**. Geen `Timer`, geen `_process`, geen wandklok.
+
+Vereist `gs-core`.
+
+```gdscript
+var match_node := GSMatch.new()
+match_node.rules = GSMatchRules.deathmatch(30)
+match_node.position_fn = func(key): return player_position(key)
+add_child(match_node)
+
+match_node.respawn_due.connect(func(key, spawn, tick):
+    spawn_player(key, spawn.spawn_transform()))
+
+match_node.tick(tick)                       # once per simulated tick
+match_node.report_kill(killer, victim, &"rifle", tick, headshot)
+```
+
+Een wedstrijd die zichzelf tickt doet dat volgens het schema van de engine, niet dat van de simulatie, en een server waarvan rondetimer en netcode het oneens zijn over de tijd levert een ronde die voor elke client op een andere tick eindigt.
+
+Wat *winnen* betekent staat in een `GSMatchRules`-resource. `GSMatch` vraagt nooit welke modus het draait.
+
+## Waar een game inhaakt
+
+<Params>
+  <Param name="Subklasse van GSMatchRules">
+    `_points_for_kill`, `_round_outcome`, `_round_winner`, `_respawn_delay`. `GSRulesElimination` is een uitgewerkt voorbeeld en behandelt **nul** overeind staande teams als einde van de ronde, niet als ‘doorgaan’, want een granaat die aan beide kanten de laatste speler doodt komt vaak genoeg voor, en wachten op een kant die niet meer bestaat is een server die herstart moet worden.
+  </Param>
+  <Param name="GSSpawnPoint / GSSpawnSelector">
+    `danger_fn` en `filter_fn` zijn de twee hooks. De standaardregel is het beschikbare punt dat het verst van de dichtstbijzijnde dreiging ligt, en dreigingen zijn **alleen vijanden**: mensen weg van hun eigen team spawnen verspreidt een squad over de map. Punten hebben een cooldown, zodat twee spelers niet in elkaar spawnen.
+  </Param>
+  <Param name="GSMatch.position_fn" type="Callable">
+    Waar een speler is. `gs-match` weet niets van je scène.
+  </Param>
+  <Param name="GSTeam / GSTeamManager">
+    Kanten, toewijzing, deterministische autobalance en `spawn_tag` zodat elk team in zijn eigen basis spawnt.
+  </Param>
+  <Param name="GSScoreboard / GSPlayerScore / GSKillFeed">
+    Wie speelt en hoe het gaat. De killfeed is **data, geen opgemaakte strings**.
+  </Param>
+  <Param name="GSMatchNetSync">
+    Wat te repliceren, zonder een `gs-net`-type te noemen.
+  </Param>
+  <Param name="Signalen">
+    `state_changed`, `round_started`, `round_ended`, `match_ended`, `round_preparing`, `players_released`, `freeze_changed`, `player_added`, `player_left`, `player_idle`, `score_changed`, `team_changed`, `balanced`, `kill_recorded`, `respawn_due`.
+  </Param>
+</Params>
+
+## Het aftellen plaatst iedereen en laat dan los
+
+Elke ronde wordt voorafgegaan door aftellen, bereikt vanuit warming-up en vanuit een pauze of wedstrijdeinde met spelers. De ronde wordt gereset en iedereen geplaatst als het aftellen *begint*; `round_started` op LIVE plaatst niemand. Een game bouwt zijn map of indeling op `round_preparing(round_number)`, dat het rondenummer verhoogt en vlak voor de plaatsing vuurt, en houdt lichamen stil zolang `is_frozen()` waar is (`freeze_during_countdown` van de regels; `freeze_changed(frozen)` is de flank, en wie midden in het aftellen spawnt is ook bevroren). `GSMatchNetSync` repliceert de vlag als `net_frozen`, zodat een client zijn speler vasthoudt zonder de server te vragen. `countdown_sec` 0 houdt de oude volgorde (eerst live, dan plaatsen) voor games die hun ronde in `round_started` bouwen.
+
+`players_released(tick)` vuurt vlak voor `round_started` als spelers tijdens aftellen zijn geplaatst. Spawnbescherming bij plaatsing kan tijdens de bevriezing aflopen, dus een game herlaadt haar hier, vanaf deze tick.
+
+`begin_round_now()` start op deze tick een verse ronde vanuit elke toestand behalve inactief, wat een mapwissel nodig heeft. Het zendt geen `round_ended` voor de vervangen ronde, want die is afgeblazen, niet gewonnen, en een beëindigde ronde bereikt voortgang, prestaties en de ‘X wint’-banner. Binnen een aftelling gaat het alleen live op de voorbereide ronde, zonder tweede reset of plaatsing. `stop()` in een aftelling geeft het rondenummer terug en leegt de plaatsingswachtrij.
+
+Een onder de wedstrijd vrijgegeven spawnpunt wordt vergeten in plaats van gereset. Zonder `spawns_ref` verzamelt de wedstrijd elke `GSSpawnPoint` onder de huidige scène, wat in een proces met twee games die van de andere meeneemt; een vrijgegeven punt resetten liet de engine crashen.
+
+## Drie faalwijzen waar het omheen is gebouwd
+
+**Een scorebord dat ragequitten beloont.** Records overleven een verbreking en een herverbonden speler krijgt zijn kills terug. Ze zijn gesleuteld op een stabiele spelersleutel, **nooit een peer-id**: die wordt opnieuw uitgegeven zodra iemand herverbindt, en een scorebord daarop geeft de volgende deelnemer de kills van de vorige.
+
+**Twee machines die het oneens zijn.** Elke volgordebeslissing heeft een expliciete tiebreak: ranglijsten vallen terug op de spelersleutel, spawnkeuze op de nodenaam, teamtoewijzing op het lagere team-id, respawnbatches op een sortering. Aan de iteratievolgorde van een dictionary overgelaten geven server en client andere antwoorden, bij teams dus onenigheid over friendly fire.
+
+**Een ronde die nooit eindigt.** Zie `GSRulesElimination` hierboven.
+
+<Callout type="info" title="Slecht spawnen is beter dan niet spawnen">
+Als elk punt in cooldown of bezet is, valt de selector terug en spawnt toch iemand. Het alternatief is een speler die dood blijft tot er een punt vrijkomt, wat op een drukke map met korte ronde de rest van de wedstrijd is.
+</Callout>
+
+<Callout type="warning" title="`respawn_due` vuurt alleen op de autoriteit">
+Het komt uit de respawnwachtrij, die op de server draait, net als elke `player_spawned` die een game eruit zendt. Een spiegelende client die erop wacht om zijn speler te vinden wacht eeuwig, en het symptoom misleidt: de HUD bindt op id en werkt, het scorebord werkt, de verbinding leeft, en er is geen camera en geen wereld. Gebruik op een client de eigen `player_added` van de game.
+</Callout>
+
+<Related>
+- [`gs-combat`](/learn/godot/addons/gs-combat)
+- [`gs-ui`](/learn/godot/addons/gs-ui): tekent scorebord en feed
+- [game-fatal-contact](/learn/godot/games#game-fatal-contact)
+</Related>

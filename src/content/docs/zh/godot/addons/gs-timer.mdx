@@ -1,0 +1,143 @@
+---
+title: gs-timer
+description: "面向 bunny-hop、surf、KZ 以及一切计时竞速的速通计时器：地图作者在世界中绘制的区域、赛道、关卡、风格、练习存档点、回放和纪录，以 tick 计时并处理亚 tick 穿越。"
+navTitle: gs-timer
+order: 360
+keywords:
+  - "timer"
+  - "speedrun"
+  - "surf"
+  - "bhop"
+  - "KZ"
+  - "zones"
+  - "records"
+  - "splits"
+  - "replay"
+  - "checkpoint"
+  - "practice"
+  - "tickrate"
+  - "sub-tick"
+source:
+  - dev02:godot/gs-timer/README.md
+  - dev02:godot/gs-timer/CLAUDE.md
+  - dev02:godot/gs-timer/docs/timing.md
+  - dev02:godot/gs-timer/docs/records.md
+---
+
+`gs-timer` 对一次跑图计时：世界中绘制的区域、赛道、关卡、风格、练习存档点、回放和纪录，适用于 bunny-hop、surf、KZ 或任何其他竞速玩法。
+
+需要 `gs-core`。
+
+**一个时间等于 tick 数加上两个亚 tick 小数部分**，整个设计由此而来。浮点累加器会漂移。单纯的 tick 计数器会把每次跑图量化到服务器的 tickrate 上，于是同样的操作在 64 Hz 下最多比 128 Hz 多出 15 ms——而在按毫秒排序的排行榜上，决定名次的就成了 tickrate。在消除这一点之前，两个服务器无法共享纪录表，而共享纪录表正是这一类型的社交核心。实测：64 Hz 与 128 Hz 的结果相差不到 1 毫秒，而按整数 tick 计数会差 7.8 ms。
+
+```gdscript
+var manager := GSTimerManager.new()
+manager.authoritative = true          # on the server. A client leaves this false.
+manager.store = GSTimerStoreFile.at("user://records")
+add_child(manager)
+
+manager.set_styles(GSTimerStyle.defaults())
+manager.adopt_engine_tick_rate()      # whatever sv_tickrate says
+manager.load_zones("res://maps/surf_beginner.zones.json")
+manager.add_player(&"p1", "Christian")
+
+manager.record_accepted.connect(func(record, previous, rank):
+    print("%s — rank %d" % [record.formatted_time(), rank]))
+```
+
+并在移动循环中，每个**模拟** tick 调用一次：
+
+```gdscript
+manager.tick_player(&"p1", state.position, state.velocity,
+                    state.is_grounded(), alive, state.yaw, state.pitch)
+```
+
+<Callout type="warning" title="不要放在 `_process` 里">
+按帧采样的计时器，在 144 Hz 显示器和 60 Hz 显示器上数到的 tick 数不同，玩家的时间
+就取决于他的硬件。频率来自 `sv_tickrate`，经 `Engine.physics_ticks_per_second`，
+绝不来自节点上的导出属性——在以 64 步进的服务器上按每秒 128 计数的计时器，会产生
+正好两倍的时间，而且不报任何错。
+</Callout>
+
+## 只依赖 `gs-core`
+
+这是刻意的。`GSTimerSample` 只要求位置、速度和是否着地的标志——如果引用 `GSFpsState`，在没有它的项目里这个插件就无法解析。正因如此，同一套计时器、纪录和回放格式既能服务 3D surf 地图，**也**能服务 2D 赛道，写入同一张表。
+
+## 游戏在哪里接入
+
+<Params>
+  <Param name="GSTimerZone.Kind">
+    计时器在世界中响应的对象：`START`、`END`、`STAGE`、`CHECKPOINT`、`RESPAWN`、
+    `STOP`、`SLAY`、`TELEPORT`、`SPAWN`、`SPEED_LIMIT`、`GRAVITY`、
+    `AIR_ACCELERATE`、`PUSH`、`NO_JUMP`、`AUTO_HOP`、`EASY_BHOP`、`FREESTYLE`、
+    `SLIDE`，以及带 `payload` 字典、供游戏自定义一切内容的 **`CUSTOM`**。
+
+    编号刻意与该类型现有工具使用的区域类型兼容，因为区域会以文件形式在管理员
+    之间交换。
+  </Param>
+  <Param name="GSTimerZonePainter">
+    在游戏内绘制区域——这类地图二十年来一直这样划区：走到一个角，执行命令，走到
+    另一个角，再执行一次。它会在标记的角之上自动加高，因为两个标记都是在脚下取的，
+    而没有高度的区域永远不会有人进入。
+  </Param>
+  <Param name="GSTimerZoneVolume2D / GSTimerZoneVolume3D">
+    或者在编辑器里绘制。`flatten_for_2d()` 让盒子在 Z 轴上无限延伸，这正是 2D 游戏
+    所需——它的位置是 `(x, y, 0)`，而第三轴厚度为零的盒子什么都包含不了。
+  </Param>
+  <Param name="GSTimerStyle">
+    某个命名风格的排名权重、最短时间和规则。把它与同一 id 的
+    [`GSFpsStyle`](/learn/godot/addons/gs-player-controller) 配对，移动变换就会随之
+    应用。
+  </Param>
+  <Param name="GSTimerStore 子类">
+    `put`、`top`、`best_for`、`rank_of`、`count_on`、`remove`。自带文件和内存两种
+    实现；每个榜单超过几千行后，请接到数据库。
+  </Param>
+  <Param name="GSTimerRules">
+    `can_record` 拒绝什么以及原因。每一条拒绝都在防范某种具体的漏洞利用。
+  </Param>
+  <Param name="GSTimerConfig">
+    像服务器配置一样分层，包括 `max_replay_seconds`——没有上限的录制器，就等于一个
+    在跑图中挂机数小时的玩家。
+  </Param>
+  <Param name="GSTimerHud">
+    时钟、相对个人最佳或纪录的分段差、速度表、strafe 统计。没有美术，没有主题。
+  </Param>
+  <Param name="GSTimerSplitsPanel">
+    为分关卡地图提供的低调分段侧栏：每个区段一行（最后一行是 "Finish"），显示与对比对象的差值、累计时间，页脚给出各段最佳之和与可节省时间。它是被喂数据而不是轮询的：地图、对比对象或纪录变化时调用 `set_reference`，每帧调用一次 `show_run`。跑图进行中设置的参照，要到下一次跑图开始时才生效，因此一次跑图始终与开始时的参照比较。像 `GSTimerHud` 一样给它一个铺满的 `Control`。
+  </Param>
+  <Param name="信号">
+    `run_started`、`run_finished`、`run_stopped`、`stage_reached`、
+    `zone_entered`、`zone_exited`、`zones_changed`、`player_started`、
+    `player_finished`、`player_staged`、`player_stopped`、`stage_requested`、
+    `record_accepted`、`record_refused`、`effects_changed`，以及
+    **`effect_requested`**。
+  </Param>
+</Params>
+
+<Callout type="warning" title="`effect_requested` 是你必须连接的信号">
+计时器**不得**自行处理重生——“重生”在第一人称游戏、2D 游戏和被拖动进度的回放里
+含义各不相同。因此 `RESPAWN`、`SLAY`、`TELEPORT` 区域只发出信号，由游戏执行。
+当没有任何东西发出它时，从 surf 地图上掉下去的玩家会永远下坠，每张地图的深坑区域
+都成了摆设，两个游戏如此，哪里都不报错——因为在计时器内部的任何一处，“进入了
+RESPAWN 区域却什么也没做”都与正确行为无法区分。
+</Callout>
+
+## 回放与练习
+
+**回放**经量化和增量编码后每帧不到 12 字节，播放按*时间点*采样，因此在任何显示器上都以正确速度运行。
+
+**练习模式**是带有该类型惯例“污点”规则的 `+cp` / `+tp` 存档点——保存免费，读档则让这次跑图作废。`GSTimerStyle.allow_checkpoints` 决定的是*练习过的*跑图能否**计入排名**，而不是是否提供练习：一个谁都无法在其上熟悉地图的排名风格，恰恰与纪录服务器的需要相反。
+
+<Callout type="info" title="区域太薄是丢掉成绩的经典方式">
+以 30 m/s 冲过终点线的玩家，在 128 Hz 下一个 tick 移动 23 cm，64 Hz 下移动
+47 cm。比这更薄的终点区域，在玩家位于其中的那个 tick 不会被采样到，跑图就永远不会
+结束。`min_thickness()` 只是建议值，区域“不起作用”时首先要检查它。
+</Callout>
+
+<Related>
+- [`gs-player-controller`](/learn/godot/addons/gs-player-controller)：移动那一半
+- [`gs-map`](/learn/godot/addons/gs-map)：区域从哪里来
+- [`gs-leaderboard`](/learn/godot/addons/gs-leaderboard)：时间存到哪里
+- [game-airdrift](/learn/godot/games#game-airdrift)
+</Related>

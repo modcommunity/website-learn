@@ -1,0 +1,72 @@
+---
+title: "gs-spectate"
+description: "Quién observa a quién, qué le deja ver el servidor y dónde está la cámara: modos de observador, una política de cámara forzada, la cadena de la cámara de muerte y un retardo de emisión."
+navTitle: "gs-spectate"
+order: 210
+badge: new
+keywords:
+  - "spectate"
+  - "spectator"
+  - "observer"
+  - "camera"
+  - "death cam"
+  - "freeze cam"
+  - "broadcast delay"
+source:
+  - dev02:godot/gs-spectate/README.md
+---
+
+`gs-spectate` decide a quién puede observar un espectador y calcula dónde debe estar su cámara. Es un sistema de integridad competitiva antes que una cámara: la cámara son cuatro líneas de aritmética vectorial, y el resto existe porque las vistas de espectador se usan para hacer trampas.
+
+Requiere `gs-core`.
+
+## Uso
+
+```gdscript
+var spectate := GSSpectatorManager.new()
+spectate.participants_fn = roster.keys
+spectate.team_fn = match_node.team_of
+spectate.alive_fn = world.is_alive
+spectate.pose_fn = world.eye_transform_of     # eyes, not the body's origin
+spectate.setup()
+add_child(spectate)
+
+spectate.next_target(me)
+spectate.set_mode(me, GSSpectatorView.Mode.CHASE)
+```
+
+Después, por separado, una vez por tick y una vez por fotograma:
+
+```gdscript
+spectate.advance(tick)
+camera.global_transform = spectate.camera_of(me)
+```
+
+Calcula una transformación y no toca ninguna cámara, lo que permite que un solo gestor sirva a un rig 3D, a uno 2D (`camera_2d_of` da una posición y un ángulo) y a una suite headless.
+
+Un cliente dibuja su lista de ciclo a partir de `targets_for(me)` y atenúa entradas con `may_watch(me, them)`, así que nunca muestra un nombre que el servidor rechazaría.
+
+## Las dos reglas del lado del servidor
+
+| | |
+| --- | --- |
+| **Cámara forzada** | `all`, solo el propio equipo o nadie, con la numeración que los operadores ya teclean de memoria. «Solo el propio equipo» también fuerza la primera persona, porque una cámara de persecución detrás de un compañero ve esquinas que ese compañero no puede ver. |
+| **Retardo de emisión** | La cámara muestrea un tick del pasado, para que un espectador no sea una fuente de información en directo. Noventa segundos es el valor habitual en retransmisiones; el de un servidor competitivo es de unos pocos. |
+
+## La cadena de la cámara de muerte
+
+```gdscript
+spectate.on_death("ada", where_they_fell, "bob", tick)
+```
+
+Cámara de muerte sobre el cuerpo, cámara congelada sobre el asesino y luego un objetivo real: tres temporizadores que se ceden el turno. El último relevo es el que suele omitir un juego que escribe esto por su cuenta, dejando al jugador mirando a su asesino hasta reaparecer.
+
+Una cámara de persecución o de muerte calculada a ciegas puede acabar dentro de una pared. Define `camera_world` (y `camera_mask` con las capas de colisión del nivel) en cualquier cliente que dibuje una cámara de espectador 3D, y ambas se sacan del nivel mediante la `GSCameraProbe` de gs-core: la cámara de persecución hacia el ojo del objetivo, la de muerte hacia un punto sobre donde cayeron, y luego se vuelve a apuntar al asesino. Si el nivel está entre la cámara de muerte y el asesino, se aparta del cuerpo por el lado opuesto al asesino y mira el cuerpo, decidido una vez por muerte para que un asesino que cruce una puerta no haga saltar la cámara entre dos sitios. Hay una sonda por observador, que se conserva hasta `forget`. Su suavizado existe solo para no meterse en una pared; no es un suavizado de cámara. Sin definir, la transformación es exactamente la que era, que es lo que quiere un servidor o un juego 2D.
+
+Llámalo donde corran los temporizadores: la autoridad. Un cliente espejo no ejecuta temporizadores, así que allí se rechaza `on_death`; al cliente se le comunica la cadena mediante la forma de red de la vista, que lleva la posición de la muerte para que una cámara de muerte no se dibuje desde el origen del mundo.
+
+<Related>
+- [gs-team](/learn/godot/addons/gs-team): la política por bandos superpuesta a esta
+- [gs-player](/learn/godot/addons/gs-player): un espectador es un participante sin cuerpo
+- [gs-match](/learn/godot/addons/gs-match): de dónde sale «la ronda ha terminado»
+</Related>

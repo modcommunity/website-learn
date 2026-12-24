@@ -1,0 +1,98 @@
+---
+title: gs-user
+description: "Spielerprofile, die eine Person von Server zu Server begleiten, ohne dass diese Server herausfinden können, dass es dieselbe Person ist: eine pseudonyme ID je Scope, Prüfung von Anzeigenamen und austauschbarer Speicher."
+navTitle: gs-user
+order: 100
+keywords:
+  - "profile"
+  - "display name"
+  - "username"
+  - "pseudonymous"
+  - "HMAC"
+  - "scoped id"
+  - "privacy"
+  - "correlation"
+source:
+  - dev02:godot/gs-user/README.md
+  - dev02:godot/gs-user/CLAUDE.md
+  - dev02:godot/gs-user/docs/design.md
+---
+
+Anzeigename, Avatar-Referenz, Einstellungen. Einmal beim Beitritt aufgelöst, gecacht und im Hot Path nie erneut gelesen.
+
+Benötigt `gs-core`.
+
+```gdscript
+var manager := GSUserManager.new()
+manager.server_id = "eu-west-1"
+add_child(manager)
+
+# identity is anything with uid, display_name and is_guest.
+var resolved := await manager.resolve(identity)
+```
+
+Es importiert nichts und ist kein Autoload. `GSUserManager` registriert sich selbst als `gs_user_manager`, so finden `gs-server` und `gs-user-avatar` ihn.
+
+## Das Identitätsproblem und die Lösung
+
+Der naheliegende Schlüssel für ein Profil ist die Konto-ID. Gibt man sie jedem von der Community betriebenen Server, können zwei beliebige Betreiber ihre Logs vergleichen und rekonstruieren, wo eine Person gewesen ist. Dafür muss niemand böswillig sein; es ist eine Eigenschaft der Kennung.
+
+Deshalb sieht ein Server die Konto-ID nie. Er sieht eine **Scope-ID**:
+
+```
+scoped_id = base64url(HMAC-SHA256(key, scope + U+001F + account_id))[:22]
+```
+
+Stabil für diesen Spieler auf diesem Server, sodass Bans und Profile funktionieren. Auf jedem anderen Scope verschieden, sodass Betreiber nichts korrelieren können. Nicht umkehrbar, weil der Schlüssel nie den Aussteller der Identitäten verlässt.
+
+Ein Spieler, der über eine Reihe von Servern hinweg erkannt werden *will*, meldet sich für einen gemeinsamen Scope an. Ein eigenständiger Server ohne Aussteller erzeugt beim ersten Start seinen eigenen Schlüssel und bekommt dieselbe Isolation gratis.
+
+**Hat die Website bereits eine ausgestellt, ist diese der Schlüssel.** Ein aus dem eigenen Geheimnis eines Servers abgeleiteter Schlüssel ist ein gutes Pseudonym, das die Website nie auflösen kann, sodass ihre Avatar-, Profil- und Statistik-Routen den Spieler nicht kennen würden. Die Scope-Introspection von [gs-auth](/learn/godot/addons/gs-auth) liefert den serverspezifischen Schlüssel der Website im Claim `scoped_key` der Identität, und `key_for` prüft ihn gegen das Schlüsselformat des Backbones und verwendet ihn unverändert; nur eine Identität ohne ihn bekommt einen lokal abgeleiteten Schlüssel.
+
+<Callout type="warning" title="Drei Eigenschaften, und fehlt nur eine, ist alles Theater">
+Der Schlüssel verlässt den Aussteller nie. Die Ableitung ist ein **MAC mit Schlüssel**, kein Hash: ein Hash ohne Schlüssel über eine numerische ID lässt sich durch Durchprobieren in Sekunden umkehren. Und der Beitritt zu einem gemeinsamen Scope gilt **pro Scope**, nicht global: „erkenne mich auf den Servern dieser Community" darf nicht „erkenne mich überall" bedeuten.
+</Callout>
+
+## Anzeigenamen
+
+Ein Anzeigename ist die feindseligste Zeichenkette, die eine Plattform annimmt: Er wird jedem anderen Spieler gezeigt und von der Person gewählt, für die er gezeigt wird. `GSUserName` entfernt bidirektionale Overrides, Zeichen ohne Breite, gestapelte kombinierende Zeichen und Steuerzeichen, fasst Leerraum zusammen und lehnt Namen ab, die leer, zu lang oder nur aus Satzzeichen bestehen.
+
+Ob ein Name *anstößig* ist, sagt es nicht. Das ist eine Frage der Richtlinien, die in jeder Community anders beantwortet wird.
+
+Standardmäßig kann ein authentifizierter Spieler sich nicht umbenennen: Sein Name kommt von seinem Konto, und wer ihn überschreiben kann, kann als jemand anderes auftreten. Gäste haben keinen Kontonamen und dürfen sich daher einen wählen.
+
+## Wo ein Spiel andockt
+
+<Params>
+  <Param name="GSUserStore-Unterklasse">
+    `_fetch`, `_store`, `_remove`, `_open`, `_close`, `_writable`, `_store_name`. Mitgeliefert werden `Memory`, `Local` (JSON-Dateien) und `Backbone` (HTTP).
+
+    **Nicht vorhanden ist kein Fehler.** Ein neuer Spieler ist der Normalfall, und ein Speicher, der bei ihm fehlschlägt, würde aus jedem neuen Spieler ein Support-Ticket machen. Ein Fehlschlag bedeutet, dass der Speicher nicht *antworten* konnte, und das behandelt der Manager anders.
+
+    `Backbone` ist im Einsatz: `GSPlatformIdentity` aus [gs-platform](/learn/godot/addons/gs-platform) baut es auf den Integrations-Zugangsdaten des Servers auf und leitet nur Schlüssel weiter, die die Website ihm ausgestellt hat (den Claim `scoped_key`). Auf einen lokal abgeleiteten Schlüssel antwortet das Backbone mit 404, deshalb bleibt er im lokalen Speicher. `GSUserStore.open()` führt immer nur einen Versuch gleichzeitig aus, und ein zweiter Aufrufer wartet auf dessen Ergebnis, sodass sowohl das `_ready` eines Managers als auch das `setup()` seines Hosts ihn öffnen können.
+  </Param>
+  <Param name="GSUserManager.name_filter" type="Callable">
+    Der Hook für Richtlinien, was ein Name sein darf, zusätzlich zur strukturellen Bereinigung.
+  </Param>
+  <Param name="GSUserScope">
+    Die obige Ableitung, dazu Verifikation und Speicherung des Schlüssels. Richte ihn auf den Schlüssel deines eigenen Ausstellers.
+  </Param>
+  <Param name="GSUserConfig">
+    Geschichtet: exportierte Standardwerte < JSON < `GS_USER_*` < `--user-*`. Enthält `resolve_timeout_sec`: Ein Speicher, der nie antwortet, hält den Spieler sonst für immer in der Profilphase fest.
+  </Param>
+  <Param name="Signale">
+    `profile_resolved`, `profile_saved`, `name_changed`, `resolve_degraded`.
+  </Param>
+</Params>
+
+## Zwei Speicherregeln, auf die harte Tour gelernt
+
+**Laden darf langsam sein; Nachschlagen auf dem Beitrittspfad nicht.** Ein aufgelöstes Profil bleibt gecacht, nachdem der Spieler gegangen ist, damit ein Kartenwechsel nicht für alle gleichzeitig neu liest.
+
+**Ein fehlgeschlagenes Lesen zerstört nie ein Profil.** Kann der Speicher nicht antworten, bekommt der Spieler ein *nur für die Sitzung gültiges* Profil, erkennbar an `created_at == 0`, das `save()` nicht persistiert. Ein neues zu schreiben würde beim Trennen das echte Profil überschreiben und aus einem Netzwerkaussetzer Datenverlust auf dem Weg *hinaus* statt auf dem Weg hinein machen.
+
+<Related>
+- [`gs-platform`](/learn/godot/addons/gs-platform): wo der Scope-Schlüssel abgeleitet wird
+- [`gs-user-avatar`](/learn/godot/addons/gs-user-avatar)
+- [Kontoeinstellungen auf der Website](/learn/account/profile)
+</Related>

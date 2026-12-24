@@ -1,0 +1,157 @@
+---
+title: "Spielen und Avatare"
+description: "Der App-Katalog, das Auflösen eines Starts, der bereichsgebundene Spielerschlüssel, den ein Spiel seinem Server übergibt, und der eigene Avatar des Spielers."
+navTitle: "Spielen und Avatare"
+order: 40
+keywords:
+  - "launch"
+  - "web player"
+  - "loader"
+  - "scope key"
+  - "catalogue"
+  - "games list"
+  - "tmc://"
+  - "join link"
+  - "server lookup"
+  - "installable"
+source:
+  - src/app/api/app/v1/apps
+  - src/app/api/app/v1/play
+  - src/app/api/app/v1/avatar
+  - src/app/api/app/v1/servers/lookup
+---
+
+## Der App-Katalog
+
+<Endpoint method="GET" path="/api/app/v1/apps">
+Jedes Spiel, jede Engine und jede VoIP-Plattform, die die Website erfasst. Die Authentifizierung ist **optional**.
+</Endpoint>
+
+Die Eingangstür der App. Die Website hat nichts Vergleichbares, weil ihr Gerüst um ein gewähltes Spiel herum gebaut ist; die App öffnet mit einer flachen Liste über alle und braucht daher die Liste selbst.
+
+Nichts hier ist kontobezogen — es ist derselbe öffentliche Katalog, den ein anonymer Besucher auf der Website Seite für Seite liest. Ein Bearer-Token wird *akzeptiert*, damit das Ratenlimit pro Konto statt pro Adresse angerechnet wird, was für einen Haushalt hinter einer Adresse wichtig ist.
+
+Akzeptiert `search` (bis zu 120 Zeichen), `ids` und `slugs` (jeweils bis zu 100), `type` (`GAME`, `GAME_SINGLEPLAYER`, `GAME_ENGINE`, `VOIP` oder `OTHER`), `playable`, `managed`, `installable`, `sort` (standardmäßig `players`, oder `servers`, `content`, `name`), `cursor` und `limit` (1 bis 100, Standard 50). Die Antwort ist `{ apps, nextCursor, total, playEnabled }`. Auf 120 pro Minute begrenzt.
+
+`installable=true` schränkt die Liste auf die Spiele ein, die diese App tatsächlich auf die Festplatte bringen könnte, damit ein Launcher keine Installieren-Schaltfläche zeichnet, die er dann zurückziehen muss. Wo dieser Build *liegt*, kommt aus einer zweiten Anfrage — siehe [`/apps/:id/build`](/learn/api/app/releases#wo-ist-der-build-dieses-spiels).
+
+<Callout type="info" title="`playEnabled` wird auch dann beantwortet, wenn es false ist">
+Das Play Center ist eine Einstellung, die ein Betreiber abschalten kann. Eine App, die „abgeschaltet“ nicht von „kein Spiel hier ist spielbar“ unterscheiden könnte, würde einen Katalog zeichnen, der stillschweigend jede Play-Schaltfläche verliert, und dem Nutzer nichts dazu zu lesen geben.
+</Callout>
+
+## Einen Start auflösen
+
+<Endpoint method="POST" path="/api/app/v1/play/launch">
+Ein Start, aufgelöst. Die Authentifizierung ist **optional** — nichts hier gibt etwas preis, das ein abgemeldeter Besucher nicht schon lesen könnte.
+</Endpoint>
+
+Dieselbe Übergabe, die der eigene Player der Website durchführt, über den Transport der App. Jede Entscheidung wird serverseitig getroffen, und dem Client wird die Antwort mitgeteilt. Der Body besteht aus `appId`, `mode` (`web` oder `app`) und optional `serverId`, `locale` (Standard `en`), `options` und `build` (ein Build-Name, Buchstaben, Ziffern und `._-`). Die Antwort ist `data: null`, wenn er von hier aus nicht verfügbar ist; andernfalls ist sie für `web` `{ mode, loaderUrl, boot }`, wobei `boot` der Deskriptor ist, den der Game-Loader liest (einschließlich eines Einmal-Übergabecodes, wenn das Mitglied angemeldet ist), und für `app` `{ mode, uri, solo }`, der `tmc://`-Link, der an die installierte App übergeben wird. Ein `build`, den das Spiel nicht anbietet, wird – anders als alles andere hier – mit `400 build_unsupported` oder einem anderen `400 build_…`-Code abgelehnt, der den Grund nennt, denn ein stiller Ersatz wäre ein anderer Build als der, um den es in einem Fehlerbericht geht. Auf 120 pro 5 Minuten begrenzt.
+
+<Params>
+  <Param name="null heißt &quot;nicht von hier&quot;">
+    Die App ist verborgen, die Funktion ist aus, der Modus ist nicht verfügbar, der genannte Server gehört zu einem anderen Spiel, oder direktes Spielen ist aus und es wurde kein Server gewählt. **Ein Vokabular für alle** — zu nennen, was davon zutrifft, würde einem Aufrufer verraten, welche Spalte er sondieren muss, und nichts davon ändert, was die App mit der Antwort tut.
+  </Param>
+  <Param name="Optionswerte werden an die eigene Deklaration der App angepasst">
+    Sie kommen von einem Gerät, daher wird ein unbekannter Schlüssel verworfen, ein falscher Typ fällt auf den Standard der App zurück, und eine Ganzzahl wird auf den deklarierten Bereich begrenzt. Ohne das wäre eine Option ein ungeprüfter String, der in eine an einen nativen Client übergebene URI eingesetzt wird.
+  </Param>
+  <Param name="Direktes Spielen wird erzwungen, nicht nur ausgeblendet">
+    Die App zeichnet ohne sie keine Play-Schaltfläche — aber ein Deep Link und ein nicht passender Server erreichen diesen Code beide, ohne eine zu durchlaufen, und Letzteres würde sonst stillschweigend genau in den serverlosen Start verfallen, den das Flag verbietet.
+  </Param>
+</Params>
+
+Die Adresse eines Servers ist durch sein eigenes `showNetInfo` geschützt, durch denselben Helfer, den die Serverseite verwendet.
+
+## Die Listen des Play Centers
+
+<Endpoint method="GET" path="/api/app/v1/play/page">
+Die Seite des Play Centers: Spiele, Server, Lobbys oder Einladungen. Die Authentifizierung ist **optional**; ein Token ergänzt die Party des Betrachters. Auf 240 pro 5 Minuten begrenzt.
+</Endpoint>
+
+Query: `tab` (`games`, `servers`, `lobbies` oder `invites`), `q` (bis zu 120 Zeichen), `appId`, `mode`, `sort` (`players`, `recent`, `name`, `servers`, `popular`, `trending` oder `newest`), `populated`, `joinable` und `cursor` (ein Offset, kein undurchsichtiger String). Die Antwort ist `{ tab, apps, servers, lobbies, nextCursor, anyPlayable, party, totals }` und ist `null`, wenn das Play Center abgeschaltet ist. Zeilen enthalten nur, was eine Karte zeichnet; eine Serverzeile hat `curUsers`, `maxUsers`, `map` und, wenn der Besitzer es anzeigt, `host` und `port`.
+
+<Endpoint method="GET" path="/api/app/v1/play/playable">
+Welche Spiele gespielt werden können, damit eine Schaltfläche nur dort gezeichnet wird, wo sie funktioniert. Die Authentifizierung ist **optional**. Auf 240 pro 5 Minuten begrenzt.
+</Endpoint>
+
+Die Antwort ist `{ enabled, appIds, directIds, soloIds }`: die überhaupt spielbaren Spiele, die ohne gewählten Server beitretbaren und die, die solo laufen.
+
+<Endpoint method="POST" path="/api/app/v1/play/quick-match">
+Die Server eines Spiels bewerten und einen auswählen. Die Authentifizierung ist **optional**, weil nichts in der Bewertung vom Betrachter abhängt. Auf 60 pro 5 Minuten begrenzt.
+</Endpoint>
+
+Der Body ist `{ "appId": 12, "rotation": false }`. Die Antwort ist `null`, wenn Spielen abgeschaltet ist, oder `{ appName, country, rotation, scanned, full, stale, rotationHits, top, best, tookMs }`, wobei `best` eine Serverzeile ist und `top` die bewerteten Kandidaten mit einem `score` und den Gründen (`why`) dafür.
+
+## Einen Server über einen Link finden
+
+<Endpoint method="GET" path="/api/app/v1/servers/lookup?host=&port=">
+Welcher gelistete Server unter dieser Adresse läuft. Die Authentifizierung ist **optional**. Die Antwort ist `{ servers }`, höchstens 10 Browser-Zeilen.
+</Endpoint>
+
+Was die App aufruft, wenn ihr ein `tmc://play/<host>:<port>`-Link übergeben wird. Die zurückkommenden Zeilen sind der öffentliche Katalog — dieselben, die der Browser bereits veröffentlicht —, die Antwort gibt also nichts Neues preis, und ein **aus der Liste genommener Server wird trotzdem gefunden**, weil einem Spieler, der einem Link zu einem folgt, gesagt werden soll, was er ist, statt ihm nichts zu zeigen.
+
+<Params>
+  <Param name="host" type="string" required>
+    Hostname oder IP-Literal, ohne Klammern, bis zu 255 Zeichen. Die App entfernt die Klammern einer IPv6-Adresse, bevor sie fragt.
+  </Param>
+  <Param name="port" type="number">
+    Optional (1 bis 65535), weil `tmc://play/example.com` ein legitimer Link ist. Fehlt er, passt jeder Port auf diesem Host, und ein Host mit zwei Servern antwortet mit beiden — was die App als Auswahl darstellt, statt zu raten.
+  </Param>
+</Params>
+
+<Callout type="info" title="Das Ratenlimit ist hier deutlich strenger als bei `/browse`">
+Dreißig pro Minute. Ein Mensch folgt jeweils einem Link, eine so niedrige Obergrenze trifft also nur einen Client mit fehlerhaftem Wiederholungsversuch — und sie verhindert auch, dass der Endpunkt als Adress-Orakel abgeklappert wird.
+</Callout>
+
+## Der bereichsgebundene Spielerschlüssel
+
+<Endpoint method="POST" path="/api/app/v1/play/scope-key" auth="Token">
+Die Kennung des Aufrufers auf einem Server.
+</Endpoint>
+
+```json
+{ "scope": "server:412" }
+```
+
+Die Antwort ist `{ "scope": "server:412", "key": "…" }`. Eine Spielsitzung darf diesen Endpunkt aufrufen, und er ist auf 30 pro Minute begrenzt, weil jeder Schlüssel eine Zeile schreibt. Der Client eines Spielers fragt ihn beim Betreten eines Spiels an und gibt die Antwort an den Server weiter, der dann den Avatar dieses Spielers lesen und schreiben — und seine Statistiken melden — kann, **ohne je seine Konto-ID zu erfahren**. Siehe [die Ableitung](/learn/api/integration/avatars#der-spielerschlüssel).
+
+<Callout type="warning" title="Ein Schlüssel ist eine Kennung, kein Beweis">
+Wer einen hat, kann ihn nennen, und ein Client könnte einem Server einen Schlüssel übergeben, den er von einem anderen Spieler bekommen hat. Was man damit gewinnt, ist, **das Outfit eines anderen zu tragen**, weil die Endpunkte dahinter auf die eigenen Zugangsdaten des Servers beschränkt sind — ein gestohlener Schlüssel liest einen Avatar, den der Dieb sehen könnte, wenn er neben dem Besitzer steht.
+
+Wo ein Server braucht, dass der Spieler *bewiesen* hat, wer er ist, dafür gibt es die Connect-Tickets von `gs-auth`, und der Schlüssel fährt im Ticket mit, statt hier angefragt zu werden.
+</Callout>
+
+**Der Bereich ist, was immer der Aufrufer angibt**, und das muss so sein: Der Client tritt einem Server bei, dessen Namen nur er kennt, und die Garantie der Ableitung ist, dass *verschiedene* Bereiche nicht miteinander korreliert werden können — nicht, dass ein bestimmter Bereich tabu wäre. Ein Spieler, der `global` anfragt, entscheidet sich dafür, überall wiedererkannt zu werden, und das ist seine Wahl.
+
+Ein Bereich besteht aus Buchstaben, Ziffern und `_ . : -`, bis zu 64 Zeichen; alles andere ist `400 bad_request`.
+
+## Der eigene Avatar des Spielers
+
+<Endpoint method="GET" path="/api/app/v1/avatar" auth="Token">
+Das eigene Avatar-Dokument des Aufrufers. Eine Spielsitzung darf es lesen (60 pro Minute).
+</Endpoint>
+
+<Endpoint method="PUT" path="/api/app/v1/avatar" auth="Token">
+Speichern. Eine Spielsitzung wird abgelehnt: Ein Avatar wird auf der Website erstellt, und ein Loader, der einen veröffentlichen könnte, könnte das Aussehen eines Mitglieds überall, wo es gezeigt wird, unbemerkt ersetzen. Auf 20 pro Minute begrenzt.
+</Endpoint>
+
+Beide antworten mit `404 not_found`, wenn Avatare auf der Website abgeschaltet sind. Ein Dokument, das der Avatar-Code ablehnt, ergibt eine `409`, deren `code` der Grund ist.
+
+Dieselben Dokumente, die [die Integrations-Endpunkte](/learn/api/integration/avatars) bewegen, adressiert als „me“ und authentifiziert mit dem eigenen Token des Spielers statt mit Server-Zugangsdaten. Das ruft ein Spiel mit eigenem In-Game-Avatar-Editor auf, und das ruft die Desktop-App auf, um die Figur auf ihrem Profilbildschirm zu zeichnen.
+
+**In dieser Adresse steht bewusst kein bereichsgebundener Schlüssel.** Die Bereichsbindung existiert, damit ein *Server* einen Spieler nicht plattformweit korrelieren kann; ein Spieler, der nach sich selbst fragt, hat nichts, wovor er geschützt werden müsste, und ihn zuerst seinen eigenen Schlüssel ableiten zu lassen wäre eine Zeremonie ohne Eigenschaft dahinter.
+
+Eine Veröffentlichung hier ist genauso maßgeblich wie eine aus dem eigenen Editor der Website — es ist das Mitglied, das für sich selbst handelt —, daher läuft sie durch denselben Code, und ein Dokument, das ein anderes Schema nennt, wird aus demselben Grund abgelehnt.
+
+## Die Cross-Origin-Hälfte
+
+Ein Spiel, das **im Browser** läuft, ist Code von Dritten auf eigenem Origin — diese iframe-Grenze ist der Zweck, kein Zufall des Hostings —, daher beantworten die wenigen Routen, die es braucht, einen Preflight und sind von dort aus aufrufbar: `auth/handoff`, `auth/refresh`, `auth/revoke`, `me`, `play/scope-key`, `avatar`, die vier [Statistik](/learn/api/integration/stats#selbst-gemeldete-werte)-Routen und die zwei Workshop-Routen. Sie alle akzeptieren eine Spielsitzung, mit zwei Einschränkungen: `me` und `avatar` nur zum Lesen und die Token-Routen nur für die eigene Sitzung. Jede andere Route lehnt sie mit `403 wrong_credential` ab.
+
+Nichts anderes in der App-API tut das. Der Rest ist ein installierter Client, der mit uns spricht, und muss von keiner Webseite aus erreichbar sein.
+
+Die Zugangsdaten eines Web-Spielers sind außerdem **kein Gerätetoken** — siehe [den Übergabeablauf](/learn/api/app/auth#die-übergabe-an-den-webplayer).
+
+<Related>
+- [Avatare](/learn/api/integration/avatars) — die Server-Hälfte
+- [Statistiken](/learn/api/integration/stats#selbst-gemeldete-werte)
+- [App-API](/learn/api/app)
+</Related>

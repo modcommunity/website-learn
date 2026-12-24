@@ -1,0 +1,179 @@
+---
+title: "Lezen zonder sleutel"
+description: "Het anonieme oppervlak — wat antwoordt, wat er precies terugkomt, de quota en waarom de payload een samenvatting is in plaats van het record."
+order: 10
+source:
+  - docs/api/public-content-api.md
+---
+
+`GET /api/content/<type>` en `GET /api/content/<type>/<id>` antwoorden **zonder enige `Authorization`-header**, voor items die volledig openbaar zijn.
+
+```bash
+curl "https://api.moddingcommunity.com/api/content/mod/123"
+```
+
+Verder doet niets op dit oppervlak dat — elke schrijfactie, elke relatie en elke uitlezing van een niet-inhoudstype heeft nog steeds een sleutel nodig.
+
+## Drie poorten, die allemaal moeten worden gepasseerd
+
+<Params>
+  <Param name="De site staat het toe">
+    Eén schakelaar voor de hele site (`api.anon.enabled`).
+  </Param>
+  <Param name="Het item is volledig openbaar">
+    Niet verborgen (een concept of een moderatieblokkade), niet NSFW en niet onder een verborgen bovenliggend item — dezelfde regel als de eigen overzichten van de site hanteren.
+  </Param>
+  <Param name="Het team van het item heeft zich niet afgemeld">
+    `apiPublic` op het item, standaard aan en te wijzigen via het bewerkformulier. Het regelt alleen dit oppervlak: een geauthenticeerde sleutel van iemand die het item al mag zien, wordt er niet door geraakt.
+  </Param>
+</Params>
+
+## Wat antwoordt
+
+De zeven inhoudsitems: `asset`, `mod`, `server`, `community`, `article`, `collection`, `group`.
+
+De relatietypen — `comment`, `review`, `media`, `release`, `tag`, `favorite`, `filter` — vallen er **niet** onder. Een reactie zijn de woorden van een persoon gekoppeld aan een account, en noch die noch een favoriet is ‘basisinformatie over een inhoudsitem’.
+
+## Wat er terugkomt
+
+Een **samenvatting**, niet het record:
+
+```json
+{
+  "data": {
+    "type": "mod",
+    "id": 123,
+    "name": "Better Vehicles",
+    "slug": "better-vehicles",
+    "path": "/example-game/m/better-vehicles",
+    "url": "https://moddingcommunity.com/example-game/m/better-vehicles",
+    "description": "…",
+    "createdAt": "2026-01-04T10:00:00.000Z",
+    "updatedAt": "2026-08-19T22:13:04.000Z",
+    "official": false,
+    "archived": false,
+    "app": { "id": 4, "name": "Example Game", "slug": "example-game" },
+    "categories": [{ "id": 9, "name": "Vehicles", "slug": "vehicles" }],
+    "tags": [{ "id": 812, "name": "vehicles" }],
+    "stats": {
+      "views": 10432,
+      "favorites": 218,
+      "likes": 190,
+      "dislikes": 4,
+      "comments": 61
+    }
+  }
+}
+```
+
+`path` is relatief aan de site. `url` is hetzelfde adres in absolute vorm en is `null` op een installatie die geen eigen oorsprong heeft geconfigureerd — dit endpoint heeft daar geen andere eerlijke bron voor, omdat antwoorden onder een sleutel zonder oorsprong worden gecachet en de `Host` van de eerste aanroeper anders aan iedereen daarna zou worden geserveerd. `path` is alleen `null` als het item echt niet te plaatsen is: een artikel dat aan niets dan zijn auteur toebehoort, waarvan de URL uit de eigenaar wordt opgebouwd die dit oppervlak niet publiceert.
+
+`tags` zijn de tagchips van het item, begrensd op **twaalf** en nooit een verborgen of NSFW-tag. Een tag heeft geen aparte slug — `name` is uniek en is wat de eigen `/blog/tag/<name>`-links van de site invullen, dus het is zowel label als sleutel. Het veld **ontbreekt**, in plaats van een lege array te zijn, wanneer het item er geen heeft.
+
+Een **artikel** draagt daarnaast `image`: de absolute CDN-URL van zijn kaartafbeelding, gekozen via dezelfde terugvalketen die de kaarten van de site volgen — de kaart van het artikel, dan zijn banner, dan de afbeelding van zijn enige categorie, dan die van zijn app, dan het pictogram daarvan. Privé-uploads worden overgeslagen in plaats van gepubliceerd, omdat de bucket ze zou weigeren, dus wint een terugvaloptie. Het veld ontbreekt als niets in die keten kan worden geserveerd of als de installatie geen CDN heeft geconfigureerd. De andere typen hebben dezelfde ketens en kunnen het op dezelfde manier overnemen; vandaag publiceert alleen `article` er een.
+
+### Servers dragen een live-blok
+
+Alleen aanwezig bij `server`, en de adresvelden worden **alleen gevuld als die server ze publiceert** — dezelfde `showNetInfo`-schakelaar die het adres op zijn pagina vervaagt. Anders zijn ze allemaal `null`.
+
+```json
+"server": {
+  "online": true,
+  "players": 12,
+  "maxPlayers": 64,
+  "bots": 0,
+  "map": "Procedural",
+  "gameMode": "ffa",
+  "version": "1.0",
+  "password": false,
+  "secure": true,
+  "lastOnline": "2026-08-19T22:13:04.000Z",
+  "address": "203.0.113.7",
+  "port": 27015,
+  "connect": "203.0.113.7:27015"
+}
+```
+
+`connect` is de ene string die iemand in een console plakt, opgebouwd door dezelfde helper als de kopieerknop van de site — IPv6 komt tussen haken terug (`[2001:db8::1]:27015`), en een server die zich als hostnaam presenteert, komt als die hostnaam terug.
+
+Hij staat **naast** `address` en `port` in plaats van ze te vervangen: wie een verbindings-URL samenstelt wil de onderdelen, en wie een adres toont wil het label.
+
+### Wat bewust ontbreekt
+
+<Params>
+  <Param name="De eigenaar">
+    Een lid heeft drie afzonderlijke anonimiteitsschakelaars, en een endpoint dat ‘wie heeft dit gemaakt’ beantwoordt zou die allemaal opnieuw moeten afleiden en het een keer fout doen.
+  </Param>
+  <Param name="Alles uit een relatietabel behalve een aantal, een tag of een kaartafbeelding">
+    Media, bestanden, releases, de spelerslijst. Dat is de dure helft, en daar is een sleutel voor. Tags en de kaartafbeelding zijn de uitzonderingen omdat een aanroeper die het item *weergeeft* ze nodig heeft, en geen van beide is een payload: een tag is een openbaar label en de afbeelding is één URL.
+  </Param>
+  <Param name="Interactieaantallen op het LIST-endpoint">
+    Een pagina van twintig items zou honderd telquery's zijn voor getallen waar op dat niveau niemand om vroeg. Haal een item op id op voor zijn `stats` — de lijst zegt dat in een `note`-veld in plaats van je te laten raden of het item er geen heeft.
+  </Param>
+</Params>
+
+## Opvragen als lijst
+
+`GET /api/content/<type>` accepteert `?page`, `?limit` (standaard begrensd op 20) en — voor `asset`, `mod`, `server` en `article` — `?appId` en `?official`. De volgorde is nieuwste eerst op id.
+
+Er is bewust **geen zoekfunctie, geen tagfilter en geen `mine`**: het anonieme oppervlak bestaat zodat een integrator de vorm van de API kan zien, niet om als zoekmachine te gebruiken.
+
+`?official=1` beperkt een lijst tot de eigen berichten van de site en `?official=0` tot al het andere. Het bestaat omdat dat filter bij artikelen de blog **is** — de vlag zet een bericht daar neer — en zonder dat zou een aanroeper die de blog wil de hele artikeltabel moeten doorbladeren en aan clientzijde filteren, met elke keer dat een lid publiceert een ander en krimpend antwoord:
+
+```
+GET /api/content/article?official=1&limit=20
+```
+
+Alles behalve `0`, `false` of `no` wordt als waar gelezen, en de parameter wordt genegeerd voor typen zonder zo'n vlag.
+
+## De serverlijst
+
+`GET /api/content/server/list` is waar de serverbrowser van een game begint: **alleen adressen**. Een browser vraagt elke server rechtstreeks wat hij draait en hoe vol hij is; het enige wat hij niet van een server kan leren is dat de server bestaat.
+
+```
+GET /api/content/server/list?app=hungario&page=1&limit=200
+```
+
+```json
+{
+  "data": [
+    { "id": 703, "host": "203.0.113.7", "port": 6060, "queryPort": null, "protocols": ["A2S"], "app": { "id": 70, "url": "hungario" } }
+  ],
+  "pagination": { "page": 1, "limit": 200, "total": 1, "totalPages": 1 }
+}
+```
+
+<Params>
+  <Param name="host">
+    Het adres dat de verbindknop van de site gebruikt: de hostnaam als het team er een koos, anders het IP.
+  </Param>
+  <Param name="queryPort">
+    Alleen gezet als queries naar een andere poort dan `port` gaan. `null` betekent vraag op `port`.
+  </Param>
+  <Param name="protocols">
+    De queryprotocollen van de game, een hint voor clients die er meerdere spreken.
+  </Param>
+  <Param name="appId / app">
+    Optioneel. `?appId=` of `?app=<url slug>` beperkt tot één game en komt overeen met de game waaronder een server is ingedeeld of een die hij ook draait. Beide samen moeten dezelfde game noemen. Een game die niet bestaat of verborgen is, geeft `404 unknown_app`, nooit een lege lijst; een misvormde waarde geeft `400 invalid_app`.
+  </Param>
+  <Param name="limit">
+    Standaard en maximaal `api.anon.serverListMax` (200), groter dan de algemene anonieme pagina omdat een rij twee poorten en een adres is. Nieuwste eerst op id.
+  </Param>
+</Params>
+
+Een server staat alleen in de lijst als hij aan alles voldoet wat de anonieme samenvatting eist, niet van de lijst is gehaald, niet onder een lopende sanctie staat, binnen het verwijdervenster online is gezien en zijn adres publiceert. De regel van het onlinevenster voorkomt dat een ingetypt adres dat nooit antwoordde aan de browser van elke speler wordt gegeven. Een rij bevat geen eigenaar, naam, spelerslijst of tellingen.
+
+Het is het anonieme oppervlak: dezelfde `api.anon.enabled`-schakelaar, hetzelfde quotum en dezelfde headers per adres, dezelfde antwoordcache. Een verzoek met een sleutel krijgt hetzelfde antwoord en telt mee voor hetzelfde quotum. Alleen `GET` en `OPTIONS`. Het is een statisch segment, dus het wint van `/api/content/server/<id>`; item-id's zijn numeriek, dus er was nooit een server bereikbaar als `list`.
+
+## Quota
+
+Per bronadres, in twee vensters die allebei budget moeten hebben. Zie [Snelheidslimieten](/learn/api/rate-limits#anonieme-leesverzoeken) voor de cijfers, de headers en wat er gebeurt als de teller zelf niet beschikbaar is.
+
+## CORS
+
+`access-control-allow-origin: *`, en `OPTIONS` wordt beantwoord. Het oppervlak draagt geen inloggegevens en zet geen cookie, dus een pagina op een andere site die het vanuit een browser aanroept is het bedoelde gebruik.
+
+<Related>
+- [Items](/learn/api/content/items): het geauthenticeerde oppervlak
+- [Het inhoudsmodel: API-blootstelling](/learn/content/model#api-blootstelling)
+</Related>

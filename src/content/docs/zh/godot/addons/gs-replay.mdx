@@ -1,0 +1,113 @@
+---
+title: gs-replay
+description: "用于观战、复盘和审核取证的对局录像。在命名频道上记录带 tick 时间戳的条目，存入分块、压缩、哈希链式的文件，支持按关键帧跳转，能在崩溃后幸存，并拒绝任何篡改。"
+navTitle: gs-replay
+order: 215
+badge: new
+keywords:
+  - "replay"
+  - "demo"
+  - "recording"
+  - "playback"
+  - "seek"
+  - "keyframe"
+  - "evidence"
+  - "clip"
+  - "save that"
+  - "hmac"
+source:
+  - dev02:godot/gs-replay/README.md
+  - dev02:godot/gs-replay/CLAUDE.md
+  - dev02:godot/gs-replay/docs/design.md
+  - dev02:godot/gs-server-deploy/host/tmc_replay.gd
+---
+
+记录专用服务器在一场对局中做出的决定（快照、事件、聊天、命令），以便日后回放：用来观看、复盘，或者**在有人被举报时作为证据**。
+
+需要 `gs-core`。别无其他依赖；与 `gs-server` 和 `gs-net` 的桥接采用鸭子类型。
+
+```gdscript
+var rec := GSReplayRecorder.new()
+rec.configure(GSReplayConfig.new(), 64)                  # 64 ticks per second
+rec.keyframe_fn = func(_tick: int) -> Variant: return game.capture_state()
+var header := GSReplayHeader.make("fc", "dm_box", 64, players)
+rec.start(header, "user://replays/match.dreplay")
+
+# every server tick, before anything of that tick is recorded:
+rec.advance(tick)
+rec.record_value(tick, &"events", {"kill": [attacker, victim]})
+rec.record(tick, &"snapshot", snapshot_bytes)
+
+var evidence: Dictionary = rec.stop().value               # path, final hash, tick range
+```
+
+## 核心理念
+
+**一条记录由 tick、频道和载荷组成，而载荷是你的。**可以是原始字节，也可以是任意普通值；gs-replay 从不解释它。因此同一格式可以容纳射击游戏、竞速计时和大厅，`GSReplayPlayer` 也只*发出*记录而不应用它们。只有写下记录的游戏才能把它合并进状态。
+
+`gs-timer` 的跑图回放是刻意分开的：纪录跑图需要单个角色的量化移动数据，放在浏览器在地图加载前就下载的文件里；对局录像需要的是内容不透明的频道。
+
+## 功能
+
+| | |
+| --- | --- |
+| **关键帧** | 录制器每隔几秒向 `keyframe_fn` 索取游戏的完整状态。关键帧总是开启一个新分块，因此跳转只需遍历一次索引并解压一次。 |
+| **回放** | `GSReplayPlayer` 是带有 `state_reset`、`record_played`、`seeked` 和 `finished` 的节点。支持 0.25 倍到 8 倍速、暂停、`step_ticks`，以及用 `set_channels([...])` 只播放部分频道。 |
+| **跳转** | `seek(tick)` 跳到 `tick` 处或之前最近的关键帧，然后快进。得到的状态与从头播放完全一致，已在数十个 tick 上验证，包括每个关键帧边界。 |
+| **崩溃** | 按分块写入（默认一秒），每块完成即刷盘，在网页端还会同步到 IndexedDB。对局中途崩溃的服务器会留下一个可播放到最后一个完整分块的文件。 |
+| **完整性** | 每个分块的哈希覆盖前一块，因此不仅被编辑的分块会被拒绝，从其他录像移植来的分块也会。给录制器一个密钥，每个哈希就变成 HMAC。 |
+| **大小** | 每个分块使用 zstd（重复性高的快照流能缩小十倍以上）；若压缩反而变大则原样存储。每条记录和每个文件都有上限；达到上限的文件会被正常收尾。 |
+| **“保存刚才那段”** | `GSReplayRing` 在内存中保留最近 N 秒。`rec.save_clip(path, 30.0)` 将其写成普通回放，可以像其他回放一样播放、跳转和校验。 |
+
+## 游戏在哪里接入
+
+<Params>
+  <Param name="keyframe_fn">
+    返回游戏的完整状态。在 `advance(tick)` 中于 tick 开头调用，因为只有这一刻
+    实时状态与数据流一致。在 tick 中途取的关键帧会在跳转时被应用两次。
+  </Param>
+  <Param name="GSReplayHeader">
+    游戏、地图、tick 频率、开始时间、开局时在场的玩家，以及自由的 `meta`。
+    流式写入的文件无法改写文件头，因此加入和离开是游戏自选频道上的记录。
+  </Param>
+  <Param name="GSReplayEventTap">
+    记录 `gs-server` 事件总线的 `event_fired`，包括被取消的事件，对象替换为其
+    `describe()`。
+  </Param>
+  <Param name="GSReplayNetTap">
+    包装 `gs-net` 管理器的 `send_fn`，记录**一个**对等端的发出数据流。这些载荷
+    是增量，因此用它们制作的录像，跳转能力完全取决于游戏提供的关键帧。
+  </Param>
+  <Param name="GSReplayConfig">
+    目录、分块秒数和 KiB、关键帧间隔、压缩、各项上限、环形缓冲的秒数和 MiB。
+    分层配置，因此 `--replay-ring-seconds 300` 有效。
+  </Param>
+  <Param name="evidence()">
+    一个符合 `gs-moderation` 处罚记录格式的 Dictionary：路径、最终哈希、tick
+    范围。
+  </Param>
+</Params>
+
+## 在每台 TMC 服务器上
+
+[TMC 的服务器工具](/learn/godot/tooling#tmc-的服务器工具)在它运行的每台服务器上维护一个环形缓冲，由 `cfg/replay.yml` 配置，出错绝不致命。它记录服务器的事件总线（连接、出生、聊天、命令、踢出、游戏切换、投票、管理员操作）以及一个玩家名单关键帧：谁在场、做了什么，这正是审核举报的管理员要问的。在控制台执行 `replay save` 会写出一段片段，而且**每次踢出和封禁都会附带存档一段片段的最终哈希**。游戏快照刻意不在此记录：保留哪个对等端的视角由游戏决定。
+
+<Callout type="warning" title="无密钥的链可发现篡改，但不能防止篡改">
+SHA-256 链能发现意外损坏或粗心编辑，但挡不住重新计算它的人。解决办法是使用
+密钥，或把 `evidence()` 给出的最终哈希存到文件持有者无法写入的地方，而处罚的
+证据字段正是这样的地方。两者都无法区分被截断并去掉尾部的文件与崩溃；能区分
+它们的是存放在别处的哈希。
+</Callout>
+
+<Callout type="info" title="尚未在真实的网络代码数据流上运行过">
+事件接入在服务器工具中的真实 `gs-server` 总线上运行。网络接入只针对形状相同的
+替身做过检查：这证明了鸭子类型和录制可行，并不证明 `gs-net` 的载荷能回放出
+有用的内容。
+</Callout>
+
+<Related>
+- [`gs-spectate`](/learn/godot/addons/gs-spectate)
+- [`gs-moderation`](/learn/godot/addons/gs-moderation)
+- [`gs-timer`](/learn/godot/addons/gs-timer)
+- [`gs-server`](/learn/godot/addons/gs-server)
+</Related>

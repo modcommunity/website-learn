@@ -1,0 +1,118 @@
+---
+title: gs-vehicle
+description: "Des véhicules à conduire, à occuper et depuis lesquels tirer : un catalogue, la tenue de route comme configuration en couches, les sièges comme données, trois types de châssis, un pilote automatique et une sortie qui est un balayage plutôt qu'une constante."
+navTitle: gs-vehicle
+order: 350
+badge: new
+keywords:
+  - "vehicle"
+  - "vehicles"
+  - "car"
+  - "driving"
+  - "seats"
+  - "hover"
+  - "autopilot"
+  - "handover"
+source:
+  - dev02:godot/gs-vehicle/README.md
+---
+
+`gs-vehicle` couvre les véhicules qu'un jeu peut conduire, occuper et depuis lesquels on peut tirer : un catalogue, la tenue de route comme configuration en couches, les sièges comme données et le passage de relais entre le contrôleur du joueur et le véhicule.
+
+Nécessite `gs-core`.
+
+## Utilisation
+
+```gdscript
+var vehicles := GSVehicleSpawner.new()
+vehicles.authoritative = true                  # on the server only
+vehicles.catalogue = catalogue
+vehicles.world_ref = GSNodeRef.of_path(^"../World")
+
+# Where the game stops the player's own controller and moves their camera.
+vehicles.ride.on_seated = _player_got_in
+vehicles.ride.on_unseated = _player_got_out
+
+add_child(vehicles)
+
+var jeep := vehicles.spawn(&"jeep", at, &"alice")
+vehicles.ride.enter(jeep, &"alice", alice_node)
+
+# Every simulated tick:
+vehicles.set_command(jeep.instance_id, &"alice", command)
+vehicles.tick(delta)
+```
+
+<Details title="Exemple : une définition avec deux sièges">
+
+```gdscript
+var jeep := GSVehicleDef.make(&"jeep", "res://vehicles/jeep.tscn")
+
+var driver := GSVehicleSeat.make(&"driver", true)
+driver.seat_offset = Vector3(-0.4, 0.9, -0.4)
+
+var gunner := GSVehicleSeat.make(&"gunner")
+gunner.may_fire = true
+gunner.attach_path = ^"Turret"
+
+jeep.seats = [driver, gunner]
+jeep.tunables = handling          # a GSConfig: retunable in a file
+catalogue.add(jeep)
+```
+
+</Details>
+
+## La partie difficile est le passage de relais
+
+Un joueur dans un véhicule est un joueur dont le contrôleur doit cesser de simuler, dont la caméra appartient au véhicule, dont la collision est celle du véhicule et qu'il faut replacer à un endroit légal à la sortie, avec un véhicule éventuellement retourné, contre une falaise ou lancé à 30 m/s.
+
+<Callout type="warning" title="La position de sortie est une requête, pas une constante">
+Un siège porte des positions candidates par ordre de préférence, `GSVehicleRide` balaie une capsule de la taille du corps à chacune, et il **refuse la sortie** quand aucune n'est libre. Refuser est la bonne réponse ; un jeu qui téléporte quand même le joueur est un jeu dans lequel les joueurs sortent de la carte.
+</Callout>
+
+La simulation de corps rigides n'est pas reproductible d'une machine à l'autre : les véhicules sont donc sous l'autorité du serveur et non prédits, car une correction sur quelque chose qu'un joueur dirige se ressent bien plus mal que la latence. Le client d'un conducteur interpole la transformation répliquée, ce qui masque la cadence des snapshots sans inventer de physique.
+
+La rotation voyage en **une** seule propriété, `net_orientation`, du type quaternion de gs-net : interpolée en slerp entre snapshots et compactée en smallest-three. C'était auparavant quatre composantes entières, qu'un interpolateur traite comme discrètes et bascule au milieu : chaque spectateur voyait la carrosserie pivoter par à-coups à la cadence des snapshots pendant que sa position glissait. Le script réseau de véhicule propre à un jeu déclare `var net_orientation: Quaternion` ; la propriété est nommée par une chaîne, gs-vehicle ne mentionne donc toujours aucune classe de gs-net.
+
+## Trois types de châssis, et le vôtre
+
+| | |
+| --- | --- |
+| `WHEELED` | Le `VehicleBody3D` de Godot, avec les réglages écrits sur ses roues. |
+| `HOVER` | La suspension par raycast propre à cet addon sur un simple `RigidBody3D` : un aéroglisseur, un esquif, une barge. |
+| `CUSTOM` | Le jeu le conduit ; gs-vehicle tient les sièges et la comptabilité. |
+
+Tout le reste est une sous-classe de `GSVehicleChassis`, désignée par son **chemin** pour qu'un pack [gs-cloud](/learn/godot/addons/gs-cloud) monté puisse la fournir.
+
+<Callout type="warning" title="Deux faits mesurés sur le véhicule de Godot">
+Confirmés dans le code source du moteur et en l'exécutant :
+
+- **Un `engine_force` positif propulse un `VehicleBody3D` vers +Z**, à l'opposé de l'avant de `Node3D`, de `look_at` et de toutes les autres conventions de cette famille. Une voiture construite de la manière évidente roule à reculons alors que chaque chiffre qui la décrit paraît correct.
+- **Un `steering` positif tourne à gauche.**
+
+`GSVehicleCommand` utilise les conventions de la famille et `GSVehicleWheeled` fait la traduction une fois, pour qu'aucun jeu n'ait à la faire.
+</Callout>
+
+## Les freins sont des forces (niveau d'API 2)
+
+`brake_force` et `handbrake_force` dans `GSVehicleTunables` sont des newtons, appliqués comme une force multipliée par le pas physique sur chaque roue (`GSVehicleWheeled.step_seconds()`), de sorte que la masse et la distance veulent dire quelque chose. Avant le niveau 2, Godot les lisait comme une impulsion par pas : un pack construit plus tôt compile et tourne toujours, mais ses freins signifient désormais ce que disent leurs chiffres, il faut le régler à nouveau. `linear_damp` est écrit sur le corps en mode remplacement, c'est donc tout l'amortissement et non un ajout à celui du projet. `handbrake_grip_fraction` (1.0 par défaut, sans changement) permet au frein à main de glisser. `GSVehicleCommand.brake_then_reverse()` est la touche unique, à activer explicitement, qui freine tant que la voiture avance encore puis passe en marche arrière (sous `STOPPED_BELOW`).
+
+## Conduire sans personne
+
+```gdscript
+var driver := GSVehicleDriver.new()
+driver.target_speed = 16.0
+driver.set_route(PackedVector3Array([checkpoint_a, checkpoint_b, depot]))
+
+jeep.autopilot = driver          # the spawner's tick drives it from here
+```
+
+Il dirige dans le repère propre du véhicule (une voiture dans un virage relevé est inclinée, et un lacet monde est la mauvaise question), freine dans les virages au lieu de lever le pied, ralentit jusqu'au dernier point de passage et remarque qu'il demande des gaz sans avancer, puis repart en marche arrière avec le volant tourné de l'autre côté.
+
+Il ne calcule pas de chemin : l'itinéraire vient du graphe de [gs-npc](/learn/godot/addons/gs-npc), d'une spline ou de quatre points dans un fichier de configuration. Une personne au volant l'emporte toujours ; un pilote automatique n'est consulté que pour un véhicule que personne ne conduit.
+
+<Related>
+- [gs-player-controller](/learn/godot/addons/gs-player-controller) : le contrôleur qu'un passage de relais arrête
+- [gs-npc](/learn/godot/addons/gs-npc) : d'où peut venir un itinéraire
+- [gs-physics](/learn/godot/addons/gs-physics) : la disposition sous laquelle un véhicule entre en collision
+</Related>

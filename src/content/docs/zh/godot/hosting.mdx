@@ -1,0 +1,358 @@
+---
+title: 托管服务器
+description: 运行一个别人可以加入的 GameSpice 服务器：setup.sh 与 ./server、每个 YAML 文件管什么、决定别人能否连上的设置、用角色代替权限标志、投票、RCON、容器以及在网站上的收录。
+navTitle: 托管服务器
+order: 15
+badge: new
+keywords:
+  - "server"
+  - "host"
+  - "hosting"
+  - "dedicated"
+  - "setup.sh"
+  - "gs-server-deploy"
+  - "gsserve"
+  - "YAML"
+  - "rcon"
+  - "docker"
+  - "listing"
+  - "query port"
+  - "a2s"
+  - "vote"
+  - "permissions"
+source:
+  - dev02:godot/gs-server-deploy/README.md
+  - dev02:godot/gs-server-deploy/cfg
+  - dev02:godot/gs-server-deploy/host/tmc_report.gd
+  - dev02:godot/gs-serve/README.md
+---
+
+运行 GameSpice 服务器有两种方式，区别在于你想运营什么。
+
+<Cards>
+  <Card title="server-deploy" href="https://github.com/gamespice-platform/server-deploy">
+    TMC 的服务器工具。YAML 配置、以签名包下载的游戏、角色、管理、投票、浏览器客户端以及网站收录。**即本页。**
+  </Card>
+  <Card title="gsserve" href="/learn/godot/tooling#gsserve">
+    一个 shell 脚本，用合理的默认值启动*你自己*游戏的 `gs-server`，并打印加入地址。
+    适合你正在编写的游戏。
+  </Card>
+</Cards>
+
+本页假定你已装好 Godot 4.7.2 并有终端。如果还没有，请看
+[入门](/learn/godot/getting-started)。
+
+## 快速开始
+
+```bash
+git clone https://github.com/gamespice-platform/server-deploy.git
+cd server-deploy
+
+./setup.sh              # find a runtime, wire the addons, write ./server
+./server                # start it
+```
+
+Windows：先运行 `setup.bat`，再运行 `.\server.ps1`，它接受相同的选项，`-Port` 与
+`--port` 都可以。
+
+`setup.sh` 从不覆盖已经存在的配置文件，所以更新后重新运行是安全的：你的修改就是
+服务器的配置。
+
+| | |
+| --- | --- |
+| `./server` | 启动。 |
+| `./server check` | 启动、加载游戏、关闭。成功则退出码为 0。 |
+| `./server config` | 解析后的配置。 |
+| `./server games` | `content/` 里有什么。 |
+| `./server install-games` | 从内容源获取 `--games`（或 `TMC_GAMES`）指定的游戏。`./server` 启动时会替你做。 |
+| `./server pack <id>` | 把 `content/<id>` 发布为签名的 gs-cloud 包。`--all` 处理全部。 |
+| `./server verify <id>` | 用 `keys/content.pub` 校验已发布包的清单。 |
+| `./server index` | 写出 `dist/games.json` 和服务器据以安装的描述文件。在 `pack --all` 之后运行。 |
+| `./server export-web` | 构建浏览器客户端以及网站上传的加载器。 |
+| `./server export-native` | 构建 GameSpice 应用安装的原生客户端，每个平台一个压缩包。 |
+| `./server stamp-loader` | 不重新构建，把现有网页加载器指向新的 `--base`。 |
+| `./server --help` | 全部选项。 |
+
+```bash
+./server --port 27015 --name "My server"
+./server --games airdrift,playlot        # install and offer only these
+./server -- +sv_cheats 1 +changelevel lobby
+```
+
+游戏不属于这个构建。每个游戏都是内容源上的一个签名 [gs-cloud](/learn/godot/addons/gs-cloud) 包，`--games`（或 `TMC_GAMES`）指定这台服务器要安装并提供哪些，例如 `airdrift`、`gamemann/game-fatal-contact@1.2.0` 或 `someone/their-game@latest`。启动时服务器从每个游戏的包中取出 `game.yml`，用包的签名校验后下载该包；每个玩家的客户端在加入时下载同一个包。添加游戏既不需要新的服务器构建，也不需要新的客户端构建。没有指定列表时，服务器提供 `content/` 中已有的内容，手工运维的服务器正需要这样。
+
+退出码是有含义的，监控程序可以借此区分配置错误和崩溃：`2` 用法错误，`3` 没有运行时，
+`4` 没有项目，`5` 配置错误，`6` 端口被占用，`7` 内容错误。
+
+<Callout type="info" title="开放端口前先运行 `./server check`">
+它会启动一个真实的服务器、加载游戏、关闭，只要其中任何一步失败就以非零值退出。
+这就是“配置错了”和“配置错了，*而且*我已经让大家连了十分钟”之间的区别。
+</Callout>
+
+## 先自己看一看
+
+```bash
+./play.sh               # a server and the browser client, on the loopback
+./play.sh playlot    # start on a particular game
+./play.sh down
+```
+
+它会打印一个链接。网页导出过期时，`play.sh` 会重新构建；它把读取 `?server=` 的页面（`embed.html`）放到构建里 Godot 生成的页面旁边；当 `dist/` 中已发布的包比构建它的游戏仓库还旧时会发出警告。这是整棵目录树里唯一会过期的部分，过期的包挂载正常、运行正常，内容却是上周的游戏。看到提示就重新运行 `./server pack <id>`。
+
+<Callout type="warning" title="仅限回环地址的 HTTP">
+HTTPS 页面不允许打开 `ws://` 套接字。`play.sh` 只在 `127.0.0.1` 上可用；公开部署
+需要在前面加 TLS。
+</Callout>
+
+## 目录结构
+
+```
+cfg/                 what an operator edits
+content/             the games this server offers: a game.yml each, the game itself is a pack
+data/                what the server writes, including the downloaded packs
+dist/                packs you published yourself, and the index servers install from
+keys/                the signing key, if this box publishes. Never copied anywhere else
+host/                the boot: YAML -> GSServer
+client/              the client shell. Contains no game; it mounts what the server names
+web/                 the browser build, and the page that takes ?server= from the URL
+```
+
+`cfg/` 是读取的，`data/` 是写入的。当服务器安装游戏时 `content/` 也会被写入，因为每个游戏的 `game.yml` 从其签名包中取出后写到那里；自带内容且未设置 `--games` 的部署可以把它以只读方式挂载。
+
+<Details title="cfg/ 和 data/ 中各文件的作用">
+
+```
+cfg/
+  server.yml           name, slots, tickrate, queries, the game to boot
+  net.yml              bind address, port, bandwidth
+  rcon.yml             remote console. Generated once, printed once
+  auth.yml             the identity backend, or nothing and everybody is a guest
+  groups.yml           groups, as sets of permissions
+  vote.yml             voting for the next game: rtv, nominations, time limits
+  permissions.yml      who is in which group
+  security.yml         abuse rules and anti-cheat, from gs-server-security. Dry run by default
+  log.yml              log level, channels and destinations
+  content.json         the content origins, and the public keys a pack must be signed with
+  content/<id>/        per-game configuration
+
+content/
+  global/              loaded by every game
+  lobby/game.yml       the lobby. The default, and a pack like every other game
+  <id>/game.yml        one per game: which pack, which scene, how many players
+
+data/
+  from_yaml.cfg        what your YAML became
+  admins.json  bans.json  audit.jsonl  listing.json
+```
+
+`content/` 下带有 `game.yml` 的目录就是一个游戏，`changelevel` 在它们之间切换时玩家保持连接。每个 `game.yml` 写着 `kind: pack` 并给出内容 ID；构建本身不含任何游戏，连大厅也没有。
+
+</Details>
+
+<Callout type="info" title="`data/from_yaml.cfg` 是你的 YAML 变成的样子">
+当某项设置似乎被忽略时，先读它。`cfg/*.yml` 是 gs-server 自身词汇之上的一层外壳，
+而不是第二套词汇：运营者写 `net_port`，gs-server 称之为 `port`，这个文件就是翻译。
+
+未知的键会被报告，但绝不致命：因为配置提到了新版本的设置就拒绝启动，比忽略它更糟。
+</Callout>
+
+<Callout type="info" title="修改应写在哪里">
+编辑 `cfg/server/`，不要改随附的文件，这样升级时你的设置得以保留。分层、安装列表和密钥规则见[运营者指南](/learn/godot/operator-guide)。
+</Callout>
+
+## 决定别人能否加入的设置
+
+<Params>
+  <Param name="net_port" type="net.yml">
+    游戏端口，默认 `6064`。玩家连接它，防火墙必须放行它，**TCP 和 UDP 都要**：TCP 承载浏览器的 WebSocket，UDP 承载桌面应用的 ENet 和服务器查询。`setup.sh` 会两个都打开。
+  </Param>
+  <Param name="net_bind_ip" type="net.yml">
+    默认 `0.0.0.0`；当你在前面放 nginx 时，`setup.sh` 会设为 `127.0.0.1`，这在反向代理后面是对的，对需要让互联网直接访问的服务器则是错的。请设为 `0.0.0.0` 或你想用的网卡。
+  </Param>
+  <Param name="net_transport" type="net.yml">
+    `dual`（默认）：浏览器走 TCP `net_port` 上的 WebSocket，桌面应用走 UDP 上的 ENet，处于同一场对局。`websocket` 让所有人走 WebSocket；`enet` 只服务原生客户端。
+  </Param>
+  <Param name="net_enet_port / net_enet_bind_ip" type="net.yml">
+    ENet 的 UDP 端口，`0` 表示与 `net_port` 相同（与 A2S 和 DQP 共用，靠开头字节区分）。绑定地址为空时跟随 `query_bind_ip`，因为在 nginx 后面 UDP 一侧必须自己面向互联网。
+  </Param>
+  <Param name="net_public_ip" type="net.yml">
+    只在 NAT 后面需要。它用于加入行和收录信息，没有任何东西绑定到它。
+  </Param>
+  <Param name="query_bind_ip" type="server.yml">
+    **查询**监听器放在哪里，与游戏分开。反向代理能转发 WebSocket，却无法转发 UDP，
+    所以继承 `net_bind_ip` 的查询监听器会监听在谁也问不到的地方，而追踪器无法把它
+    与宕机的服务器区分开。`*` 只把查询端口放到所有网卡上。RCON 不跟随它。
+  </Param>
+  <Param name="a2s_enabled" type="server.yml">
+    在同一套接字上，除了 GameSpice 自己的协议外，也应答有二十年历史的查询协议。
+    现有的追踪器、在线监控和服务器浏览器只会说 A2S，**包括本网站的扫描器**。
+
+    两种协议都来自
+    [gs-server-query](/learn/godot/addons/gs-server-query)，服务器工具会替你安装。
+    没有它的构建在查询端口上毫无应答，而没人能查询的服务器就是没人能收录的服务器。
+  </Param>
+  <Param name="sv_name / sv_maxplayers" type="server.yml">
+    收录信息和服务器浏览器显示的内容，以及座位数。
+  </Param>
+</Params>
+
+## 权限
+
+gs-server 的模型是**标志**。`groups.yml` 把它翻译成角色：运营者写角色，玩家获得标志。
+
+```yaml
+groups:
+  admin:
+    permissions: [kick, ban, mute, changemap, chat, vote]
+```
+
+```yaml
+users:
+  gamemann:                 # by name, for somebody who plays here
+    group: owner
+  backbone:clx8f2k0kd:      # by uid, for somebody who does not
+    group: admin
+```
+
+键会依次与玩家的 uid、用户名和显示名称比对，均转为小写。
+
+<Callout type="warning" title="无法识别的标志会悄无声息地什么也不授予">
+`warn`、`announce` 和 `change` 都曾被善意地写在这里，却什么也匹配不上，于是本应
+管理服务器的组可以踢人、封禁和禁言，却无法换图、无法使用管理员聊天、也不被识别为
+员工。没有任何报错，因为未知标志看起来和某个*游戏*自带的标志一模一样。
+
+存在的标志列在 `groups.yml` 顶部，未知的会在启动时点名。请读那一行。
+</Callout>
+
+<Callout type="warning" title="没有身份验证时 `permissions.yml` 什么也不做">
+任何未经身份验证的会话都会被拒绝权限，因为访客的 uid 是按设备生成的随机字符串，
+给其中一个授权就等于给任何人授权。这是正确的行为，看起来却和文件被忽略一模一样。
+</Callout>
+
+## 让玩家选择接下来运行什么
+
+`cfg/vote.yml` 把 [gs-vote](/learn/godot/addons/gs-vote) 架在 `content/` 中的游戏之上：
+
+```
+!game_nominate   !game_rtv   !game_vote   !game_timeleft   !game_next
+```
+
+前缀是有意的。游戏可以自己发起投票（计时游戏投票选下一张地图），并保留玩家熟悉的不带前缀的 `!rtv` 和 `!nominate`。`!rtv` 总是针对眼前的游戏；`!game_rtv` 总是针对下一个是哪个游戏。
+
+每个游戏在自己的 `game.yml` 中设置自己的时间限制，因为四十分钟的滑翔和十分钟的大厅
+死斗不是同一个数字。`enabled: false` 可整体关闭。
+
+`vote.yml` 是唯一不属于控制台外壳的文件，它是 gs-vote 的 `GSVoteRules` 直接应用到
+资源上，所以每项设置都记录在同名属性上，且**枚举按名称书写**
+（`method: instant_runoff`，而不是 `method: 2`）。
+
+## RCON
+
+RCON 默认开启且仅限回环地址：`setup.sh` 会把生成的密码写入 `cfg/rcon.yml` 一次并打印一次，`rcon_allowed` 出厂为 `127.0.0.1`，空密码则关闭监听器。
+
+`--rcon-password` 会被直接拒绝：argv 可被机器上的任何其他进程读取，也会留在粘贴出去
+的错误报告里，因此配置同样拒绝来自 argv 和环境变量的密钥。在容器中 RCON **只发布到
+回环地址**：通过 SSH 隧道访问，或者结合 `cfg/rcon.yml` 中的地址白名单有意放宽映射。
+
+## 在容器中运行
+
+```bash
+docker compose up -d
+docker compose logs -f
+```
+
+构建上下文是**上一级**目录：每个插件是独立的仓库，没有办法一次性克隆整棵树，所以它们
+是兄弟目录而非子目录。`cfg/` 和 `data/` 是绑定挂载，因此首次运行会写出可编辑的配置
+和重建后仍然有效的 RCON 密码。`content/` 以读写方式挂载，因为安装游戏时会把其
+`game.yml` 写到那里；对于自带内容且不设置 `TMC_GAMES` 的部署，请把 `:ro` 加回去。
+容器以你自己的 uid 运行（`UID=$(id -u) GID=$(id -g) docker compose up -d`），并丢弃
+全部 capability。
+
+## 让它出现在网站上
+
+两个部分，彼此独立。
+
+**收录**在网站上创建，见[收录与认领](/learn/servers/listing)。扫描器查询你给出的
+地址，所以 `a2s_enabled` 和 `query_bind_ip` 很重要。
+
+**上报**是服务器告诉它的收录条目自己是什么。需要带有服务器范围集成令牌的
+`data/listing.json`：
+
+```json
+{
+  "backbone_url": "https://moddingcommunity.com",
+  "integration_token": "…",
+  "report_interval_sec": 60
+}
+```
+
+没有令牌就什么也不运行，服务器只是不被收录，这对局域网对局和任何测试都是正确的。
+令牌是**路径，绝不是值**：`integration_token` 不接受来自环境变量和 argv 的值，而且
+该文件按服务器区分，因此共用一个 `cfg/` 的多台服务器各有自己的收录条目。
+
+<Callout type="info" title="既然可以查询，服务器为什么还要上报">
+三件事会让查询失败，服务器端只能修复其中一件：反向代理后面的服务器游戏端口在回环
+地址上，而代理无法转发 UDP；扫描器不会查询私有地址，这是对的，所以局域网部署本来
+就无法被扫描；查询包会丢失、会被限速，并且玩家列表会被截断。
+
+自己上报的服务器还知道数据包带不了的两件事：玩家中有多少是机器人，以及**它能运行
+哪些游戏**。对多游戏服务器来说后者才是有意思的部分，因为它此刻碰巧在运行的游戏并不
+代表它是什么。
+</Callout>
+
+## 网站上的聊天框
+
+`GSChatRelay` 把服务器的聊天接到网站上的房间：玩家输入的内容到达页面，会员输入的内容
+到达游戏，以 `/` 或 `!` 开头的行可以作为控制台命令运行。按顺序需要三样东西。
+
+<Details title="设置中继">
+
+**1. 凭据。** 与上面相同的 `data/listing.json`。没有令牌就没有 backbone 客户端，中继
+会拒绝启动，而不是去轮询一个无法通过身份验证的 URL。
+
+**2. 开启中继。**
+
+```bash
+GS_CHAT_RELAY_ENABLED=1          # carry chat both ways
+GS_CHAT_RELAY_ALLOW_COMMANDS=1   # let `/something` run as a console command
+GS_CHAT_RELAY_COMMAND_SOURCE=2   # 2 is RCON; 3, the default, is CHAT
+```
+
+关键在于来源。CHAT 级别下，转发的命令只能做到已连接玩家能输入的事，而好几个游戏
+有意把换图排除在外，因为换图会毁掉所有正在进行的计时跑。RCON 级别下它能做到远程
+控制台运营者能做的事，这正是“我网站的管理员就是这台服务器的管理员”的实际含义。
+无论哪种，uid 都由网站上的发言者解析得出，权限结论仍由你自己的文件给出。
+
+**3. 在 `cfg/permissions.yml` 中写一个 uid。** 网站会员的 uid 是 `backbone:` 加上
+任何页面都不显示的数据库 ID，所以先用一次并看日志：在网站上该服务器的聊天框里输入
+`/map`，拒绝信息会准确指出要添加的键。
+
+这里有意没有提供按消息旁的显示名称授权的方式：显示名称是本人可以在自己资料页修改的
+字符串，以它为依据的权限，任何人改个名字就能拿到。
+
+</Details>
+
+中继上线后，服务器会把命令表发给网站，当会员输入 `/` 时聊天框会给出这些命令。列表按
+中继自身的来源生成，因此菜单显示的是这个人实际能运行的命令。
+
+## 玩家加载哪个浏览器构建
+
+浏览器客户端是一个共享的引擎构建，网站在其中框住你的游戏。服务器通过在其他复制设置中一并上报变量 `sv_web_build`，告诉网站哪个构建与它实际运行的插件匹配，它的玩家会得到这个构建，而不是全站默认构建。这样即使在你重新安装之前共享构建已经向前推进，服务器仍能工作。
+
+你无需手动登记构建。网站只认它有记录的构建，因此一旦某个上报构建的入口页在游戏的内容源上有响应，工作任务就会登记它。ID 必须是发布任务产生的时间戳格式（`YYYYMMDD-HHMM`，秒可选），网站检查时从不跟随重定向，失败结果会记住十分钟。上报未知或尚未上传 ID 的服务器，在下一次检查成功前只会得到默认构建。
+
+## 已知限制
+
+- **桌面应用的 UDP 路径未加密。** 浏览器通过 WebSocket 加入（经由你代理的 TLS）；桌面应用在游戏的 UDP 端口上通过 ENet 加入，没有证书。会发送访问令牌或密码的登录会自动改走 WebSocket；服务器票据以明文传输是安全的。游戏端口除了 TCP 还要开放 **UDP**，并记住代理无法承载它。
+- **没有自带 TLS。** HTTPS 页面无法打开 `ws://`。证书和反向代理属于部署，不属于代码。
+- **没有身份验证时 `cfg/permissions.yml` 什么也不做**，见上文。
+- **声明了包依赖的游戏需要较新的客户端。** 在支持依赖之前导出的客户端外壳会在缺少额外包的情况下加入。所有游戏都以包的形式交付，因此这是旧客户端不够用的唯一情况。
+
+<Related>
+- [入门](/learn/godot/getting-started)：如果你还什么都没克隆
+- [工具](/learn/godot/tooling)：`gsserve`，用于你自己游戏的服务器
+- [`gs-server`](/learn/godot/addons/gs-server)：这一切的底层
+- [`gs-vote`](/learn/godot/addons/gs-vote) · [`gs-moderation`](/learn/godot/addons/gs-moderation)
+- [收录与认领](/learn/servers/listing)
+- [服务器扫描](/learn/servers/scanning)：网站如何判断你在线
+</Related>

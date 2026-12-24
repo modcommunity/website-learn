@@ -1,0 +1,97 @@
+---
+title: "Integrar um jogo"
+description: "O que um plugin de servidor ou mod de jogo informa, o que a party ganha com isso e as duas regras que surpreendem todo mundo que escreve um."
+navTitle: "Integrar um jogo"
+order: 50
+source:
+  - docs/api/integration-api.md
+---
+
+Informar o estado da party de dentro do jogo é o que leva um jogo de [`THIRD_PARTY` para `THIRD_PARTY_SUPPORTED`](/learn/parties/tech-levels). Esta página é a metade conceitual; a referência dos endpoints é [a API de integração](/learn/api/integration/parties).
+
+## O que ganha
+
+| | Sem integração | Com integração |
+| --- | --- | --- |
+| Lista de jogadores no servidor | Deduzida por correspondência de nomes | Autoritativa |
+| Presença | Marcada como inferida em todo lugar | Confirmada |
+| Placares | Os membros são perguntados depois | Informados a cada rodada |
+| Tempos de sessão | Arredondados ao intervalo de varredura | Exatos |
+| Chat | Salas separadas | Retransmitido nos dois sentidos |
+| Frequência de varredura | A fila de parties, ~15 s | Não é necessária: é a fonte |
+
+## O que um informante envia
+
+```
+# Once, at start-up: check the credential and the clock.
+GET  /me
+
+# Whenever a player joins or leaves the game.
+POST /party/session { partyId, event, player, ts, nonce }
+
+# Every 10-30 seconds, unconditionally.
+POST /party/state   { partyId, mapName, gameMode, players[], ts, nonce }
+
+# On round transitions.
+POST /party/match   { partyId, event: "start", mapName, gameMode, ts, nonce }
+POST /party/match   { partyId, event: "end",   players[], ts, nonce }
+
+# Optionally, per line of in-game chat.
+POST /chat          { partyId, player, body, ts, nonce }
+
+# And the other direction: inject what was typed on the site.
+GET  /chat/outbound?since=<last injected id>
+```
+
+Você **não** precisa de eventos de sessão para ter uma lista correta: os relatórios de estado sozinhos a mantêm fiel. As sessões é que tornam as *durações* exatas.
+
+## As duas regras que surpreendem todo mundo
+
+### 1. Não pode tornar alguém membro de uma party
+
+Um informante envia o que sabe: um nome de exibição e um ID de plataforma, se houver. Comparamos isso com membros que **já entraram na party por conta própria no site**. Um jogador que não conseguimos corresponder vira uma entrada não vinculada no placar, nunca um membro.
+
+Deixar um servidor de jogo afirmar *"o jogador X é o utilizador Y"* daria a ele o poder de colocar qualquer conta em qualquer party e atribuir tempo de jogo a ela.
+
+A correspondência é feita, em ordem de confiança: ID de plataforma → nome no jogo memorizado → nome de exibição no site. **Um nome que corresponde a mais de um membro não é atribuído a ninguém.**
+
+### 2. O estado é absoluto, não incremental
+
+Envie a lista **completa** de jogadores a cada tick. Nós reconciliamos: quem está no relatório está presente, quem não está, não.
+
+Um protocolo incremental exigiria que garantisse a entrega de cada entrada e saída, e um único pacote perdido deixaria alguém "dentro" de uma party para sempre.
+
+<Callout type="warning" title="Estar na party e estar no jogo são coisas diferentes">
+Esta API só informa a segunda. Um jogador ausente de um relatório de estado é marcado como fora do jogo; ele **não** é removido da party.
+</Callout>
+
+## Criar parties pelo lado do jogo
+
+Uma credencial com `PARTY_WRITE` pode criar uma party. Duas restrições decorrem daquilo pelo que uma máquina pode ser responsabilizada:
+
+- **O anfitrião é o dono da credencial**, nunca um jogador que indica. Uma integração age como o membro que a criou: é a única conta que pode ser responsabilizada e a única que pode revogá-la.
+- O tipo é limitado a `PUBLIC` ou `FRIENDS`. Uma party com palavra-passe criada por uma máquina teria uma palavra-passe que só a máquina conhece; uma privada teria uma lista de convites que ninguém consegue gerir.
+
+Uma credencial com escopo de servidor cria parties no próprio servidor. Uma com escopo de aplicação pode indicar um servidor, validado em relação à aplicação.
+
+## Relógio e repetição
+
+Todo endpoint de escrita aceita um carimbo de tempo e um nonce. O carimbo precisa estar a menos de cinco minutos do nosso relógio, o que limita por quanto tempo uma requisição capturada continua útil; o nonce é lembrado durante essa janela, então uma requisição capturada também não pode ser repetida dentro dela.
+
+`GET /me` retorna a hora do nosso servidor: confira seu relógio com ela na inicialização, antes de enviar qualquer coisa.
+
+Defina também uma **lista de IPs permitidos** na credencial. É a mitigação mais barata que existe para um token vazado, e um plugin roda num host conhecido.
+
+## Onde procurar quando não funciona
+
+Falhas de autenticação e autorização retornam todas o mesmo vago `Unauthorized.`: diferenciá-las permitiria a alguém com uma credencial roubada mapear o que ela pode fazer.
+
+O motivo **específico** fica registado no seu próprio log de requisições, em **Conta → Integrações → Registo de pedidos**. É lá que está a resposta.
+
+Um `matched: 0` persistentemente alto nas respostas de estado é a assinatura de um problema de correspondência de nomes, e os mesmos números aparecem nesse log, então dá para ver sem instrumentar nada.
+
+<Related>
+- [API de integração: parties](/learn/api/integration/parties)
+- [Níveis técnicos](/learn/parties/tech-levels)
+- [Informar estatísticas do servidor](/learn/servers/reporting)
+</Related>

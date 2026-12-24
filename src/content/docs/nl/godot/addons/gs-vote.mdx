@@ -1,0 +1,155 @@
+---
+title: gs-vote
+description: "Eén configureerbare engine om te stemmen over wat er hierna gespeeld wordt: games, maps of modi. Rock the vote, nominaties, tijdslimieten per keuze, vier telmethoden, vijf regels bij gelijkspel, quorums en afkoelperiodes."
+navTitle: gs-vote
+badge: updated
+order: 220
+keywords:
+  - "vote"
+  - "rtv"
+  - "rock the vote"
+  - "nominate"
+  - "mapchooser"
+  - "timeleft"
+  - "nextmap"
+  - "instant runoff"
+  - "quorum"
+  - "tie break"
+source:
+  - dev02:godot/gs-vote/README.md
+  - dev02:godot/gs-vote/CLAUDE.md
+  - dev02:godot/gs-vote/docs/parity.md
+  - dev02:godot/gs-vote/docs/design.md
+  - dev02:godot/gs-vote/docs/history.md
+---
+
+De vorm die elke server in dit genre sinds 2005 heeft (`rtv`, `nominate`, `mapchooser`, `timeleft`, `extend`), herbouwd zodat een community die het anders wil **een getal wijzigt in plaats van te forken**.
+
+Vereist `gs-core`. `gs-server` en `gs-map` zijn optioneel en worden nooit geïmporteerd.
+
+```gdscript
+var votes := GSVoteDirector.new()
+votes.rules = GSVoteRules.new()
+votes.source = GSVoteGameSource.of(server.games)   # or a map catalogue, or your own
+votes.player_count_fn = func() -> int: return players.size()
+add_child(votes)
+
+votes.begin(&"lobby")        # what is running now
+votes.advance(delta)         # once per tick
+```
+
+Dat is de hele integratie. De rest is configuratie.
+
+## De ene naad
+
+**Waarover gestemd wordt is een id, en een `GSVoteSource` zegt wat een id betekent.** Alleen daarom drijft één engine de games van [`gs-server`](/learn/godot/addons/gs-server) en de catalogus van [`gs-map`](/learn/godot/addons/gs-map) aan zonder een van beide te noemen.
+
+```gdscript
+GSVoteGameSource.of(server.games)          # gs-server's games
+GSVoteMapSource.of(catalogue, session)     # gs-map's maps
+GSVoteListSource.of(my_choices)            # anything else, with a Callable
+```
+
+Beide integraties werken met duck typing, dus deze addon installeert ook in een project dat nog nooit van een van beide heeft gehoord. Instellingen per keuze staan in de metadata van het ding zelf, zodat de tijdslimiet van een game naast de game staat:
+
+```yaml
+# content/arena/game.yml
+metadata:
+  vote:
+    time_limit_sec: 2400
+    weight: 2.0
+```
+
+Een bron die niets kan wijzigen is legitiem: de director voert de hele stemming uit en geeft `change_due` af zodat de host kan handelen, en dat is precies wat een client doet die het stembiljet van een server spiegelt.
+
+## Wat het doet
+
+| | |
+| --- | --- |
+| **Rock the vote** | Een deel van de spelers, een minimumaantal spelers, een vertraging aan het begin van elke map, idempotent per speler, en stemmen worden ingetrokken als hun eigenaar de verbinding verbreekt. |
+| **Nominaties** | Limieten per speler, een totaallimiet, steunen van een nominatie, omzeiling door admins en gereserveerde plaatsen op het biljet zodat drie georganiseerde spelers niet elke map bepalen. |
+| **Tijdslimieten** | In seconden, in rondes of beide, **per keuze**, zodat een surfmap van veertig minuten en een bhopmap van tien minuten niet onder één getal worden gedwongen. `duration_sec` is standaard vijfenveertig minuten en `0` is de klok rond: met rock the vote aan verandert alleen een rock the vote nog iets. |
+| **Het stembiljet** | Tot N opties, op vijf manieren gevuld, met "verlengen" en "geen van deze" als opties die een server aan of uit zet. Het opent met een instelbare voorsprong *voordat* de map eindigt, zodat de wissel op tijd gebeurt. |
+| **Tellen** | Relatieve meerderheid, goedkeuringsstemmen, instant runoff of een meerderheidsrunoff. Quorums, gewogen stemmen en vijf regels bij gelijkspel, waarvan een meekijkende speler er vier kan voorspellen. |
+| **Afkoelperiodes** | In potjes of in klokminuten, per keuze, begrensd op de pool zodat een lange afkoelperiode op een korte rotatie niet alles kan uitsluiten. |
+| **Toepassen** | Direct, aan het einde van de ronde of als de klok afloopt, met een vertraging zodat spelers het resultaat kunnen lezen. |
+| **Commando's** | `nominate`, `rtv`, `votefor`, `timeleft`, `nextmap`, `revote`, `extend`, `endvote`, in een console en in de chat, plus de adminset `setnextmap`, `nominate_addmap`, `forcertv` en `votereload`. Elke naam is instelbaar; `GSVoteCommands.resolve_fn` maakt van wat een speler typte een keuze-id, voor een game waarvan de ids een voorvoegsel hebben. |
+
+## Pariteit met de mapchoosers uit de community
+
+Servers in dit genre draaien al vijftien jaar dezelfde plugins: een kiezer aan het einde van de map, rock the vote, nominaties en een geluidslaag over de eerste. **Alles wat die aanbieden is hier een instelling van `GSVoteRules`** in plaats van een tweede plugin, en `docs/parity.md` van de addon zet elke oude cvar, elk commando, elke query en elk event rij voor rij naast wat het dekt, zodat een servereigenaar die de oude cvar kent de nieuwe instelling vindt, en een gat een rij is die dat zegt. De oude namen zijn alleen een zoeksleutel; niets leest ze.
+
+Wat dat opleverde, in grote lijnen:
+
+- **`end_vote`, de schakelaar.** Uit beëindigt een limiet nog steeds de map en de rotatie; `setnextmap` van een admin of een rock the vote bepaalt wat er volgt.
+- **Meer manieren om het biljet te openen**: `vote_lead_fraction` en een scorelimiet die de host voedt via `note_score` (`score_limit`, `vote_lead_score`, `extend_score`, `trigger: score_limit`): frags, teamoverwinningen, punten, wat de game ook telt.
+- **Een aftellende waarschuwing** vóór een biljet en vóór een runoff (`vote_warning_sec`, `runoff_warning_sec`), met `countdown_started` en een `countdown_tick` per seconde.
+- **Vorm van het biljet**: `on_no_votes` (houden, willekeurig of rotatie), `early_vote_keep` ("niet wisselen" op een rock-the-vote-biljet, waarbij de klok doorloopt in plaats van opnieuw te beginnen), `include_abstain`, `pseudo_options_first`, `shuffle_ballot` en als zodanig gemarkeerde onofficiële keuzes.
+- **Regels voor rock the vote en nominaties**: `rtv_interval_sec`, `rtv_apply`, `rtv_after_decided`, `nominations_forget_leavers` en een reden bij elke verwijdering van een nominatie.
+- **Geluiden als cue-ids** voor de start, het einde, de waarschuwingen en elke seconde, uitgezonden via een signaal, dus er is nog steeds geen afhankelijkheid van gs-audio.
+
+Sommige rijen zijn bewust **anders**, en die moet je lezen voor je migreert. `max_extends: 0` betekent *onbeperkt*, waar de oude `0` "geen verlengingen" betekende; `include_extend: false` is geen. Het steunen van een nominatie staat standaard aan, omdat `fill: most_nominated` het nodig heeft. Menu's, hintboxen en vertalingen zijn er **helemaal niet**: gs-vote tekent niets, en de signalen dragen wat een HUD nodig heeft.
+
+<Callout type="warning" title="Admin-stemcommando's waren vroeger alleen voor root">
+`GSVoteCommands.admin_permission` was `"changelevel"`, de naam van een commando en geen vlag die iemand bezit, dus elk admin-stemcommando had stilletjes root nodig. Nu is het de vlag `changemap` van gs-server. Een server die eromheen werkte door root uit te delen, kan dat terugnemen.
+</Callout>
+
+**Elke configuratielaag bereikt een lopend stembiljet.** De regels stapelen als standaardwaarden in de code van een game < de metadata van de lopende game < een bestand < `GS_VOTE_*` < `--vote-*` (`GSVoteRules.layer_over_defaults`), en het geheel wordt geweigerd als het resultaat niet valideert. De zelftest zet instellingen via elke laag en controleert het *biljet*, niet alleen de geparste waarde, omdat een instelling die wordt geparst en de stemming nooit bereikt de fout is die een servereigenaar echt zou zien.
+
+## Als de tijd om is
+
+De klok van een map, een rondelimiet en hoe lang één ronde duurt zijn drie verschillende instellingen, en de laatste is de eigen regel van de game (die van gs-match), die deze addon nooit ziet. Loopt de klok van de map af, dan bepaalt `time_up` wat er met de lopende ronde gebeurt: `change_now` (de standaard) of `finish_round`, dat de wissel vasthoudt tot de volgende `note_round_end` van de host, hoogstens `finish_round_max_sec`. Het wacht alleen bij een host die `GSVoteDirector.round_based` zet, dus een die elk rondeeinde meldt, want een deathmatch heeft geen ronde om af te maken en zou anders de hele limiet uitzitten; en alleen een tijd- of scorelimiet wacht, omdat een rock the vote of een admincommando iemand is die het nu vraagt.
+
+## Votebans
+
+`GSVoteBans` is een ja of nee over één speler en geen stembiljet: het heeft zijn eigen klok, zijn eigen kiezers (iedereen behalve het doelwit) en een gevolg dat de game uitvoert via `ban_fn` (op een gs-server `GSBanManager`). De instellingen zijn `GSVoteBanRules`, elk één cvar `sv_voteban*`, gelezen vóór elke beslissing zodat een wijziging in de console voor de volgende stemming geldt: `sv_voteban` (de schakelaar van de server, die ook die van een game zelf stopt), `sv_voteban_start_roles` en `sv_voteban_immune_roles` (kommalijsten van rollen; `*` is iedereen), `sv_voteban_minutes` (0 is permanent), `sv_voteban_threshold`, `sv_voteban_cooldown`, `sv_voteban_seconds` en `sv_voteban_min_voters`.
+
+Een game start er een met `start(GSVoteBans.GAME, target, reason)`; de reden bereikt de ban. De game als starter slaat de startrol en de afkoelperiode van de starter over en verder niets, dus een automatische trigger kan geen immune rol bannen. Hij slaagt zodra genoeg spelers ja zeggen en mislukt zodra dat aantal niet meer haalbaar is of de klok afloopt: zwijgen is nee. Commando's: `voteban <player> [reason]`, `voteban_yes`, `voteban_no`.
+
+## Een stembiljet dat een client kan tekenen
+
+`GSVoteBallotView.state_of(director, people_fn)` is het biljet zoals een scherm het tekent: de opties in de volgorde waarin een getypt nummer ze indexeert (optie `i` is op elk scherm `!votefor i+1`), de aantallen, wie wat koos zodat de avatar van elke kiezer op zijn keuze kan zitten, en hoe je kiest (`ballot_input`: nummers, aanwijzer of beide; een regel, omdat wat het biljet zegt in te drukken op elk scherm tegelijk waar moet zijn). `ballot_show_voters: false` stuurt aantallen zonder namen, voor een geheime stemming. `GSVoteBallotFeed` stuurt die toestand alleen via een `send_fn` als die is veranderd, en wordt **gepold** in plaats van door signalen gedreven, omdat een vertrekkende kiezer zonder signaal wordt ingetrokken. Er is hier nog steeds geen wireformaat en geen UI: de dictionary reist mee op wat de host heeft, en `GSBallotPanel` van [gs-ui](/learn/godot/addons/gs-ui) tekent het.
+
+## Waar een game inplugt
+
+<Params>
+  <Param name="Subklasse van GSVoteSource">
+    `source_name`, `choices`, `current_id`, `supports_apply`, `apply`. Of gebruik `GSVoteListSource` en geef hem een `Callable`.
+  </Param>
+  <Param name="GSVoteRules">
+    Elke beleidsbeslissing, als één `GSConfig`, gestapeld `defaults < file < GS_VOTE_* < --vote-*`, met enum-instellingen op naam geschreven (`method: instant_runoff`). De zelftest faalt als er een door niets wordt gelezen.
+
+    **`trigger: round_end` wacht tot de ronde eindigt.** Een tijd- of scorelimiet die zijn voorsprong bereikt wordt vastgehouden (`is_waiting_for_round_end`) tot de volgende `note_round_end` van de host; een rondelimiet en een rock the vote wachten niet.
+
+    **`drop_unfed()`** haalt weg wat een host niet kan voeden. Een rondetrigger heeft `note_round_end` nodig en een scoretrigger `note_score`; een game die geen van beide aanroept en `trigger: round_end` krijgt, valideert en wacht dan eeuwig. `drop_unfed(feeds_rounds, feeds_score)` valt terug op de tijdslimiet, zet de limieten die niets meldt op nul, maakt toepassen aan het rondeeinde direct en geeft terug wat het verwijderde zodat de host het kan loggen.
+  </Param>
+  <Param name="GSVoteClockView">
+    De resterende tijd zoals iemand die de klok *niet* laat lopen die ziet: wat de HUD van een client tekent. `state_of(director)` op de server; `adopt` en `formatted_at` op de client. Games tekenden de resterende tijd vroeger uit hun eigen mapsessie, die op een client door niets wordt verlengd, dus een "extend" won en de HUD bleef aftellen naar het oude einde. `is_stale` vertelt een server wanneer een verlenging, een nieuwe map of een gestopte klok de telling van clients fout heeft gemaakt, en een lopende klok wordt elke dertig seconden opnieuw gestuurd, ook als hij klopt, omdat een server in gesimuleerde tijd telt en een client in kloktijd. Er is geen wireformaat: de game codeert de dictionary.
+  </Param>
+  <Param name="Callables van GSVoteDirector">
+    `player_count_fn`, `is_admin_fn`, `is_spectator_fn`, `voters_fn`, `weight_fn`, `announce_fn`. Wie als speler, admin of toeschouwer telt; wat de stem van één speler waard is; en hoe het resultaat de ruimte bereikt.
+  </Param>
+  <Param name="GSVoteCommands.prefix / names">
+    Hoe de commando's heten. `voter_fn` koppelt een spreker aan een kiezer-id.
+  </Param>
+  <Param name="GSVoteDirector.begin_on_apply">
+    Of de director de wissel die hij net deed aankondigt, of dat overlaat aan het eigen signaal `game_loaded` van de host. **Als beide vuren, halveert elke afkoelperiode**: twee regels in de speelgeschiedenis voor één potje, dus een afkoelperiode "gespeeld in de laatste 5" is stilletjes er een van 2 of 3.
+  </Param>
+  <Param name="Signalen">
+    `vote_due`, `vote_opened`, `vote_cast`, `tally_updated`, `vote_closed`, `change_due`, `changed`, `nominated`, `rocked`, `extended`, `warning`, `expired`, `round_ended`.
+  </Param>
+</Params>
+
+<Callout type="warning" title="Een stemming die niet kon openen was de laatste die ooit werd aangeboden">
+De klok vuurt één keer en vergrendelt; dat moet ook, anders opent een verlopen limiet elke tick een biljet. Een `vote_due` die tijdens een afkoelperiode aankwam, of met te weinig spelers, werd dus met één waarschuwing weggegooid. De meest gewone gang van zaken leidt daarheen: een stemming mislukt door gebrek aan quorum, iemand doet dertig seconden later rock the vote, en **de server verandert nooit meer iets.**
+</Callout>
+
+<Callout type="warning" title="Twee gedocumenteerde beleidsregels kunnen één gedrag zijn">
+`extend_needs_majority` wist "verlengen" uit een gelijkspel als het aan staat. Stond het uit, dan liep de gewone regel bij gelijkspel, en elke pseudo-optie sorteert als laatste in biljetvolgorde, dus `BALLOT_ORDER` gaf het gelijkspel ook aan het nieuwe. Twee instellingen, één uitkomst. Alleen **beide standen** van een instelling testen kan dat zien, en de gebruikelijke mechanische detector (een naam die precies één keer voorkomt) slaat niet aan, omdat de naam twee keer voorkomt en één tak niets doet.
+</Callout>
+
+<Related>
+- [`gs-map`](/learn/godot/addons/gs-map)
+- [`gs-server`](/learn/godot/addons/gs-server)
+- [TMC's servertool](/learn/godot/tooling#tmcs-servertool)
+</Related>

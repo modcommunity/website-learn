@@ -1,0 +1,131 @@
+---
+title: "gs-log"
+description: "gs-core の GSLog 用シンク層。ローテーションファイル、メモリリング、syslog、データベーステーブル、ホスト型コレクタに対応し、ゲート、秘匿、バッチ化はすべての手前で一度だけ行います。"
+navTitle: "gs-log"
+order: 12
+badge: new
+keywords:
+  - "logging"
+  - "log"
+  - "sink"
+  - "syslog"
+  - "Loki"
+  - "Datadog"
+  - "Seq"
+  - "OpenTelemetry"
+  - "Sentry"
+  - "redaction"
+  - "rate limit"
+source:
+  - dev02:godot/gs-log/README.md
+  - dev02:godot/gs-log/CLAUDE.md
+  - dev02:godot/gs-log/docs/design.md
+  - dev02:godot/gs-log/docs/wiring.md
+---
+
+コレクション内の他のアドオンはすでに `GSLog` を呼んでいます。このアドオンは、そのレコードが実際にどこへ行くかを決めます。
+
+`gs-core` が必要です。
+
+```gdscript
+var router := GSLogRouter.new()
+router.set_context({"service": "fc", "env": "prod", "host": "eu-1"})
+
+router.targets.append(GSLogTargetFile.new("user://logs", "fc"))
+router.targets.append(GSLogTargetMemory.new(512))   # the console, and bug reports
+
+add_child(router)                                    # starts on _ready
+```
+
+<Callout type="info" title="`GSLog` は玄関口であり、変わらない">
+ファミリー全体で何百ものファイルが `GSLog.info(...)` を呼んでいますが、どれも変わりません。gs-log は**シンク**として取り付けられ、問いの残り半分、つまり発行後のレコードがどうなるかを引き受けます。オートロードはありません。`GSLogRouter` を必要な場所に置きます。
+</Callout>
+
+## なぜ 4 行の `FileAccess` ではなくアドオンなのか
+
+専用サーバーのログは運用の成果物です。管理者は grep し、モデレーションの判断はそれを根拠にし、ヘッドレスのマシンでは唯一のインターフェースです。サーバーが 2 台以上になると、有用な問いは 1 台のマシンのファイルでは答えられなくなります。
+
+どこかへ送ることを単に可能にするだけでなく*安全*にする仕組みは、どの送り先でも同じです。このアドオンはそれです。
+
+<Params>
+  <Param name="ログの洪水を障害にしてはならない">
+    攻撃中のサーバーが出すログは普段とは違います。ループする 1 つの壊れたパケットで、毎秒 1 行が 1 万行の同一行になります。gs-log はそれを 1 行と件数にまとめ、チャンネルごとに流量制限し、抑制した件数を明示します。
+  </Param>
+  <Param name="キューには上限が必要">
+    コレクタが消えてもゲームはログを出し続け、40 分後にはサーバーがメモリ不足で強制終了されます。原因は自分のログです。どのキューにもレコード数*と*バイト数の上限、破棄方針、破棄内容の記録があります。
+  </Param>
+  <Param name="秘密情報を外に出してはならない">
+    管理者が所有するマシンのファイルならセッションチケットがあってもよいですが、Web UI と 90 日保持のホスト型サービスや、誰かが公開トラッカーに貼るバグ報告ではいけません。秘匿はすべての送り先の手前で一度だけ行います。
+  </Param>
+  <Param name="コレクターが停止してもフレームを犠牲にしてはならない">
+    送信中のリクエストは 1 つ、失敗が続けば回路が開き、受理される見込みのないバッチは、後に並んだ全レコードの前で永遠に再試行せず破棄します。
+  </Param>
+</Params>
+
+## レベルは音量つまみではなく約束
+
+| レベル | 意味 | 対応すべき人 |
+| --- | --- | --- |
+| `TRACE` | フレーム、パケット、エンティティ単位の詳細 | 誰もいない。いまデバッグ中のあなた。 |
+| `DEBUG` | 判断や状態遷移 | 後で読み返すあなた。 |
+| `INFO` | 管理者が残したいもの | 誰もいない。記録そのもの。 |
+| `WARN` | 回復可能だが、いずれ誰かが確認すべき | 誰か、いずれ。 |
+| `ERROR` | 操作が失敗した | 誰か、今日中に。 |
+| `FATAL` | プロセスを継続できない | 誰か、今すぐ。 |
+
+`ERROR` の価値は、*「プレイヤーが未知のコマンドを打った」*を意味したことが一度もない点にあります。
+
+<Callout type="warning" title="`FATAL` は予約済みで、約束である">
+起動に失敗した、リスナーを開けない、プロセスに必要な状態が失われた、という意味で、「とてもひどいエラー」ではありません。約束は停止が続くことで、まれにしか出さないからこそ価値があります。ファミリー全体で `FATAL` はちょうど **1 つ**です。gs-log は自分の役目として、**それが届いた瞬間に全送り先をフラッシュします**。プロセス終了時にバッファに残ったレコードは誰も読めないからです。`log test fatal` も同じ理由で拒否されます。
+</Callout>
+
+レベルはどの形式でも、すべての行に必ず入ります。
+
+```
+2026-09-14T04:59:08.051Z inf server   booting hostname="fc" port=27015 slots=16
+2026-09-14T04:59:09.114Z WRN vote     could not open the vote yet reason=time
+```
+
+固定幅の 3 文字なので、行が壁のように並んでもメッセージ列が揃い、大文字の行は読まなくても目に入ります。
+
+データベースでは **2 列**です。並べ替えと絞り込み用の整数 `level` と、読むための `level_name`。名前だけで並べ替えると `ERROR < FATAL < INFO < WARN` となり、アルファベット順で、ほぼ正反対の順序です。
+
+## レコードの送り先
+
+| 送り先 | 用途 |
+| --- | --- |
+| `GSLogTargetFile` | どの専用サーバーにもあるローテーションファイル。人が読む形式か JSON 行。 |
+| `GSLogTargetMemory` | リングバッファ。ゲーム内コンソール、`status` の出力、バグ報告、クラッシュに添えるパンくず。 |
+| `GSLogTargetSyslog` | UDP または TCP 上の RFC 5424。どの Linux ホストでも待ち受けていて、アカウント不要。 |
+| `GSLogTargetSql` | `execute(sql, params)` を持つ任意のドライバ経由のテーブル。バッチ挿入、保持期間による削除、末尾クエリ。 |
+| `GSLogTargetHttp` | ホスト型全般。バイト列は `GSLogFormat` が決めます。 |
+
+## ワイヤ形式
+
+| 形式 | 備考 |
+| --- | --- |
+| `GSLogFormatNdjson` | 1 行 1 JSON オブジェクト。どのエージェント、パイプライン、自作レシーバーも受け付けます。**まずはこれ。** |
+| `GSLogFormatLoki` | Grafana Loki の push API。ラベルは意図的に低カーディナリティ。 |
+| `GSLogFormatElastic` | `_bulk` 経由の Elasticsearch と OpenSearch。この API は全件拒否でも `200` を返すため、本文を確認します。 |
+| `GSLogFormatSplunk` | HTTP Event Collector。 |
+| `GSLogFormatDatadog` | v2 ログ取り込み。 |
+| `GSLogFormatSeq` | CLEF 形式の Seq。この一覧でコミュニティが半日で自前ホストできるもの。 |
+| `GSLogFormatGelf` | HTTP 上の Graylog GELF。 |
+| `GSLogFormatOtlp` | OTLP/HTTP の OpenTelemetry ログ。コレクタに向けてそこから分配します。 |
+| `GSLogFormatSentry` | ログ収集ではなくエラー追跡。重大なレコードだけがイベントになり、パンくずはリングバッファから供給されます。 |
+
+追加は小さなファイル 1 つです。本文を組み立て、パスとヘッダーを指定し、成功応答の形を示します。
+
+## `log` コマンド
+
+`GSLogCommands` は [gs-console](/learn/godot/addons/gs-console) の `GSConsoleBridge` がダックタイピングで受け付ける形なので、gs-log がどちらにも依存せずにクライアントやサーバーのコンソールに接続できます。
+
+```gdscript
+console.add_source(GSConsoleBridge.wrap(GSLogCommands.new(router), "log"))
+```
+
+<Related>
+- [gs-core](/learn/godot/addons/gs-core) — `GSLog` 本体がある場所
+- [gs-console](/learn/godot/addons/gs-console)
+- [gs-server](/learn/godot/addons/gs-server) — 追う価値のあるログを持つ唯一のプロセス
+</Related>

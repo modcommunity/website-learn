@@ -1,0 +1,120 @@
+---
+title: gs-user-avatar
+description: "データとしてのアバター。パーツ ID と色からなる大きさの限られた文書で、専用サーバーはメッシュを一切読み込まずに、スキーマとプレイヤーの利用権に照らして検証します。"
+navTitle: gs-user-avatar
+order: 110
+keywords:
+  - "avatar"
+  - "cosmetics"
+  - "skins"
+  - "customisation"
+  - "entitlements"
+  - "schema"
+  - "conform"
+  - "digest"
+source:
+  - dev02:godot/gs-user-avatar/README.md
+  - dev02:godot/gs-user-avatar/CLAUDE.md
+  - dev02:godot/gs-user-avatar/docs/integration.md
+  - dev02:godot/gs-user-avatar/docs/document.md
+---
+
+アバターは、スキーマ ID、パーツ ID の集合、色の集合で、数十バイトです。サーバーはこれをスキーマとプレイヤーの利用権に照らして検証します。クライアントは [`gs-cloud`](/learn/godot/addons/gs-cloud) を通じてパーツ ID を実際のアセットに解決します。
+
+`gs-core` が必要です。
+
+```gdscript
+var a := GSAvatar.make(&"humanoid")
+a.set_part(&"hair", &"hair_long")
+a.set_colour(&"hair", 0, Color("6b4423"))
+```
+
+```gdscript
+var avatars := GSAvatarManager.new()
+avatars.schema = preload("res://avatars/humanoid.tres")
+add_child(avatars)
+
+var resolved := await avatars.resolve(user_key, entitlements)
+var published := await avatars.publish(user_key, incoming, entitlements)
+```
+
+## これがうまくいくかを決める部分
+
+**サーバーはクライアントが記述したアバターを信用してはならず、検証のためにアセットを必要としてもいけません。**
+
+検証は ID だけで答えられる 4 つの問いです。そのスロットは存在するか、そのパーツは存在してそのスロットに合うか、プレイヤーはその利用権を持つか、色はパーツのチャンネル数に収まるか。どれも何も読み込みません。試合のためにアバターの*アセット*を読み込むサーバーは、誰かが持つすべてのコスメティックを同梱しなければならないサーバーです。
+
+## 前提にしている 2 つの失敗の形
+
+**コスメティックがまだダウンロードされていないプレイヤーも、見えなければなりません。** 見えないプレイヤーは競技上の有利になります。パーツは `fallback_id` を宣言し、カタログはその連鎖をたどります（循環するフォールバックがレンダラーを固まらせないよう上限があります）。プランは何が代替されたか、何が足りないかを報告するので、ゲームは何も描かない代わりにプレースホルダーを描けます。
+
+**スキーマの変更で、保存済みのアバターがすべて読み込めなくなってはいけません。** パーツの廃止、必須スロットの追加、利用権の取り消しは、いずれも既存の文書を無効にします。`conform()` は拒否せずに**修復**します。存在しないものを落とし、必須スロットを既定値で埋め、何が変わったかを報告するので、プレイヤーは黙って着替えさせられるのではなく知らされます。拒否するのは 1 つだけで、別のスキーマの文書です。
+
+<Callout type="info" title="出すときは `conform()`、受けるときは `validate()`">
+[`gs-loadout`](/learn/godot/addons/gs-loadout) と同じ分け方です。サーバーに修復させて合法な文書に到達できるクライアントは、何でもどこにでも置けてしまいます。
+</Callout>
+
+## ゲームとの接続点
+
+<Params>
+  <Param name="GSAvatarSchema, GSAvatarSlot, GSAvatarPart">
+    ハードコードした列挙型ではなく `Resource` です。これにより、ローポリのシューターとブロック調のサンドボックスは、どちらもフォークせずにまったく違うパーツ一式を提供できます。レイヤー、既定値、フォールバック、利用権はパーツが持ちます。エディター UI は `choices_for` の上に作ることになります。
+  </Param>
+  <Param name="GSAvatarEntitlements">
+    パーツ ID の集合で、それ以外は何もありません。どこから来るかはゲームの責任です。**既定ではプレイヤーは何も所有していません。** パーツは無料と指定されているか、集合にある場合にだけ身に着けられます。逆を既定にすると、集合を供給する側のバグがすべてを黙って解放し、誰もそれをバグとして報告しません。
+  </Param>
+  <Param name="GSAvatarStore のサブクラス">
+    `_fetch`、`_store`、`_remove`、`_open`、`_close`、`_writable`、`_store_name`。`Memory`、`Local`、`Backbone` が同梱されています。
+  </Param>
+  <Param name="GSAvatarCatalogue.resolver" type="Callable">
+    パーツ ID をアセットにする方法です。`gs-cloud` がインストールされていれば、レジストリ経由で届きます。
+  </Param>
+  <Param name="GSAvatarBuilder">
+    `plan()` は純粋で、`apply()` はノードに触れます。そのため、サーバーはシーンツリーなしで計画でき、クライアントは描画前にプランを確認できます。
+  </Param>
+  <Param name="GSAvatarSync">
+    ビットパックした通信形式と基盤のエンドポイントです。
+  </Param>
+  <Param name="GSAvatarManager.default_avatar_fn" type="Callable">
+    `func(user_key)`：何も保存していないプレイヤー向けの、ゲーム標準の見た目です。初めての 2 人が同じにならないよう、スコープキーを渡して問い合わせます。保存されたアバターと同じく検証されます。`null` は指定なしを意味し、静かにスキーマの既定値に戻ります。
+  </Param>
+  <Param name="GSAvatarManager.translate_fn" type="Callable">
+    別のスキーマの文書（サイトの `builtin`）を、conform と validate の**前に**このゲームの文書に変換します。これにより、保存されたものと同じくこのスキーマと利用権に従います。これがないと、サイトのアバターはすべて別のスキーマなので `conform` に拒否され、標準の見た目で描かれます。サイトのエディターを一度も開いていないメンバーは `saved: false` で返り、アバターがないものとして扱われるため、共通の既定キャラクターではなくプレイヤーごとの標準の見た目になります。
+  </Param>
+  <Param name="GSAvatarConfig.enforce_entitlements">
+    クリエイター向けサンドボックスでは無効にします。無効のまま動くサーバーには利用権の仕組みがまったくないので、起動時に大きく警告します。
+  </Param>
+  <Param name="シグナル">
+    `avatar_resolved`、`avatar_published`、`avatar_refused`、`avatar_conformed`。
+  </Param>
+</Params>
+
+## サーバー間でプレイヤーに付いて回るアバター
+
+```gdscript
+manager.config.backend = "backbone"
+manager.config.backbone_url = "https://moddingcommunity.com/api/integration/v1"
+manager.config.backbone_token = OS.get_environment("AVATAR_TOKEN")
+manager.config.read_only = true    # most servers should read and never publish
+```
+
+プロトコルは 3 つのアドレス（`GET` / `PUT` / `DELETE /user/{key}/avatar`）と公開スキーマのエンドポイントです。公開され仕様化されていて、TMC はそれそのものではなく、その 1 つのインスタンスを運用しています。
+
+核心でありながら簡単に壊せる性質が 2 つあります。
+
+- **サーバーは自分の認証情報を持ち、プレイヤーのものは持ちません。** プレイヤーのアカウントトークンを提示できるサーバーは、運営者がサイト全体でそのプレイヤー全員として振る舞えるサーバーです。
+- **`{key}` はスコープごとの派生値で、アカウント ID ではありません。** [`gs-user`](/learn/godot/addons/gs-user#識別の問題とその答え) を参照してください。
+
+<Callout type="warning" title="色は通信時ではなく、設定した時点で量子化する">
+そうしないと、クライアントが検証した文書とサーバーが保存した文書で下位ビットが異なり、ダイジェストも異なります。ダイジェストは、ほかのプレイヤーのキャッシュが古くなったとクライアントが知るための仕組みそのものです。
+</Callout>
+
+<Callout type="warning" title="ダイジェストはスロットを文字列順に並べ、基盤ストアはツリーを必要とする">
+ダイジェストは、埋まったスロットを文字列のアルファベット順にたどります。`StringName` に対する `sort()` は、プロセスごとに異なるインターン順で並べるため、ダイジェストがサイトと食い違い、何も失敗しないまま、クライアントが参加のたびに全アバターを再取得していました。基盤ストアはまた、開くときに自分で作る `GSHttp` をルートの子にします（ツリー外の HTTP クライアントは、ネットワークに触れる前にすべての要求が失敗し、全メンバーが既定の見た目になっていました）。閉じるときはそのクライアントだけを解放し、`open()` の試行は一度に 1 つだけなので、マネージャー自身のセットアップとホストの明示的なセットアップは競合しません。
+</Callout>
+
+<Related>
+- [`gs-user`](/learn/godot/addons/gs-user)
+- [`gs-platform`](/learn/godot/addons/gs-platform)
+- [`gs-loadout`](/learn/godot/addons/gs-loadout)：装備についての同じ取り決め
+</Related>

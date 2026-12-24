@@ -1,0 +1,106 @@
+---
+title: "应用积分"
+description: "游戏自有的货币：通过专用服务器上报的签名事件赚取，只能在该游戏的商店中消费。"
+navTitle: "应用积分"
+order: 61
+keywords:
+  - "app points"
+  - "points"
+  - "currency"
+  - "POINTS_WRITE"
+  - "signed events"
+source:
+  - docs/app-points.md
+---
+
+`APP_POINTS` 是属于单个应用的货币。玩家通过应用的专用服务器上报的事件赚取它，只能在该应用的[商店](/learn/api/integration/store)中消费，且永远不会兑换成其他东西。服务器自己的商店无法扣除它。
+
+服务器说明**发生了什么**；价值由网站决定。没有金额字段。
+
+## 配置
+
+1. 网站管理员开启积分，应用的获取规则列出每个事件键及其金额。未列出的键什么都得不到。
+2. 每台服务器获得带 `POINTS_WRITE` 的凭据；已注册的服务器自带。
+3. 每台服务器注册一个公钥，以便验证其批次。应用所有者在 **Dashboard → Apps → Points** 或通过 `/api/app/v1/apps/<id>/points/keys` 管理密钥。新密钥会吊销该服务器的旧密钥。
+
+<Callout type="warning" title="服务器注册不会登记密钥">
+服务器通过[注册](/learn/api/integration/enrolment)获得的凭据带有 `POINTS_WRITE`，但没有公钥。请手动登记。默认情况下，服务器还必须获得该游戏的批准。
+</Callout>
+
+## 上报事件
+
+<Endpoint method="POST" path="/api/integration/v1/points/events" auth="Integration" scope="POINTS_WRITE">
+来自专用服务器的签名批次。
+</Endpoint>
+
+请求体为 `{batch, sig, ts?, nonce?}`。`batch` 是包含此 JSON 的**字符串**，`sig` 是针对这些确切字节的 base64 签名（Ed25519，或至少 2048 位的 RSA-SHA256）：
+
+```json
+{
+  "v": 1,
+  "app": 3,
+  "server": 4821,
+  "events": [
+    {
+      "eventId": "r42-kill-7",
+      "eventKey": "kill",
+      "player": "<scoped key>",
+      "at": 1766400000,
+      "count": 1,
+      "meta": { "humans": 6, "vsBot": false }
+    }
+  ]
+}
+```
+
+`eventKey` 为 1 到 64 个 `a-z0-9._:-` 字符。`count` 默认为 1。请对你发送的字符串签名；重新序列化会改变字节。
+
+响应为 `{ok: true, accepted, duplicate, refused, results}`，每个事件一条结果：
+
+```json
+{ "eventId": "r42-kill-7", "status": "accepted", "amount": 10, "ledgerId": "…" }
+```
+
+被拒绝的事件带有 `status: "refused"`、`code` 和 `detail`。代码包括 `unknown_event`、`rule_disabled`、`too_old`、`in_future`、`bot_match`、`player_unknown`、`player_excluded`、`overflow` 以及 `cap_*` 系列。
+
+<Callout type="info" title="同一批次发送两次是安全的">
+事件按应用、服务器和 `eventId` 唯一。重复发送会返回 `duplicate`，不发放任何积分。
+</Callout>
+
+### 被拒绝的批次
+
+整个请求以 `{ok: false, error, detail}` 失败：
+
+| 状态 | `error` |
+| --- | --- |
+| `400` | `bad_batch` |
+| `401` | `bad_signature` |
+| `403` | `server_only`, `points_disabled`, `wrong_target`, `no_key`, `not_dedicated`, `excluded`, `pending`, `not_approved` |
+| `404` | `not_found` |
+| `413` | `batch_too_large` |
+| `429` | `rate_limited` |
+
+仅在网络故障、`5xx` 或 `429` 时用相同字节重试。
+
+## 限制
+
+默认情况下，超过一天的事件会被拒绝。每个事件、每名玩家每天、每名玩家总计以及每台服务器每小时的上限均为网站设置，`0` 表示无限制。默认情况下，设置了 `meta.vsBot` 的事件，或只有一名或没有真人的事件，什么都得不到。
+
+## 在 Godot 中使用
+
+`gs-achievements` 中的 `GSPointsReporter` 会替你打包、签名并重试。签名需要 [`gs-cloud`](/learn/godot/addons/gs-cloud)。
+
+```gdscript
+var reporter := GSPointsReporter.new()
+add_child(reporter)
+# set `reporter.client` to your GSBackboneClient, then:
+reporter.configure(config)        # GSPointsReporterConfig; test-signs at boot
+reporter.report(player_key, "kill", 1, {"humans": 6, "vsBot": false})
+```
+
+它从 JSON 文件、`GS_POINTS_*` 或 `--points-<key>=` 读取 `app_id`、`server_id` 以及 `private_key_path` 或 `private_key_pem` 之一（从环境变量或命令行传入的 PEM 会被拒绝）。未发送的事件记录到磁盘，每个服务器进程一个队列。因其他 `4xx` 被拒绝的批次会被丢弃、记录为错误，并通过 `batch_dropped` 通知。
+
+<Related>
+- [商店 API](/learn/api/integration/store)
+- [服务器注册](/learn/api/integration/enrolment)
+</Related>

@@ -1,0 +1,156 @@
+---
+title: "Tutoriel : propriétaire de serveur"
+description: Installez un serveur GameSpice sous Linux, ajoutez-le au site, revendiquez-le et laissez-le s'enrôler tout seul, pour que les joueurs connectés, les statistiques et les objets possédés y fonctionnent.
+navTitle: Propriétaire de serveur
+order: 20
+badge: new
+keywords:
+  - "server owner"
+  - "host a server"
+  - "claim a server"
+  - "enrolment"
+  - "server-deploy"
+---
+
+Vous allez exploiter **Demo Prop Hunt** : installer le serveur, le référencer sur le site, le
+revendiquer, puis le redémarrer pour qu'il obtienne son propre identifiant. Il vous faut une machine Linux
+que les joueurs peuvent atteindre et un compte sur le site.
+
+## 1. Installer
+
+```bash
+git clone https://github.com/gamespice-platform/server-deploy
+cd server-deploy
+./setup.sh
+```
+
+`setup.sh` récupère un runtime Godot si la machine n'en a pas, lie les addons et
+écrit `./server`. La première exécution peut prendre vingt minutes. Le relancer n'écrase
+pas les fichiers que vous avez modifiés dans `cfg/`.
+
+`./setup.sh --full` est la version guidée pour une machine publique neuve : elle demande le
+nom, le jeu, le nombre de places et le port, et peut configurer nginx, un certificat et un service
+systemd.
+
+## 2. Configurer
+
+Dans `cfg/server/server.yml` :
+
+```yaml
+sv_name: "Demo Prop Hunt"
+game: prophunt
+net_port: 6070
+# Only behind NAT: the address players use.
+# net_public_ip: "203.0.113.10"
+```
+
+Puis démarrez-le :
+
+```bash
+./server
+```
+
+Ouvrez le port en **TCP et en UDP**. Les navigateurs se connectent en TCP ; le client de bureau
+et les requêtes du site utilisent UDP.
+
+Un nouveau serveur journalise un avertissement attendu à ce stade :
+
+```text
+WRN tmc.enroll the site would not start an enrollment; signed-in players join
+as guests until this server has a credential
+```
+
+Le serveur tourne et l'on peut jouer. Les trois étapes suivantes font disparaître l'avertissement.
+
+## 3. L'ajouter au site
+
+Ouvrez **Serveurs → Ajouter** ([moddingcommunity.com/servers/add](https://moddingcommunity.com/servers/add)),
+choisissez l'application et indiquez l'adresse et le port.
+
+![Le formulaire Quick Add](/learn/images/platform/srv-add.webp)
+
+L'adresse doit être publique. Les adresses LAN, de loopback et réservées sont refusées,
+car les serveurs d'interrogation du site ne pourraient pas les atteindre.
+
+La page du serveur apparaît une fois que le site l'a interrogé et trouvé en ligne.
+
+## 4. Le revendiquer
+
+Sur la page du serveur, choisissez **Revendiquer le serveur**, puis **Générer un jeton de revendication**.
+
+![Le jeton de revendication](/learn/images/platform/srv-claim-token.webp)
+
+Dans les 15 minutes, placez le jeton à un endroit que le site peut lire. Le nom est le
+plus simple :
+
+```yaml
+sv_name: "Demo claim <token>"
+```
+
+Redémarrez le serveur. Quand le site voit le jeton, le serveur est à vous, et vous pouvez
+remettre le nom d'origine.
+
+![La page du serveur revendiqué](/learn/images/platform/srv-claimed.webp)
+
+**Modifier** ouvre ses paramètres : nom, slug d'URL, description, médias, visibilité et
+plus. Tous vos serveurs sont listés sous **Tableau de bord → Serveurs**.
+
+![Modification du serveur](/learn/images/platform/srv-edit.webp)
+
+## 5. Le laisser s'enrôler
+
+Redémarrez une nouvelle fois. Un serveur revendiqué sans identifiant s'enrôle tout seul : le site
+lui envoie un défi, interroge l'adresse référencée pour lui et ne délivre un jeton
+que si le serveur à cette adresse répond avec le défi. Vous ne copiez rien.
+
+```text
+inf tmc.enroll enrolling with the site
+inf tmc.enroll enrolled with the site; this server has its own credential now
+inf tmc.listing reporting to the site listing
+```
+
+Le jeton est enregistré dans `data/listing.json`. Gardez ce fichier privé et ne le copiez pas
+sur un autre serveur. Pour remplacer le jeton, supprimez-le du fichier et redémarrez.
+`TMC_ENROLL=off` désactive l'enrôlement.
+[L'enrôlement des serveurs](/learn/api/integration/enrolment) décrit les routes et les
+scopes que reçoit le jeton.
+
+Avec l'identifiant, le serveur peut connecter les joueurs, lire leurs avatars, parties
+et objets possédés, et déclarer sa fiche, ses statistiques, succès, classements et
+évaluations. Il partage aussi les bannissements et les mises en sourdine avec le site, relaie le chat de son propre
+serveur, et peut déclarer des événements de points de jeu dès que les points sont activés pour le jeu et que la
+clé du serveur est enregistrée.
+
+## 6. Envoyer des statistiques
+
+Un serveur enrôlé envoie par défaut des statistiques au site. Pour les garder sur le
+serveur, désactivez l'envoi jeu par jeu, par exemple dans `cfg/game/game-prop-hunt/server.yml` :
+
+```yaml
+cvars:
+  stats_report: 0
+```
+
+Le fichier est livré entièrement commenté : ajoutez donc la ligne `cvars:` en plus du
+réglage. Une ligne de démarrage indiquant `reporting=false` s'affiche avant que le jeu soit
+chargé et ne reflète pas ce réglage.
+
+## Quand l'enrôlement échoue
+
+| Ce que dit le journal | Ce que cela signifie et que faire |
+| --- | --- |
+| `unknown_server` (404) | Le site n'a aucun serveur à cette adresse. Ajoutez-le et attendez que sa page l'affiche en ligne. |
+| `unclaimed` (409) | Revendiquez-le, puis redémarrez. |
+| `foreign_listing` (403) | La requête est partie d'une autre adresse que celle référencée. Sur une machine à plusieurs adresses, réglez `net_bind_ip` et `query_bind_ip` sur celle référencée. |
+| Reste sur « still waiting for the site » | Le site ne parvient pas à recevoir la réponse. Vérifiez que l'UDP est ouvert et que les réponses partent de l'adresse référencée. Les deux mêmes réglages de liaison corrigent une machine qui répond depuis une autre de ses adresses. |
+
+## Ensuite
+
+- [Héberger un serveur](/learn/godot/hosting) traite des jeux, des packs de contenu et d'autres
+  réglages.
+- Le [tutoriel joueur](/learn/tutorials/player) montre ce que voient vos joueurs.
+
+<Related>
+- [Tutoriel pour développeur de jeux](/learn/tutorials/developer)
+- [Tutoriel joueur](/learn/tutorials/player)
+</Related>

@@ -1,0 +1,83 @@
+---
+title: "gs-sql"
+description: "Een databaselaag voor Godot, dat er geen heeft: SQLite rechtstreeks, PostgreSQL en MySQL via een kleine HTTP-gateway, tabellen beschreven als data en migraties met versies. Geen enkele andere add-on hangt ervan af."
+navTitle: "gs-sql"
+order: 472
+badge: new
+keywords:
+  - "sql"
+  - "sqlite"
+  - "postgresql"
+  - "postgres"
+  - "mysql"
+  - "database"
+  - "migration"
+  - "gateway"
+source:
+  - dev02:godot/gs-sql/README.md
+  - dev02:godot/gs-sql/CLAUDE.md
+---
+
+**Wat het is.** Godot heeft geen databaseclient: er zit geen klasse voor SQLite, PostgreSQL of MySQL in de engine. `gs-sql` is de ene laag waarmee de rest van de collectie er een krijgt.
+
+**Wanneer je het gebruikt.** Een server moet iets bewaren over herstarts heen (timerrecords, bans, ranglijsten, prestaties, statistieken), of meerdere servers moeten één database delen. Als een JSON-bestand in `user://` genoeg is, heb je het niet nodig.
+
+Vereist `gs-core` en verder niets.
+
+## Minimaal voorbeeld
+
+```gdscript
+# One SQLite file on this server:
+var made := GSSql.from_config({"driver": "sqlite", "path": "user://game.db"}, self)
+
+# Or a shared MySQL or PostgreSQL database through the gateway:
+var made := GSSql.from_config({
+    "driver": "gateway", "dialect": "mysql",
+    "url": "http://10.0.0.5:8780", "token": "from your config file",
+}, self)
+
+var store := GSTimerStoreSql.new(made.value)   # any addon's SQL store takes the driver
+await store.open()                               # creates or migrates its tables
+timers.store = store
+```
+
+`from_config` geeft een `GSResult` terug, dus controleer eerst `made.ok`. Bewaar het token in het configuratiebestand: omgevingsvariabelen en opdrachtregelargumenten zijn leesbaar voor elk proces op de machine.
+
+## De onderdelen
+
+| Onderdeel | Wat het is |
+| --- | --- |
+| `GSSqlDriverSqlite` | SQLite via de GDExtension godot-sqlite. Eén server, één bestand. |
+| `GSSqlDriverGateway` | PostgreSQL, MySQL/MariaDB of SQLite via een kleine HTTP-gateway die naast de database draait. Meerdere servers, één database. |
+| `tools/sql_gateway.py` | Een referentiegateway, ongeveer tweehonderd regels Python. |
+| `GSSqlDialect` | Alle plekken waar de databases verschillen: kolomtypen, upserts, placeholders, gereserveerde woorden. |
+| `GSSqlSchema` | Tabellen beschreven als gewone data en omgezet in de juiste SQL voor elke database. |
+| `GSSqlMigrator` | Schemawijzigingen met versies, één teller per asset, zodat een oudere tabel de kolommen krijgt die een nieuwere build nodig heeft. |
+
+## Niets hangt ervan af
+
+[gs-timer](/learn/godot/addons/gs-timer), [gs-moderation](/learn/godot/addons/gs-moderation), [gs-leaderboard](/learn/godot/addons/gs-leaderboard), [gs-achievements](/learn/godot/addons/gs-achievements) en [gs-stats](/learn/godot/addons/gs-stats) hebben elk een SQL-opslag, en geen ervan noemt een klasse uit deze add-on. Ze bewaren de driver in een ongetypeerde variabele en roepen er vijf methoden op aan (`query`, `execute`, `batch`, `upsert_sql`, `migrate`), dus ze laden ook in een project zonder `gs-sql`. SQL voeg je toe wanneer je het wilt.
+
+## Waarom PostgreSQL en MySQL via HTTP gaan
+
+Een van beide wireprotocollen vanuit GDScript spreken betekent een authenticatiehandshake, een binair formaat en een connectiepool implementeren, en een halfaffe versie daarvan is een beveiligingsprobleem. Een gateway is ook de veiligere opzet: het databasewachtwoord blijft op de machine van de gateway in plaats van op elke gameserver, en de gateway verbindt als databasegebruiker die alleen aan de tabellen van de game kan komen. Hij vraagt bij elk verzoek een bearer-token, dus houd hem op een privéadres of zet er TLS voor.
+
+```bash
+pip install "psycopg[binary]" pymysql      # only the one you need
+echo "a long random token" > gateway.token
+python3 tools/sql_gateway.py --dialect mysql --dsn mysql://user:pass@127.0.0.1:3306/game --token-file gateway.token
+```
+
+<Callout type="warning" title="Twee beperkingen">
+De SQLite-driver heeft de GDExtension godot-sqlite nodig, die deze add-on niet meelevert: `tools/fetch_sqlite.sh <your project>` installeert een vastgezette release met checksum. De referentiegateway handelt één verzoek tegelijk af, wat prima is voor een paar servers; hij is bedoeld om te kopiëren, niet om op te schalen.
+</Callout>
+
+## Testen
+
+`examples/sql_selftest.tscn` heeft geen database nodig (dialecten, placeholders, tabelbeschrijvingen, upserts, migraties, configuratie). `tools/test_live.sh` draait echte tabellen, upserts en transacties tegen SQLite, en ook tegen PostgreSQL en MySQL wanneer `GS_SQL_PG_DSN` en `GS_SQL_MYSQL_DSN` zijn ingesteld.
+
+<Related>
+- [gs-timer](/learn/godot/addons/gs-timer) — records bewaard in een opslag
+- [gs-moderation](/learn/godot/addons/gs-moderation) — bans bewaard in een opslag
+- [gs-log](/learn/godot/addons/gs-log) — een loguitvoer die naar een SQL-tabel schrijft
+</Related>

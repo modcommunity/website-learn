@@ -1,0 +1,387 @@
+---
+title: サーバーをホストする
+description: 他の人が参加できるGameSpiceサーバーの運用。setup.shと./server、各YAMLファイルの役割、そもそも接続できるかを左右する設定、権限フラグの代わりのロール、投票、RCON、コンテナ、サイトへの掲載を説明します。
+navTitle: サーバーをホストする
+order: 15
+badge: new
+keywords:
+  - "server"
+  - "host"
+  - "hosting"
+  - "dedicated"
+  - "setup.sh"
+  - "gs-server-deploy"
+  - "gsserve"
+  - "YAML"
+  - "rcon"
+  - "docker"
+  - "listing"
+  - "query port"
+  - "a2s"
+  - "vote"
+  - "permissions"
+source:
+  - dev02:godot/gs-server-deploy/README.md
+  - dev02:godot/gs-server-deploy/cfg
+  - dev02:godot/gs-server-deploy/host/tmc_report.gd
+  - dev02:godot/gs-serve/README.md
+---
+
+GameSpiceサーバーを動かす方法は2つあり、違いは何を運用したいかです。
+
+<Cards>
+  <Card title="server-deploy" href="https://github.com/gamespice-platform/server-deploy">
+    TMCのサーバーツール。YAML設定、署名付きパックとしてダウンロードされるゲーム、ロール、モデレーション、投票、ブラウザクライアント、サイトへの掲載。**このページです。**
+  </Card>
+  <Card title="gsserve" href="/learn/godot/tooling#gsserve">
+    *自分の*ゲームの`gs-server`を適切な既定値で起動し、参加用アドレスを表示する
+    シェルスクリプト。開発中のゲーム向けです。
+  </Card>
+</Cards>
+
+このページはGodot 4.7.2とターミナルがあることを前提にします。まだない場合は
+[はじめに](/learn/godot/getting-started)を参照してください。
+
+## クイックスタート
+
+```bash
+git clone https://github.com/gamespice-platform/server-deploy.git
+cd server-deploy
+
+./setup.sh              # find a runtime, wire the addons, write ./server
+./server                # start it
+```
+
+Windowsでは`setup.bat`の後に`.\server.ps1`を実行します。同じオプションを受け付け、
+`--port`と同じく`-Port`も使えます。
+
+`setup.sh`は既存の設定ファイルを上書きしないので、更新後に再実行しても安全です。
+あなたの編集がそのままサーバーの設定です。
+
+| | |
+| --- | --- |
+| `./server` | 起動します。 |
+| `./server check` | 起動してゲームを読み込み、終了します。成功すれば終了コード0。 |
+| `./server config` | 解決後の設定。 |
+| `./server games` | `content/`にあるもの。 |
+| `./server install-games` | `--games`（または`TMC_GAMES`）で指定したゲームをコンテンツオリジンから取得します。起動時には`./server`が自動で行います。 |
+| `./server pack <id>` | `content/<id>`を署名付きgs-cloudパックとして公開します。`--all`で全部。 |
+| `./server verify <id>` | 公開済みパックのマニフェストを`keys/content.pub`で検証します。 |
+| `./server index` | `dist/games.json`と、サーバーがインストール元にする記述ファイルを書き出します。`pack --all`の後に実行します。 |
+| `./server export-web` | ブラウザクライアントと、サイトがアップロードするローダーをビルドします。 |
+| `./server export-native` | GameSpiceアプリがインストールするネイティブクライアントをビルドします（プラットフォームごとに1アーカイブ）。 |
+| `./server stamp-loader` | 再ビルドせずに、既存のWebローダーを新しい`--base`に向けます。 |
+| `./server --help` | すべてのオプション。 |
+
+```bash
+./server --port 27015 --name "My server"
+./server --games airdrift,playlot        # install and offer only these
+./server -- +sv_cheats 1 +changelevel lobby
+```
+
+ゲームはこのビルドに含まれません。各ゲームはコンテンツオリジン上の署名付き[gs-cloud](/learn/godot/addons/gs-cloud)パックで、`--games`（または`TMC_GAMES`）にこのサーバーがインストールして提供するものを指定します（`airdrift`、`gamemann/game-fatal-contact@1.2.0`、`someone/their-game@latest`など）。起動時にサーバーは各ゲームの`game.yml`をパックから取り出し、パックの署名と照合してから、パックをダウンロードします。各プレイヤーのクライアントも参加時に同じパックをダウンロードします。ゲームの追加に新しいサーバービルドもクライアントビルドも不要です。指定がなければ、サーバーは`content/`に既にあるものを提供します。手動で運用するサーバーにはこれが適しています。
+
+終了コードには意味があるので、監視側は設定ミスとクラッシュを区別できます。`2`は
+使い方の誤り、`3`はランタイムなし、`4`はプロジェクトなし、`5`は設定の不正、`6`は
+ポート使用中、`7`はコンテンツの不正です。
+
+<Callout type="info" title="ポートを開ける前に`./server check`を実行する">
+実際のサーバーを起動してゲームを読み込み、終了し、どれかが失敗していれば0以外で
+終了します。これは「設定が間違っている」で済むか、「設定が間違っていて、*しかも*
+10分前から人に接続するよう伝えていた」になるかの違いです。
+</Callout>
+
+## まず自分で確認する
+
+```bash
+./play.sh               # a server and the browser client, on the loopback
+./play.sh playlot    # start on a particular game
+./play.sh down
+```
+
+リンクが表示されます。`play.sh`はWebエクスポートが古ければ再ビルドし、`?server=`を読むページ（`embed.html`）をGodotが生成したページの隣に置き、`dist/`の公開済みパックがビルド元のゲームリポジトリより古い場合は警告します。ツリーの中で古くなるのはここだけで、古いパックは問題なくマウントされ、動作し、しかし中身は先週のゲームです。そう表示されたら`./server pack <id>`を再実行してください。
+
+<Callout type="warning" title="HTTPはループバックのみ">
+HTTPSのページは`ws://`ソケットを開けないことがあります。`play.sh`が動くのは
+`127.0.0.1`だけです。公開デプロイには手前にTLSが必要です。
+</Callout>
+
+## ディレクトリ構成
+
+```
+cfg/                 what an operator edits
+content/             the games this server offers: a game.yml each, the game itself is a pack
+data/                what the server writes, including the downloaded packs
+dist/                packs you published yourself, and the index servers install from
+keys/                the signing key, if this box publishes. Never copied anywhere else
+host/                the boot: YAML -> GSServer
+client/              the client shell. Contains no game; it mounts what the server names
+web/                 the browser build, and the page that takes ?server= from the URL
+```
+
+`cfg/`は読み込まれ、`data/`は書き込まれます。サーバーがゲームをインストールする場合は、各ゲームの`game.yml`が署名付きパックから取り出されて書き込まれるため、`content/`にも書き込みがあります。自前のコンテンツを持ち`--games`を設定しないデプロイでは、読み取り専用でマウントできます。
+
+<Details title="cfg/とdata/の各ファイルの内容">
+
+```
+cfg/
+  server.yml           name, slots, tickrate, queries, the game to boot
+  net.yml              bind address, port, bandwidth
+  rcon.yml             remote console. Generated once, printed once
+  auth.yml             the identity backend, or nothing and everybody is a guest
+  groups.yml           groups, as sets of permissions
+  vote.yml             voting for the next game: rtv, nominations, time limits
+  permissions.yml      who is in which group
+  security.yml         abuse rules and anti-cheat, from gs-server-security. Dry run by default
+  log.yml              log level, channels and destinations
+  content.json         the content origins, and the public keys a pack must be signed with
+  content/<id>/        per-game configuration
+
+content/
+  global/              loaded by every game
+  lobby/game.yml       the lobby. The default, and a pack like every other game
+  <id>/game.yml        one per game: which pack, which scene, how many players
+
+data/
+  from_yaml.cfg        what your YAML became
+  admins.json  bans.json  audit.jsonl  listing.json
+```
+
+`content/`配下で`game.yml`を含むディレクトリが1つのゲームで、`changelevel`はプレイヤーを接続したままそれらを切り替えます。各`game.yml`には`kind: pack`とコンテンツIDが書かれます。ビルド自体にはロビーを含め、どのゲームも含まれません。
+
+</Details>
+
+<Callout type="info" title="`data/from_yaml.cfg`はあなたのYAMLがどう解釈されたかを示す">
+設定が無視されているように見えるときは、まずこれを読んでください。`cfg/*.yml`は
+gs-server自身の語彙の上に被せた表面であり、別の語彙ではありません。運用者は
+`net_port`と書き、gs-serverはそれを`port`と呼びます。このファイルがその翻訳です。
+
+未知のキーは報告されますが、致命的にはなりません。新しいバージョンの設定が書かれて
+いるからといって起動を拒否するのは、無視するより悪いからです。
+</Callout>
+
+<Callout type="info" title="変更を書く場所">
+同梱ファイルではなく`cfg/server/`を編集してください。そうすればアップグレードしても設定が残ります。階層、インストールリスト、シークレットのルールは[運用者ガイド](/learn/godot/operator-guide)にあります。
+</Callout>
+
+## 参加できるかを左右する設定
+
+<Params>
+  <Param name="net_port" type="net.yml">
+    ゲームのポートで、初期値は`6064`。プレイヤーの接続先であり、ファイアウォールで
+    **TCPとUDPの両方**を許可する必要があります。TCPはブラウザのWebSocket、UDPはデスクトップアプリのENetとサーバークエリに使います。`setup.sh`は両方を開けます。
+  </Param>
+  <Param name="net_bind_ip" type="net.yml">
+    初期値は`0.0.0.0`。nginxを前段に置くと`setup.sh`は`127.0.0.1`を設定します。リバースプロキシの後ろでは正しく、インターネットから直接到達させるサーバーでは誤りです。`0.0.0.0`か目的のインターフェースに設定してください。
+  </Param>
+  <Param name="net_transport" type="net.yml">
+    `dual`（既定）：ブラウザはTCPの`net_port`上のWebSocket、デスクトップアプリはUDP上のENetで、同じ試合に入ります。`websocket`は全員をWebSocketにし、`enet`はネイティブクライアントのみを受け付けます。
+  </Param>
+  <Param name="net_enet_port / net_enet_bind_ip" type="net.yml">
+    ENetのUDPポート。`0`は`net_port`と同じ番号（A2SやDQPと共有し、先頭バイトで区別します）。バインドは空なら`query_bind_ip`に従います。nginxの後ろではUDP側が直接インターネットに面する必要があるためです。
+  </Param>
+  <Param name="net_public_ip" type="net.yml">
+    NATの背後でのみ必要です。参加行と掲載情報に使われるだけで、何もこれにバインド
+    しません。
+  </Param>
+  <Param name="query_bind_ip" type="server.yml">
+    **クエリ**のリスナーをゲームとは別にどこに置くか。リバースプロキシはWebSocketは
+    転送できてもUDPは転送できないため、`net_bind_ip`を引き継いだクエリリスナーは
+    誰も問い合わせられない場所で待ち受けることになり、トラッカーからは停止中の
+    サーバーと区別できません。`*`はクエリポートだけを全インターフェースに置きます。
+    RCONはこれに従いません。
+  </Param>
+  <Param name="a2s_enabled" type="server.yml">
+    同じソケットで、GameSpice独自のプロトコルに加えて20年来のクエリプロトコルにも
+    応答します。既存のトラッカー、稼働監視、サーバーブラウザはA2Sしか話しません。
+    **このサイトのスキャナーも含まれます**。
+
+    どちらのプロトコルも
+    [gs-server-query](/learn/godot/addons/gs-server-query)が提供し、サーバーツールが
+    自動でインストールします。これがないビルドはクエリポートで一切応答せず、誰も
+    問い合わせられないサーバーは誰も掲載できないサーバーです。
+  </Param>
+  <Param name="sv_name / sv_maxplayers" type="server.yml">
+    掲載情報とサーバーブラウザに表示される内容と、席の数。
+  </Param>
+</Params>
+
+## 権限
+
+gs-serverのモデルは**フラグ**です。`groups.yml`はそれをロールに翻訳するもので、
+運用者はロールを書き、プレイヤーはフラグを受け取ります。
+
+```yaml
+groups:
+  admin:
+    permissions: [kick, ban, mute, changemap, chat, vote]
+```
+
+```yaml
+users:
+  gamemann:                 # by name, for somebody who plays here
+    group: owner
+  backbone:clx8f2k0kd:      # by uid, for somebody who does not
+    group: admin
+```
+
+キーはプレイヤーのuid、ユーザー名、表示名の順に、小文字化して照合されます。
+
+<Callout type="warning" title="認識されないフラグは黙って何も付与しない">
+`warn`、`announce`、`change`はいずれも善意でここに書かれましたが何にも一致せず、
+サーバーを運営するはずのグループは、キック、BAN、ミュートはできてもマップ変更も
+管理者チャットの利用もできず、スタッフとしても認識されませんでした。何もエラーに
+ならなかったのは、未知のフラグは*ゲーム*独自のフラグとまったく同じに見えるからです。
+
+存在するフラグは`groups.yml`の冒頭に一覧があり、未知のものは起動時に名前が
+表示されます。その行を読んでください。
+</Callout>
+
+<Callout type="warning" title="認証がなければ`permissions.yml`は何もしない">
+未認証のセッションには権限が与えられません。ゲストのuidは端末ごとのランダムな文字列で、
+1つに何かを与えることは誰にでも与えることになるからです。これは正しい動作ですが、
+ファイルが無視されているのとそっくりに見えます。
+</Callout>
+
+## 次に何を動かすかをプレイヤーに選ばせる
+
+`cfg/vote.yml`は`content/`のゲームの上に[gs-vote](/learn/godot/addons/gs-vote)を
+かぶせます。
+
+```
+!game_nominate   !game_rtv   !game_vote   !game_timeleft   !game_next
+```
+
+接頭辞は意図的です。ゲームは独自の投票を行えます（タイマーのゲームは次のマップを投票します）。そのゲームはプレイヤーが知っている接頭辞なしの`!rtv`と`!nominate`を保ちます。`!rtv`は常に目の前のゲームについて、`!game_rtv`は常に次のゲームについてです。
+
+各ゲームは自分の`game.yml`で時間制限を持ちます。40分のサーフと10分のロビー
+デスマッチは同じ数字ではないからです。`enabled: false`で全体を無効にできます。
+
+`vote.yml`はコンソールの表面ではない唯一のファイルで、gs-voteの`GSVoteRules`を
+リソースに直接適用するものです。そのため各設定は同名のプロパティに文書化されて
+おり、**列挙型は名前で書きます**（`method: 2`ではなく`method: instant_runoff`）。
+
+## RCON
+
+RCONは初期状態で有効かつループバックのみです。`setup.sh`は生成したパスワードを`cfg/rcon.yml`に一度書き込み一度表示し、`rcon_allowed`は`127.0.0.1`で出荷され、空のパスワードはリスナーを無効にします。
+
+`--rcon-password`は一切受け付けません。argvはマシン上の他のすべてのプロセスから
+読め、貼り付けたバグ報告にも残るため、設定はargvや環境変数からのシークレットも
+拒否します。コンテナではRCONは**ループバックのみ**に公開されます。SSHトンネル経由で
+アクセスするか、`cfg/rcon.yml`のアドレス許可リストとともに意図的にマッピングを
+広げてください。
+
+## コンテナで動かす
+
+```bash
+docker compose up -d
+docker compose logs -f
+```
+
+ビルドコンテキストは**親**ディレクトリです。各アドオンは独立したリポジトリで、ツリーを
+一度にクローンする方法がないため、サブディレクトリではなく兄弟になります。`cfg/`と
+`data/`はバインドマウントなので、初回実行で編集できる設定と、再ビルドしても残るRCON
+パスワードが書き出されます。ゲームのインストール時に`game.yml`を書き込むため、
+`content/`は読み書き可でマウントされます。自前のコンテンツを同梱し`TMC_GAMES`を
+設定しないデプロイでは`:ro`を戻してください。コンテナは自分のuidで実行され
+（`UID=$(id -u) GID=$(id -g) docker compose up -d`）、すべてのcapabilityを落とします。
+
+## サイトに載せる
+
+2つの要素があり、互いに独立しています。
+
+**掲載情報**はサイトで作成します。
+[掲載と所有権の申請](/learn/servers/listing)を参照してください。スキャナーは指定した
+アドレスに問い合わせるので、`a2s_enabled`と`query_bind_ip`が重要になります。
+
+**レポート**は、サーバーが自分の掲載情報に自分が何かを伝える仕組みです。サーバー
+スコープの統合トークンを持つ`data/listing.json`が必要です。
+
+```json
+{
+  "backbone_url": "https://moddingcommunity.com",
+  "integration_token": "…",
+  "report_interval_sec": 60
+}
+```
+
+トークンがなければ何も動かず、サーバーは掲載されないだけです。LANゲームやあらゆる
+テストではそれで正しい動作です。トークンは**パスであり、値ではありません**。
+`integration_token`は環境変数やargvからは受け付けず、ファイルはサーバーごとなので、
+1つの`cfg/`を共有する複数のサーバーはそれぞれ独自の掲載情報を持ちます。
+
+<Callout type="info" title="問い合わせできるのに、サーバーがレポートする理由">
+クエリを壊す原因は3つあり、サーバー側で直せるのは1つだけです。リバースプロキシの
+後ろのサーバーはゲームポートがループバックにあり、プロキシはUDPを転送できません。
+スキャナーはプライベートアドレスに問い合わせません（それが正しい動作です）。そのため
+LANのデプロイは設計上スキャンできません。そしてクエリパケットは失われることがあり、
+レート制限され、プレイヤー一覧も切り詰められます。
+
+自分で報告するサーバーは、パケットでは運べない2つの事実も知っています。プレイヤーの
+うち何人がボットか、そして**どのゲームを動かせるか**です。複数ゲームのサーバーでは
+後者が重要です。今この瞬間に動いているゲームは、そのサーバーの本質ではないからです。
+</Callout>
+
+## サイトのチャットボックス
+
+`GSChatRelay`はサーバーのチャットをWebサイトのルームにつなぎます。プレイヤーの入力は
+ページに届き、メンバーの入力はゲームに届き、`/`や`!`で始まる行はコンソールコマンド
+として実行できます。順に3つのものが必要です。
+
+<Details title="リレーの設定">
+
+**1. 認証情報。** 上と同じ`data/listing.json`です。トークンがなければバックボーン
+クライアントがなく、認証できないURLをポーリングする代わりに、リレーは起動を拒否
+します。
+
+**2. リレーを有効にする。**
+
+```bash
+GS_CHAT_RELAY_ENABLED=1          # carry chat both ways
+GS_CHAT_RELAY_ALLOW_COMMANDS=1   # let `/something` run as a console command
+GS_CHAT_RELAY_COMMAND_SOURCE=2   # 2 is RCON; 3, the default, is CHAT
+```
+
+判断の要はソースです。CHATでは、中継されたコマンドは接続中のプレイヤーが入力できる
+範囲にしか届きません。いくつかのゲームは、実行中のすべてのランを壊すマップ変更を
+意図的にそこから除外しています。RCONではリモートコンソールの運用者と同じ範囲に届き、
+これが「自分のサイトの管理者はこのサーバーの管理者だ」の実際の意味です。どちらの場合も
+uidはサイトの投稿者から解決され、権限の可否は引き続きあなた自身のファイルが決めます。
+
+**3. `cfg/permissions.yml`のuid 1つ。** サイトメンバーのuidは`backbone:`に、どのページ
+にも表示されないデータベースIDを付けたものです。一度実行してログを読んでください。
+Webサイトのサーバーのチャットボックスに`/map`と入力すると、拒否メッセージに追加
+すべき正確なキーが表示されます。
+
+メッセージの横に表示される表示名で付与する方法は意図的に用意していません。表示名は
+本人がプロフィールページで変更できる文字列であり、それを基準にした権限は、名前を
+変えれば誰でも取得できる権限だからです。
+
+</Details>
+
+リレーが稼働すると、サーバーはコマンド表をサイトに送り、メンバーが`/`を入力すると
+チャットボックスがそのコマンドを提示します。一覧はリレー自身のソースで作られるので、
+メニューに出るのはその人が実際に実行できるものです。
+
+## プレイヤーが読み込むブラウザビルド
+
+ブラウザクライアントは、サイトがあなたのゲームをその中に表示する共有のエンジンビルドです。サーバーは、実際に動かしているアドオンに合うビルドを、他のレプリケート設定と一緒に変数`sv_web_build`として報告することでサイトに伝え、そのサーバーのプレイヤーにはサイト全体の既定ではなくそのビルドが配られます。これにより、再インストールする前に共有ビルドが先へ進んでもサーバーは動き続けます。
+
+ビルドを手動で登録する必要はありません。サイトは記録のあるビルドだけを採用するため、報告されたビルドのエントリページがゲームのコンテンツオリジンで応答した時点で、ワーカーのジョブが登録します。IDは公開ジョブが出力するタイムスタンプ形式（`YYYYMMDD-HHMM`、秒は任意）である必要があり、サイトは確認時にリダイレクトを追わず、失敗は10分間記憶されます。未知または未アップロードのIDを報告したサーバーには、次の確認が成功するまで既定のビルドが使われます。
+
+## 既知の制限
+
+- **デスクトップアプリのUDP経路は暗号化されていません。** ブラウザはWebSocketで参加し（プロキシ経由のTLS）、デスクトップアプリはゲームのUDPポート上のENetで証明書なしに参加します。アクセストークンやパスワードを送るサインインは自動的にWebSocketに移されます。サーバーチケットは平文でも安全です。ゲームポートはTCPに加えて**UDP**でも開け、プロキシはそれを中継できないことを覚えておいてください。
+- **独自のTLSはありません。** HTTPSのページは`ws://`を開けません。証明書とリバース
+  プロキシはデプロイの領分で、コードではありません。
+- **認証がなければ`cfg/permissions.yml`は何もしません**。上を参照してください。
+- **パックの依存関係を宣言するゲームには新しいクライアントが必要です。** 依存関係に対応する前にエクスポートされたクライアントシェルは、追加のパックなしで参加します。すべてのゲームはパックとして配布されるため、これは古いクライアントでは足りない唯一のケースです。
+
+<Related>
+- [はじめに](/learn/godot/getting-started) — まだ何もクローンしていない場合
+- [ツール](/learn/godot/tooling) — 自分のゲームのサーバー向けの`gsserve`
+- [`gs-server`](/learn/godot/addons/gs-server) — これらすべての土台
+- [`gs-vote`](/learn/godot/addons/gs-vote) · [`gs-moderation`](/learn/godot/addons/gs-moderation)
+- [掲載と所有権の申請](/learn/servers/listing)
+- [サーバースキャン](/learn/servers/scanning) — サイトが稼働中と判断する仕組み
+</Related>

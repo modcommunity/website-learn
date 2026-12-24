@@ -1,0 +1,145 @@
+---
+title: App API
+description: 桌面客户端对网站的全部视图：一个有版本、刻意收窄的接口，与浏览器使用的一切完全分开。
+navTitle: App API
+order: 60
+source:
+  - src/types/app-api/contract.ts
+  - src/app/api/app/v1
+---
+
+**基础 URL：** `https://api.moddingcommunity.com/api/app/v1`。一切都是 JSON。
+顶级域名地址会代理到同一服务，仍然可用，参见 [API 索引](/learn/api#api-位于独立的源上)。
+
+这是官方 GameSpice 桌面应用（gamespice.net/app）所使用的接口。之所以在此记录，是因为它是真实、稳定的 HTTP API；但请注意，它是为第一方客户端设计的，各端点也以此为前提。
+
+<Cards>
+  <Card title="身份验证" href="/learn/api/app/auth">
+    设备流程：没有凭据的应用如何通过询问真人获得令牌，以及凭据对如何轮换。
+  </Card>
+  <Card title="浏览" href="/learn/api/app/browse">
+    所有内容类型统一的行结构、游标分页和分面。
+  </Card>
+  <Card title="资料库" href="/learn/api/app/library">
+    订阅、安装和下载快照。
+  </Card>
+  <Card title="游玩与虚拟形象" href="/learn/api/app/play">
+    应用目录、启动解析、限定范围的玩家密钥，以及玩家自己的虚拟形象。
+  </Card>
+  <Card title="组队、好友与在线状态" href="/learn/api/app/social">
+    在游戏内加入和管理队伍、好友请求，以及告诉好友某位玩家在哪里。
+  </Card>
+  <Card title="发布与更新" href="/learn/api/app/releases">
+    应用如何得知自身有新版本、为所在机器解析构建，以及 CI 如何发布版本。
+  </Card>
+  <Card title="发布资源包" href="/learn/api/app/publishing">
+    认领版本、上传，以及发布时所检查的命名空间和配额规则。
+  </Card>
+</Cards>
+
+## 为什么要有单独的 API
+
+网站自身的数据层返回的数据结构取决于**页面渲染什么**，页面一变它就跟着变。已安装的应用不会随服务器一起重新部署，因此它的传输格式必须**有版本且刻意收窄**。在这里 `/v1` 是有实际意义的，而对浏览器每次部署都会重新拉取的东西来说则没有。
+
+还有两个具体原因：
+
+- **每种内容类型的结构都不同。** 资产、模组、服务器和地图各有独立的浏览页、独立的筛选器和独立的行数据。应用只画**一个网格**，所以需要一种行类型，而在服务器端归一化是唯一能一次完成的地方。
+- **应用的原生层也会调用它。** 延迟探测需要在不经过应用 UI 层的情况下拿到服务器地址。
+
+## 响应信封
+
+成功：
+
+```json
+{ "ok": true, "data": { } }
+```
+
+失败：
+
+```json
+{ "ok": false, "code": "token_expired", "message": "…", "retryAfter": 30 }
+```
+
+`code` 是客户端据以分支的稳定值；`message` 供人阅读，随时可能改写措辞。`retryAfter` 出现在 `429` 以及设备轮询的 slow-down 中。
+
+在任何路由运行之前，处理管线自身做出的拒绝：
+
+| `code` | 状态码 | 含义 |
+| --- | :-: | --- |
+| `unauthorized` | 401 | 需要令牌但未发送 |
+| `token_expired` | 401 | 访问令牌已过期或被撤销。刷新一次后重试 |
+| `wrong_credential` | 403 | 在拒绝发布令牌的路由上使用了它，或在未明确接受的路由上使用了游戏会话 |
+| `rate_limited` | 429 | 配额用尽，附带 `retryAfter` |
+| `unidentified` | 429 | 无法确定请求的来源地址 |
+| `bad_body` | 400 | 请求体缺失或不是 JSON |
+| `bad_request` | 400 | 请求体或查询参数未通过校验；`message` 是第一个问题 |
+
+<Callout type="info" title="契约在应用中逐字镜像">
+应用用与服务器校验相同的 schema 解析每个响应。两者一旦出现偏差，会在第一个请求时就以醒目的校验错误暴露，而不是在三个界面之后变成一个 `undefined`。
+</Callout>
+
+## 内容类型
+
+整个接口使用同一套词汇：
+
+`asset` · `mod` · `server` · `serverMap` · `article` · `community` ·
+`collection` · `user`
+
+## 两种凭据
+
+**设备**令牌由[设备流程](/learn/api/app/auth)为已安装的客户端签发，能访问其所有者能访问的全部接口。
+
+**游戏**令牌由网页播放器的加载器兑换，几乎什么都访问不到：它是运行在我们源上的第三方代码，所以路由必须明确选择接受才会认它。参见[交接](/learn/api/app/auth#网页播放器交接)。
+
+## 从应用查询服务器
+
+应用**自己**查询游戏服务器，因此玩家看到的延迟和人数是从*他们自己的*连接测得的，而不是从我们扫描器的连接测得的。这正是应用能做到浏览器标签页做不到之事的全部原因。
+
+因此每个服务器的摘要都带有一份**查询配置**，即 `query` 块：其服务器使用哪些协议，以及端口规则。这些是网站自身的扫描器设置，直接公开而非重新实现，因为查询端口填错是在线服务器显示为离线的最常见原因，而网站已经为每款游戏找到了正确答案。
+
+<Callout type="warning" title="有一种协议被有意扣下">
+`PALWORLD_REST` 从不提供给应用。它是唯一需要凭据（服务器管理员密码）的协议，而应用没有、也绝不能拿到这样的凭据。两者都配置了的应用只会收到 `A2S`。
+</Callout>
+
+## 版本检查与更新
+
+<Endpoint method="GET" path="/api/app/v1/version">
+现有最新的桌面应用。无需令牌；每分钟 60 次。
+</Endpoint>
+
+这个端点用于**横幅**：一个版本字符串和一个下载页面，没有制品 URL、签名和校验和。应用把自身版本与 `latest` 比较，决定是否显示横幅。
+
+应用还会**自我更新**，那是一个结构不同的单独路由：`/api/app/v1/update/{target}/{arch}/{current}` 为 `tauri-plugin-updater` 提供签名清单，而用于签名制品的密钥不在本数据库中。两者不可互换，这种拆分是有意的；参见[发布与更新](/learn/api/app/releases)。
+
+## 在应用内举报
+
+<Endpoint method="POST" path="/api/app/v1/report" auth="Token">
+举报某个条目。
+</Endpoint>
+
+它会写入一条真实的举报记录，这正是关键所在：在应用中提交的举报必须进入与网站举报相同的审核队列，否则应用就成了一个举报了却悄无声息地毫无作用的地方。
+
+它还做了两件 schema 做不到的事：**检查条目是否存在**（指向不存在 id 的举报，版主得打开才能发现它毫无意义），以及**拒绝同一人的重复举报**。
+
+新举报返回 `201` 和 `{ "reported": true }`。未知的 `kind` 返回 `400`（`unsupported_kind`），条目缺失返回 `404`（`not_found`）。限制为每小时 10 次，持久计数。
+
+## 评价
+
+<Endpoint method="GET" path="/api/app/v1/reviews">
+人们对某个条目的评价以及评分分布。身份验证是**可选的**：模组的评价在网站上是公开的，若要求令牌，未登录的应用就会在浏览器显示五十条评价的地方显示空白页。
+</Endpoint>
+
+评分分布在服务器端计算。它是对一个有索引列做的 `groupBy`，若在应用中计算，就意味着为了画五根柱子而拉取全部评价。
+
+<Endpoint method="POST" path="/api/app/v1/reviews/write" auth="Token">
+发表或编辑评价。
+</Endpoint>
+
+写入限制为每分钟 10 次，持久计数。对同一路径的 `DELETE` 删除你自己的评价（每 5 分钟 20 次），`PUT` 为他人的评价投票（每分钟 60 次）。未知的 `kind` 返回 `400 unsupported_kind`，目标缺失或已隐藏返回 `404 not_found`，给自己的评价投票返回 `400 own_review`。
+
+这里的每条不变量都是网站自身的，**是调用而非复制**：处罚检查、参与度检查、运营者配置的文本限制、提及通知、活动日志。“此人能否评价此物”的第二套实现一定会偏离，而偏离的那一半永远是没人在看的那一半。
+
+<Related>
+- [身份验证](/learn/api/app/auth)
+- [订阅与应用](/learn/account/subscriptions)
+</Related>

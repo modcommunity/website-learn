@@ -1,0 +1,281 @@
+---
+title: "Parties"
+description: "Os cinco endpoints de party — estado, sessões, partidas, criar, terminar — além de ler a lista de membros, saber que um servidor está reservado e os orçamentos de linhas que os limitam."
+order: 10
+source:
+  - docs/api/integration-api.md
+  - src/app/api/integration/v1/party/reservation
+---
+
+Todas as rotas de party recebem a party como uma cadeia `partyId` no corpo (ou no caminho, na leitura), e todas verificam primeiro a party contra a credencial:
+
+| Estado | `error` | Motivo |
+| --- | --- | --- |
+| `400` | `Invalid party id.` | O id não é um id de party |
+| `403` | `Party is not on this server.` / `Party does not belong to this app.` | A party está fora do item a que a credencial está ligada |
+| `403` | `An integration scoped to a … cannot report party state.` | A credencial está ligada a outro tipo de item |
+| `404` | `Party not found.` | Não existe tal party |
+| `409` | `Party has ended.` | Relatório sobre uma party terminada; deixe de enviar |
+
+Uma carga que falha a validação é `400` com `error: "Invalid payload."` e um `detail` que nomeia até cinco campos com falha. As falhas de autenticação, scope e limite de pedidos são as vagas descritas em [erros](/learn/api/errors#as-falhas-de-integração-são-propositadamente-vagas).
+
+### Um jogador num relatório
+
+Os relatórios de estado, sessão e partida descrevem um jogador da mesma forma. Só `name` é obrigatório.
+
+| Campo | Limite |
+| --- | --- |
+| `name` | 1 a 128 caracteres |
+| `steamId`, `gameId` | Texto, até 32 e 128 caracteres |
+| `score` | Número inteiro até um milhão em qualquer sentido |
+| `kills`, `deaths`, `assist` | Número inteiro de 0 a um milhão |
+| `seconds` | Segundos inteiros de 0 a um ano |
+
+`ts` é um inteiro positivo em segundos Unix, e `nonce` segue junto para a [proteção contra repetição](/learn/api/authentication#proteção-contra-replay-em-escritas). Num relatório de **partida**, cada jogador pode ainda levar `place`, de 1 a 1.024. `mapName` tem no máximo 128 caracteres e `gameMode` no máximo 64; um valor em branco significa "não sei" e deixa o valor guardado como está.
+
+## Reportar o estado
+
+<Endpoint method="POST" path="/api/integration/v1/party/state" auth="Integration" scope="PARTY_STATE">
+O quadro atual completo. Envie-o por temporizador, a cada 10–30 segundos, incondicionalmente.
+</Endpoint>
+
+```json
+{
+  "partyId": "4471",
+  "mapName": "de_dust2",
+  "gameMode": "Competitive",
+  "players": [
+    { "name": "Ashley", "steamId": "76561198000000000", "score": 22, "kills": 18, "deaths": 11 },
+    { "name": "Sam", "score": 9 }
+  ],
+  "ts": 1753822800
+}
+```
+
+```json
+{ "ok": true, "matched": 1, "ambiguous": 0, "unmatched": 1 }
+```
+
+`unmatched` é o número de jogadores reportados que não são membros da party — normalmente é normal, já que há outras pessoas no servidor. Um `matched: 0` persistentemente alto é a marca de um problema de correspondência de nomes, e os mesmos valores aparecem no seu registo de pedidos, por isso pode vê-lo sem instrumentar nada.
+
+Até **256 jogadores** por relatório, em `players`, que por predefinição é uma lista vazia (uma lista vazia marca todos como fora do jogo).
+
+## Horas exatas de entrada e saída
+
+<Endpoint method="POST" path="/api/integration/v1/party/session" auth="Integration" scope="PARTY_SESSION">
+Uma entrada ou saída. Complementa os relatórios de estado em vez de os substituir.
+</Endpoint>
+
+```json
+{
+  "partyId": "4471",
+  "event": "leave",
+  "player": { "name": "Ashley", "steamId": "76561198000000000" },
+  "ts": 1753822812
+}
+```
+
+```json
+{ "ok": true, "applied": true }
+```
+
+`applied: false` significa que nenhum membro da party correspondeu a esse jogador. Isso é um `200`, não um erro, porque não tem forma de saber quais dos seus jogadores são membros do site e tentar de novo não ajudaria.
+
+Os relatórios de estado mantêm a lista fiel; as sessões tornam o **tempo** exato em vez de arredondado ao seu intervalo de relatório. Não precisa de sessões para uma lista correta.
+
+## Rondas
+
+<Endpoint method="POST" path="/api/integration/v1/party/match" auth="Integration" scope="PARTY_STATE + PARTY_STATS">
+Uma ronda começou ou terminou.
+</Endpoint>
+
+```json
+{
+  "partyId": "4471",
+  "event": "end",
+  "mapName": "de_dust2",
+  "gameMode": "Competitive",
+  "players": [
+    { "name": "Ashley", "score": 31, "kills": 24, "deaths": 14, "place": 1, "seconds": 1820 }
+  ],
+  "ts": 1753824600
+}
+```
+
+```json
+{ "ok": true, "matchId": "913", "recorded": 1 }
+```
+
+`event` é `start` ou `end`, e aceitam-se no máximo 256 jogadores.
+
+`event: "start"` fecha qualquer ronda aberta e abre uma nova. `event: "end"` fecha a atual e regista os resultados.
+
+Enviar `end` **sem ronda aberta** abre uma e fecha-a de imediato — assim, um reportador que só emite resultados continua a produzir um histórico útil.
+
+`recorded` conta os resultados atribuídos a um membro correspondido. As pontuações de jogadores sem correspondência são descartadas em vez de guardadas sem dono.
+
+## Criar uma party
+
+<Endpoint method="POST" path="/api/integration/v1/party/create" auth="Integration" scope="PARTY_WRITE">
+Criar uma party em nome da credencial.
+</Endpoint>
+
+```json
+{ "name": "Ranked queue", "maxUsers": 10, "type": "PUBLIC" }
+```
+
+```json
+{ "ok": true, "partyId": "4472", "url": "/parties/4472-ranked-queue" }
+```
+
+<Callout type="warning" title="O anfitrião é o proprietário da credencial">
+Nunca um jogador que indique. Uma integração age como o membro que a criou — é a única conta que pode ser responsabilizada e a única que a pode revogar.
+</Callout>
+
+O corpo é todo opcional: `name` (no máximo 128 caracteres), `maxUsers` (2 a 256, predefinição 8), `type` (predefinição `PUBLIC`), `serverId` e `categoryId`. A resposta traz `partyId` e `url`.
+
+`type` está limitado a `PUBLIC` ou `FRIENDS`. Uma party com palavra-passe criada por uma máquina teria uma palavra-passe que só a máquina conhece; uma privada teria uma lista de convites que ninguém conseguiria gerir.
+
+Uma credencial com âmbito de servidor cria parties no seu próprio servidor (e um `404` diz que esse servidor já não existe). Uma com âmbito de aplicação pode indicar um `serverId`. Qualquer outro tipo de credencial é recusado com `403`.
+
+As verificações correm por esta ordem: primeiro, um corpo errado é `400`; depois, um proprietário que já aloja uma party ativa é `409` (um `code` de `conflict`, e não gasta nada do orçamento diário da credencial); depois, um orçamento esgotado é `429` (um `code` de `rate_limited`). O `429` traz `retryAfter` em segundos no corpo e como cabeçalho `Retry-After` quando a recusa indica uma espera (o orçamento da própria credencial indica sempre; o valor diário do proprietário fala em horas, por isso não tem). Um `409` ou `429` na criação significa não repetir de imediato.
+
+## Terminar uma party
+
+<Endpoint method="POST" path="/api/integration/v1/party/end" auth="Integration" scope="PARTY_WRITE">
+Terminar a party.
+</Endpoint>
+
+```json
+{ "partyId": "4471" }
+```
+
+A resposta é `{ "ok": true, "ended": true, "members": 4, "seconds": 5400 }`, em que `ended` é `false` quando outra coisa já a tinha terminado. Termina-a com o motivo `SERVER` — **não** `HOST`. O histórico da party deve dizer o que realmente aconteceu, e "o lado do jogo fechou-a" não é o mesmo que o anfitrião carregar em Terminar.
+
+## Ler uma party
+
+<Endpoint method="GET" path="/api/integration/v1/party/{id}" auth="Integration" scope="PARTY_READ">
+A party e a sua lista de membros.
+</Endpoint>
+
+```json
+{
+  "ok": true,
+  "party": {
+    "id": "4471",
+    "name": "Ranked queue",
+    "type": "PUBLIC",
+    "techType": "THIRD_PARTY_SUPPORTED",
+    "maxUsers": 10,
+    "users": 4,
+    "stage": "PLAYING",
+    "startTime": "2026-07-29T20:00:00.000Z",
+    "endTime": null,
+    "mapName": "de_dust2",
+    "gameMode": "Competitive",
+    "hostId": "clx…",
+    "appId": 3,
+    "serverId": 4821
+  },
+  "members": [
+    {
+      "userId": "clx…",
+      "displayName": "Ashley",
+      "gameName": "Ashley",
+      "role": "HOST",
+      "presence": "CONFIRMED",
+      "score": 22,
+      "kills": 18,
+      "deaths": 11,
+      "assist": 0,
+      "joinedAt": "2026-07-29T20:00:00.000Z"
+    }
+  ]
+}
+```
+
+`stage` é `LOBBY`, `SEARCHING`, `READY` (a ronda de ligar e ficar pronto) ou `PLAYING` — o mesmo campo que a [party da API da aplicação](/learn/api/app/social#o-objeto-party) reporta. Foi adicionado depois do resto desta estrutura, por isso um leitor antigo que ignore campos desconhecidos não é afetado.
+
+<Callout type="info" title="Este é o único lugar onde o anonimato não é aplicado">
+Todo o seu trabalho é reconciliar a nossa lista com a lista de jogadores do jogo, e um membro escondido de si nunca poderia ser correspondido — por isso o seu tempo de jogo e pontuação nunca seriam registados, em silêncio. [O feed de reservas](#saber-que-um-servidor-está-reservado) é a outra exceção, pelo mesmo motivo.
+
+Os *visitantes* do site veem a lista anonimizada; o servidor de jogo a que um membro se ligou deliberadamente vê quem lá está. Devolve nomes de apresentação e ids e **mais nada** — sem e-mail, sem perfil.
+</Callout>
+
+## Saber que um servidor está reservado
+
+<Endpoint method="GET" path="/api/integration/v1/party/reservation" auth="Integration" scope="PARTY_READ">
+A reserva sob a qual este servidor está **neste momento** e para quem é. Apenas credenciais com âmbito de servidor.
+</Endpoint>
+
+Uma party que reserva um servidor através do centro de jogo — incluindo uma reserva privada e bloqueada — chega ao servidor de jogo por aqui e por mais nada. É assim que um servidor destinado a guardar lugares para uma party fica a saber *qual* é a party. O [gs-party](/learn/godot/addons/gs-party) consulta-o a cada 30 segundos.
+
+Nada no pedido indica um servidor: é o da própria credencial. Uma credencial com âmbito de aplicação é recusada com um `400`, porque uma reserva pertence a um servidor.
+
+```json
+{
+  "ok": true,
+  "reservation": {
+    "id": "88", "partyId": "4471", "serverId": 4821, "status": "ACTIVE", "private": true,
+    "startsAt": "2026-09-23T20:00:00.000Z", "endsAt": "2026-09-23T22:00:00.000Z",
+    "releasedAt": null, "requestedById": "clx…", "note": null
+  },
+  "party": { "id": "4471", "name": "Scrim", "maxUsers": 10, "hostId": "clx…", "endTime": null },
+  "members": [ { "userId": "clx…", "displayName": "Ashley", "role": "HOST" } ]
+}
+```
+
+`{ "ok": true, "reservation": null }` quando não há nenhuma.
+
+<Callout type="warning" title="Só é reportada uma reserva em vigor agora">
+Uma reserva `ACTIVE` cuja janela contém o presente. Uma aprovada para mais tarde não é reportada antes do tempo, ou o servidor começaria a rejeitar os frequentadores antes da hora da party.
+</Callout>
+
+`members` são os membros que entraram na party, **sem anonimização**, porque o trabalho do servidor é reconhecê-los. Faça a correspondência por `userId` — o uid de uma sessão gs-server após gs-auth é `backbone:<userId>` — nunca por `displayName`, que serve para as mensagens do próprio servidor: corresponder por nomes deixaria entrar um estranho que se apresentasse como o anfitrião.
+
+## Procurar um jogador
+
+<Endpoint method="GET" path="/api/integration/v1/user/lookup" auth="Integration" scope="USER_LOOKUP">
+Resolver um nome no jogo para um membro.
+</Endpoint>
+
+```
+GET /api/integration/v1/user/lookup?partyId=4471&name=Ashley
+```
+
+`partyId` é obrigatório, mais pelo menos um de `name` ou `steamId` (caso contrário, um `400` diz `Provide a name or a steamId.`). Um jogador a que ninguém corresponde responde `{ "ok": true, "found": false, "ambiguous": false }`.
+
+```json
+{
+  "ok": true,
+  "found": true,
+  "ambiguous": false,
+  "via": "steamId",
+  "user": { "id": "clx…", "displayName": "Ashley" }
+}
+```
+
+Deliberadamente o oráculo mais estreito possível. Só responde dentro de uma party a que a sua credencial tem direito, **apenas** para membros que já entraram eles próprios nessa party, e devolve um id e um nome de apresentação e mais nada. Uma pesquisa geral de nome para conta valeria mais para um atacante do que tudo o resto nesta API junto.
+
+`ambiguous: true` significa que mais de um membro poderia ter esse nome, por isso não dizemos qual.
+
+## Orçamentos de linhas
+
+Cada um destes **degrada em vez de recusar**, salvo indicação — uma instalação real e de longa duração acaba por ultrapassar alguns, e transformar isso num erro partiria software funcional exatamente no momento em que ninguém está a olhar.
+
+| Limite | Predefinição | No teto |
+| --- | --- | --- |
+| Partidas registadas por party | 500 | `match start` não abre nada. A resposta traz `capped: true`, uma `note` e um `matchId` nulo |
+| Parties criadas por credencial, por dia | 200 | **`429`** com `retryAfter` em segundos — este É um erro, porque tudo o que fizer a seguir é sobre uma party que não existe |
+| Parties criadas por proprietário, por dia | 50, por função | Recusado. As suas parties são as do seu proprietário e contam para o mesmo valor que a conta dele tem; o `429` é identificado, ver acima |
+
+<Callout type="info" title="Porque existe um orçamento diário de parties">
+A regra de uma só party ativa já impede que uma credencial tenha mais de uma party ao mesmo tempo — mas criar → terminar → criar nunca a viola e acrescenta uma linha de cada vez.
+</Callout>
+
+<Related>
+- [Retransmissão de chat](/learn/api/integration/chat)
+- [Integrar um jogo](/learn/parties/integration)
+- [Parties, conceptualmente](/learn/parties)
+- [Parties na API da aplicação](/learn/api/app/social) — a metade do jogador
+</Related>

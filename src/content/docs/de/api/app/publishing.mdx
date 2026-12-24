@@ -1,0 +1,135 @@
+---
+title: "Packs veröffentlichen"
+description: "Die dreistufige Veröffentlichung, mit der ein Tool ein Spielinhalts-Pack auf die Website bringt — eine Version beanspruchen, hochladen und melden, ob es geklappt hat."
+navTitle: "Packs veröffentlichen"
+order: 55
+badge: new
+keywords:
+  - "upload"
+  - "publish"
+  - "pack"
+  - "content id"
+  - "namespace"
+  - "version"
+  - "CLI"
+  - "gs-cloud"
+  - "quota"
+source:
+  - src/app/api/app/v1/packs
+  - src/lib/uploads/publish.ts
+  - src/lib/uploads/policy.ts
+  - src/lib/content/pack-id.ts
+---
+
+<Endpoint method="POST" path="/api/app/v1/packs" auth="Device or CLI token">
+Der Endpunkt des Veröffentlichungstools. Drei Aktionen auf einer Route.
+</Endpoint>
+
+Die Route ist auf 60 pro Minute begrenzt, und `claim` hat ein eigenes, dauerhaftes Limit von 10 pro Minute (`429 rate_limited`). Der Body ist `{ "action": "claim" | "complete" | "fail", … }`, und jede Antwort ist der übliche `{ ok, data }`-Umschlag.
+
+<Callout type="warning" title="Hinter einem Schalter, der ausgeschaltet ausgeliefert wird">
+Das Veröffentlichen hängt an der Einstellung `uploads.packsEnabled` und antwortet mit **`503`**, bis ein Betreiber es einschaltet. Die Website schreibt die Bytes tatsächlich (ein Worker-Job baut aus den Dateien des Releases das signierte Pack), aber ein Claim belegt eine Versionsnummer dauerhaft, daher aktiviert ein Betreiber es erst, wenn der Games-Bucket und der Signaturschlüssel konfiguriert sind und eine Testveröffentlichung durchläuft. Bis dahin listet die [Seite „Game uploads“](#deine-packs-verwalten) weiterhin auf, was bereits da ist.
+
+Absichtlich `503` statt `404`: Der Endpunkt existiert, und ein Veröffentlichungstool sollte „noch nicht“ sagen und nicht „kein solcher Befehl“.
+</Callout>
+
+## Drei Aktionen, weil eine Veröffentlichung nicht eine einzige Anfrage ist
+
+`claim` belegt die Version, dann lädt das Tool hoch, dann schließt `complete` oder `fail` den Vorgang ab. Sie bilden eine Transaktion, die sich über die ganze Dauer eines Uploads erstreckt, und der mittlere Schritt ist der langsame — ein Archiv entpacken, jede Datei hashen, ein Manifest signieren. Die Versionsnummer muss **unsere** sein, bevor das beginnt.
+
+<Params>
+  <Param name="claim">
+    Nimmt `version` (bis zu 64 Zeichen), `fileCount`, `byteSize` und entweder `repoName` (bis zu 64) oder eine `assetId`, um unter dem Namen dieses Assets zu veröffentlichen, sowie optional eine `releaseId`. Gibt `{ id, contentId }` zurück: die Zeilen-id und die aufgelöste Content-id. Die Zeile wird als **pending** angelegt und hält die Version ab diesem Moment.
+  </Param>
+  <Param name="complete">
+    Nimmt die Zeilen-`id`, die endgültigen `fileCount` und `byteSize`, eine optionale `manifestSha` und eine optionale Stückliste `contains` (höchstens 200 Einträge; jeder Schlüssel bis zu 200 Zeichen, jeder Wert bis zu 64). Markiert das Pack als bereit und antwortet mit `{ id, status: "READY" }`.
+  </Param>
+  <Param name="fail">
+    Nimmt die Zeilen-`id` und einen `error`-String. Schließt den Claim als fehlgeschlagen ab (`error` ist 1 bis 500 Zeichen lang) und antwortet mit `{ id, status: "FAILED" }` — und die Version bleibt verbraucht.
+  </Param>
+</Params>
+
+<Callout type="info" title="Ein Tool, das mitten im Upload abbricht, hinterlässt eine Pending-Zeile">
+Das ist das richtige Ergebnis, kein Leck. Die Alternative wäre, diese Versionsnummer dem nächsten Versuch zu geben, während der erste noch hineinlädt — zwei Veröffentlichungen mit derselben Arbeit, eine davon wirft sie weg, und der Verlierer hat den Speicher bereits verbraucht.
+</Callout>
+
+## Was eine Content-id ist
+
+`<owner>/<repo>`, und sie ist eine **Pfadkomponente im Client des Spielers**: Ein Pack wird unter `res://<mount_root>/<content_id>/<version>/` eingehängt, und sein Manifest wird von `{base}/{content_id}/manifest.json` abgerufen.
+
+Jedes Segment besteht aus höchstens 64 Kleinbuchstaben und Ziffern, `-` und `_` — und muss **seinem eigenen Slug entsprechen**, was `_foo`, `foo_`, `a__b` und `__x__` ausschließt. Diese bestehen einen einfachen Zeichensatztest und werden dann von jedem Client abgelehnt, der sie einzuhängen versucht.
+
+<Callout type="info" title="Warum das Trennzeichen ein Schrägstrich ist und nie ein zusammengezogener Name">
+`_` und `-` sind sowohl im Eigentümer als auch im Namen erlaubt, sodass `alice_bob` mehrdeutig ist: Es ist `alice_bob` + `x` und auch `alice` + `bob_x`. Das ist nicht nur unschön, sondern ein Sicherheitsfehler — [gs-cloud](/learn/godot/addons/gs-cloud) begrenzt den Signaturschlüssel eines Publishers mit einem Glob über die id, sodass ein Schlüssel mit dem Bereich `alice_*` für das Mitglied namens `alice_bob` signieren dürfte. Ein `/` kann in keiner der beiden Hälften vorkommen, daher ist `alice/*` exakt.
+</Callout>
+
+Das Eigentümersegment `tmc` ist First-Party-Inhalten vorbehalten, und nur Mitarbeiter dürfen darin veröffentlichen.
+
+## Die Prüfungen in der Reihenfolge, in der sie gestellt werden
+
+Form, dann Eigentum, dann Kollision, dann Kontingent. Jemandem wegen einer bereits vergebenen Versionsnummer zu sagen, der Speicher sei voll, lässt ihn etwas löschen, das er nicht löschen müsste.
+
+Die Ablehnung ist der kleingeschriebene `code` im Fehlerumschlag (`version_taken`), mit dem unten stehenden Status. `claim` und `complete` stellen dieselben Fragen.
+
+| Ablehnung | Status | Bedeutung |
+| --- | :-: | --- |
+| `BAD_ID` | 400 | Die id oder die Version taugt nicht als Pfadkomponente. |
+| `NOT_YOUR_NAMESPACE` | 403 | Dieses `<owner>/<repo>` gehört jemand anderem. |
+| `VERSION_TAKEN` | 409 | Genau diese Version wurde bereits veröffentlicht. |
+| `RETIRED` | 409 | Diese id wurde durch Umbenennung aufgegeben; die Ablehnung nennt die neue. |
+| `MOVING` | 409 | Eine Umbenennung dieses Packs läuft noch; versuche es erneut, wenn sie beendet ist. |
+| `RACE` | 409 | Ein anderer Claim für dieselbe Version war schneller. |
+| `TOO_MANY_FILES` | 413 | Über `uploads.maxFilesPerVersion` für deine Rolle. |
+| `TOO_MANY_VERSIONS` | 413 | Über `uploads.maxVersions` für diese Content-id. |
+| `OUT_OF_SPACE` | 413 | Über `uploads.maxBytesPerUser` für deine Rolle. |
+
+Rund um die Prüfungen: `unavailable` (503), solange das Veröffentlichen aus ist, `bad_request` (400), wenn weder `repoName` noch `assetId` angegeben ist oder das Asset keinen brauchbaren Namen hat, `not_found` (404) für ein Asset oder eine Veröffentlichung, die nicht dir gehört, `conflict` (409), wenn ein anderes deiner Assets bereits unter diesem Namen veröffentlicht oder wenn `complete` oder `fail` eine Veröffentlichung nennt, die nicht mehr pending ist, und `under_review` (409), wenn das Asset oder Release zur Prüfung zurückgehalten wird, was bei `complete` außerdem eine Pending-Veröffentlichung fehlschlagen lässt.
+
+<Callout type="warning" title="Eine Version wird nie erneut veröffentlicht">
+Nicht „sollte nicht“ — **kann nicht**. Godot hat keine API, um ein Ressourcenpaket wieder auszuhängen, daher bekommt jede Version ihren eigenen Pfad und nichts wird je ersetzt. Eine Nummer wiederzuverwenden hieße, dass auf Rechnern, die die erste bereits zwischengespeichert haben, zwei verschiedene Byte-Sätze auf einen Mount-Pfad antworten.
+</Callout>
+
+Zwei wissenswerte Details zu den Kontingenten. `maxVersions` zählt Zeilen in **jedem Zustand außer gelöscht**, auch fehlgeschlagene — eine fehlgeschlagene Zeile hält ihre Versionsnummer weiterhin, und sie nicht zu zählen, ließe jemanden durch Fehlschlagen Versionen erzeugen. `maxBytesPerUser` zählt nur Zeilen im Zustand **ready**: Eine Pending-Zeile hat noch nichts gespeichert, und eine fehlgeschlagene wird es nie tun, sodass eine Berechnung Bytes in Rechnung stellen würde, die niemand hält.
+
+Dieselben Limits werden bei `complete` **erneut** geprüft, weil die Zahlen eines Claims ein Versprechen sind und die Zahlen eines Complete das, was tatsächlich angekommen ist.
+
+## Deine Packs verwalten
+
+**Account, dann Game uploads** listet eine Karte pro Pack (Content-id): seine Gesamtgröße und die drei neuesten Versionen, mit „View all“ für den Rest. Die Liste ist in Seiten aufgeteilt, neueste Aktivität zuerst. Dieselbe Liste erscheint im Releases-Tab eines Assets und im Content-Panel eines Spiels, jeweils auf diesen Eintrag beschränkt.
+
+<Params>
+  <Param name="Löschen">
+    Eine Version oder alle Versionen eines Packs. Nur der Eigentümer des Namensraums und Mitarbeiter dürfen löschen: Es sind ihre Versionsnummern, die verbraucht sind, und die Berechtigung, das Asset zu bearbeiten, ist keine Berechtigung zum Löschen.
+  </Param>
+  <Param name="Umbenennen">
+    Ändert die id des Packs und baut jede Version unter der neuen neu auf. Wer das Asset bearbeiten darf, kann sein Pack umbenennen; ein Pack ohne Asset (über die CLI veröffentlicht) kann nur sein Eigentümer umbenennen. Was sich ändert, hängt davon ab, woher der Name kommt: der Repo-Name des Assets, eine Namensüberschreibung pro Archiv bei einem Map-Pack oder, bei einem CLI-Pack, nur die id selbst.
+  </Param>
+</Params>
+
+<Callout type="warning" title="Eine gelöschte Version behält ihre Nummer">
+Löschen entfernt die Dateien, nicht die Version: Die Zeile bleibt als Grabstein bestehen, sodass `id@version` nie an andere Bytes vergeben wird. Diese Nummer erneut zu veröffentlichen, wird mit `VERSION_TAKEN` abgelehnt. Gelöschte Versionen zählen nicht mehr zu deinem Speicher, zu `maxVersions` und zur Pack-Anzahl, und ein Release-Sync veröffentlicht keine davon hinter deinem Rücken neu.
+</Callout>
+
+Das Löschen selbst wird in eine Warteschlange gestellt: Die Anfrage markiert nur die Zeilen, ein Worker entfernt die Dateien danach und setzt die `latest.json` des Packs um (oder entfernt sie, wenn keine Version übrig ist). Löschen und Umbenennen werden abgelehnt, solange eine Version noch pending ist oder eine Umbenennung der Packs desselben Assets läuft, weil jeweils eines Dateien schreiben würde, die das andere gerade entfernt hat.
+
+Eine Umbenennung löscht die Dateien der alten id nicht, und die alte id wird stillgelegt: Die CLI, die darauf veröffentlicht, wird mit `RETIRED` unter Nennung der neuen abgelehnt. Server installieren weiterhin die neueste Version der alten id, bis sie auf den neuen Namen gezeigt werden.
+
+## Komprimierung
+
+Dateien in einem Pack sind inhaltsadressiert und werden ein Jahr lang zwischengespeichert, und die komprimierbaren (Modelle, JSON, Szenen, Skripte und Ressourcen) werden gzip-kodiert gespeichert und bei der Auslieferung mit `Content-Encoding: gzip` übertragen. Du musst dafür nichts tun, und der Client sieht dieselben Bytes. Browser-Builds von Spielen werden genauso mit brotli behandelt.
+
+## Zugangsdaten
+
+**CLI-Zugangsdaten**, erzeugt über dieselbe Geräteautorisierung wie bei der Desktop-App: Das Mitglied genehmigt benannte Zugangsdaten in einem echten Browser und widerruft sie auf derselben Account-Seite. `allowCli` ist in der gesamten App-API Opt-in, und dies ist die Route, die es aktiviert.
+
+Gewöhnliche **Geräte**-Zugangsdaten werden ebenfalls akzeptiert — so erreicht das Upload-Formular der Website denselben Code. Es gibt absichtlich keinen zweiten Veröffentlichungsweg: Die Namensraumprüfung und jedes Kontingent liegen an einer Stelle, und ein zweiter Einstiegspunkt, der sie überspränge, würde beides zur bloßen Empfehlung machen.
+
+<Callout type="info" title="Unter einem Asset veröffentlichen">
+Übergib `assetId` statt `repoName`, und das Pack wird unter dem Namen dieses Assets veröffentlicht — aber das Asset muss **deines** sein. Ohne diese Prüfung würde eine Asset-id genügen, um in den Namensraum eines anderen zu veröffentlichen. Hat das Asset noch keinen Repo-Namen, beansprucht die erste Veröffentlichung einen daraus abgeleiteten und speichert ihn; dieses Beanspruchen verhindert, dass zwei deiner Assets ihre Versionen unter einem Mount-Pfad verschränken.
+</Callout>
+
+<Related>
+- [gs-cloud](/learn/godot/addons/gs-cloud) — der Client, der einhängt, was hier veröffentlicht wird
+- [Releases und Dateien](/learn/content/relations/releases) — einschließlich des Spiegelns der Releases eines Repositorys
+- [App-Authentifizierung](/learn/api/app/auth) — die Geräteautorisierung, die die Zugangsdaten ausstellt
+</Related>

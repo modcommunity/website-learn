@@ -1,0 +1,101 @@
+---
+title: Matchmaking
+description: Les filtres définis par l'hôte, comment la recherche s'élargit quand rien ne correspond, et pourquoi elle s'exécute en plusieurs passes plutôt qu'en une seule.
+order: 40
+keywords:
+  - "salon"
+  - "file d'attente"
+  - "trouver une partie"
+  - "filtres"
+  - "rejoindre"
+  - "groupe"
+  - "navigateur de sessions"
+source:
+  - prisma/models/party.prisma
+  - prisma/models/party-search.prisma
+---
+
+« Trouve-nous un serveur » est un filtre sur la table des serveurs. Les critères résident sur la **party**, pas sur chaque recherche : l'hôte les définit une fois, les membres voient ce qui est recherché pendant la recherche, et un nouvel essai après un échec n'oblige personne à tout ressaisir.
+
+## Lancer une recherche
+
+1. En tant qu'hôte, sélectionnez **Lancer une partie**. La fenêtre indique « We'll find the best server for everyone here. »
+2. Choisissez **Trouver un serveur** pour chercher, ou **Utiliser le serveur actuel** si vous en avez déjà défini un.
+3. Sous **Que cherchons-nous ?**, définissez à volonté : continents, pays, catégories, étiquettes, nom du serveur contenant, carte préférée, mode préféré, places libres nécessaires, nombre maximal de joueurs, serveurs vides uniquement, serveurs officiels uniquement, ignorer les serveurs à mot de passe, rejoindre automatiquement le gagnant, préférer les serveurs calmes, uniquement les serveurs vérifiés récemment.
+4. Suivez les étapes. **Arrêter la recherche** annule. **Jouer ici** prend le serveur trouvé.
+
+Les étapes affichées sont, dans l'ordre : tout ce que vous avez demandé ; ignorer les étiquettes et le filtre de nom ; élargir au-delà des pays choisis ; toute région, toute catégorie ; abandonner les filtres de population ; n'importe où avec une place de plus.
+
+![La fenêtre Start the party avec les filtres continents, pays, catégories, étiquettes, carte, mode et nombre de joueurs](/learn/img/parties/start-party-dialog.webp)
+
+## Filtres stricts
+
+Ceux-ci **excluent** les serveurs qui ne correspondent pas.
+
+| Critère | Vide signifie |
+| --- | --- |
+| `matchRegions` | N'importe où |
+| `matchCountryIds` | Tout pays des régions choisies |
+| `matchCategoryIds` | La catégorie propre de la party, si elle en a une ; sinon n'importe laquelle |
+| `matchTags` | Aucun filtre d'étiquette. Le serveur doit porter **toutes** celles listées |
+| `matchKeyword` | Aucun filtre de nom |
+| `matchMinSlots` | `0` signifie « assez pour cette party » — résolu au nombre de membres au moment de la recherche, donc toujours juste quand d'autres arrivent |
+| `matchMaxPlayers` | Pas de plafond sur la population actuelle |
+| `matchEmptyOnly` | Désactivé. Activé, uniquement les serveurs sans personne |
+| `matchOfficialOnly` | Désactivé |
+| `matchNoPassword` | **Activé** par défaut — une party ne peut pas entrer sur un serveur dont elle n'a pas l'identifiant, et l'hôte n'a nulle part où le saisir |
+| `matchFreshOnly` | **Activé** par défaut — les données d'interrogation du candidat doivent être récentes |
+
+L'app n'est pas un critère, car une party en a déjà une, immuable. La catégorie est par défaut celle de la party ; `matchCategoryIds` existe pour que l'hôte puisse **élargir** au-delà.
+
+<Callout type="info" title="Les étiquettes sont comparées par nom, pas par id">
+C'est ce que tape un hôte et ce que le système d'étiquettes résout. Un id ici casserait dès que deux apps orthographieraient une étiquette de la même façon.
+</Callout>
+
+`matchFreshOnly` est activé parce que tout l'intérêt de choisir un serveur est qu'il reste de la place à l'arrivée de la party, et un nombre de joueurs vieux de quatre heures ne prouve rien.
+
+## Préférences souples
+
+Celles-ci **classent** au lieu d'exclure.
+
+<Params>
+  <Param name="matchPreferEmpty" type="boolean" default="true">
+    Classer les serveurs calmes au-dessus des serveurs chargés.
+
+    Activé par défaut, car une party est un groupe qui veut jouer **ensemble**, et envoyer huit personnes sur un serveur avec quarante inconnus n'est pas cela. Le désactiver rétablit la préférence inverse — la bonne réponse pour un hôte qui cherche une partie à *rejoindre* plutôt qu'un salon à remplir.
+
+    Différent de `matchEmptyOnly`, qui **refuse** tout serveur avec un joueur et ne trouve souvent rien du tout.
+  </Param>
+  <Param name="matchMapName">
+    Carte préférée, comparée à la dernière valeur remontée par le serveur. Souple, car un serveur entre deux cartes reste le bon serveur.
+  </Param>
+  <Param name="matchGameMode">
+    Mode de jeu préféré. Souple, pour la même raison.
+  </Param>
+  <Param name="matchAutoAssign" type="boolean" default="true">
+    Attribuer automatiquement le serveur gagnant. Désactivé, la recherche s'exécute quand même, indique ce qu'elle a trouvé et l'hôte choisit.
+  </Param>
+</Params>
+
+## La recherche s'exécute en passes
+
+Une recherche n'est pas une seule requête. Elle s'exécute en **passes**, chacune assouplissant d'un cran les critères de l'hôte.
+
+Ce n'est pas du remplissage pour faire tourner un indicateur. Un hôte qui demande un serveur officiel vide, dans un pays, avec trois étiquettes n'obtient généralement rien, et la réponse honnête n'est pas « aucun serveur » mais *« aucun ne réunit tout cela ; voici ce qui s'en rapproche le plus »*. Parcourir l'échelle rend l'élargissement **visible** au lieu d'ignorer silencieusement ce qui a été saisi.
+
+Chaque filtre de confort, y compris `matchFreshOnly`, est assoupli par l'échelle et n'est pas absolu. Un jeu dont les serveurs sont rarement scannés obtient donc quand même une réponse, simplement accompagnée d'un avertissement.
+
+## Pourquoi une recherche est une ligne
+
+Une recherche a une durée écoulée et un statut, qui doivent tous deux être visibles par **chaque membre** de la party et survivre à l'onglet du navigateur qui l'a lancée. Elle est donc stockée, pas conservée dans l'état d'un composant.
+
+Les passes sont pilotées par le **polling que la fenêtre effectue déjà**, pas par une tâche de fond. Une tâche de fond devrait survivre à un redémarrage du processus, et une party dont la recherche mourrait en silence resterait indéfiniment à l'étape de recherche sans rien pour la relancer. Une passe pilotée par polling ne peut survivre à ce qui l'observe, et le nettoyage des inactifs ferme tout ce qui est abandonné.
+
+## Pendant la recherche
+
+L'étape de la party est `SEARCHING`. Quand elle se termine, la party passe à `READY` avec un serveur attribué, ou revient à `LOBBY` avec un message indiquant ce qui a été trouvé.
+
+<Related>
+- [Cycle de vie](/learn/parties/lifecycle)
+- [Fonctionnement du scan](/learn/servers/scanning) — d'où vient la fraîcheur des données
+</Related>

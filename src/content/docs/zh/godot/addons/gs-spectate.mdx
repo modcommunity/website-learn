@@ -1,0 +1,72 @@
+---
+title: "gs-spectate"
+description: "谁在观看谁、服务器允许他看到什么、相机在哪里：观察者模式、强制相机策略、死亡镜头链和转播延迟。"
+navTitle: "gs-spectate"
+order: 210
+badge: new
+keywords:
+  - "spectate"
+  - "spectator"
+  - "observer"
+  - "camera"
+  - "death cam"
+  - "freeze cam"
+  - "broadcast delay"
+source:
+  - dev02:godot/gs-spectate/README.md
+---
+
+`gs-spectate` 决定观众可以观看谁，并计算其相机应在的位置。它首先是一套竞技公正系统，其次才是相机：相机本身只是四行向量运算，其余部分之所以存在，是因为观战视角会被用来作弊。
+
+需要 `gs-core`。
+
+## 用法
+
+```gdscript
+var spectate := GSSpectatorManager.new()
+spectate.participants_fn = roster.keys
+spectate.team_fn = match_node.team_of
+spectate.alive_fn = world.is_alive
+spectate.pose_fn = world.eye_transform_of     # eyes, not the body's origin
+spectate.setup()
+add_child(spectate)
+
+spectate.next_target(me)
+spectate.set_mode(me, GSSpectatorView.Mode.CHASE)
+```
+
+然后分别在每个 tick 和每一帧调用：
+
+```gdscript
+spectate.advance(tick)
+camera.global_transform = spectate.camera_of(me)
+```
+
+它只计算变换，不碰任何相机，因此一个管理器就能同时服务 3D 机位、2D 机位（`camera_2d_of` 给出位置和角度）和无头测试套件。
+
+客户端用 `targets_for(me)` 生成切换列表，并用 `may_watch(me, them)` 把条目置灰，因此永远不会显示服务器会拒绝的名字。
+
+## 两条服务器端规则
+
+| | |
+| --- | --- |
+| **强制相机** | `all`、仅本队或无人，编号与运营者凭记忆输入的一致。“仅本队”还会强制第一人称，因为跟在队友身后的追尾相机能看到队友自己看不到的拐角。 |
+| **转播延迟** | 相机取过去某个 tick 的画面，因此观众不会成为实时情报来源。转播的常用默认值是九十秒；竞技服务器只有几秒。 |
+
+## 死亡相机链
+
+```gdscript
+spectate.on_death("ada", where_they_fell, "bob", tick)
+```
+
+尸体上的死亡镜头、对准击杀者的定格镜头，然后是真正的目标：三个计时器依次交接。自己实现这一套的游戏通常漏掉最后一次交接，结果玩家一直盯着击杀者直到重生。
+
+盲算出来的追尾相机或死亡相机可能会卡进墙里。在任何绘制 3D 观战相机的客户端上设置 `camera_world`（并把 `camera_mask` 设为关卡的碰撞层），两者都会通过 gs-core 的 `GSCameraProbe` 从关卡中拉出：追尾相机朝目标眼睛方向拉，死亡相机拉向其倒下处上方的一点，再重新对准击杀者。如果关卡挡在死亡相机和击杀者之间，它会在背离击杀者的一侧远离尸体并改为看向尸体，每次死亡只判定一次，这样击杀者走过门口时相机不会在两处之间跳切。每个观看者有一个探针，保留到 `forget`。它的缓动只为避免钻进墙里，并不是平滑效果。不设置时变换与原来完全一样，这正是服务器或 2D 游戏需要的。
+
+在运行计时器的一方（权威端）调用它。镜像客户端不运行计时器，所以那里的 `on_death` 会被拒绝；客户端通过视图的网络格式得知这条链，其中带有死亡位置，因此死亡相机不会从世界原点绘制。
+
+<Related>
+- [gs-team](/learn/godot/addons/gs-team)：叠加在其上的阵营感知策略
+- [gs-player](/learn/godot/addons/gs-player)：观众是没有身体的参与者
+- [gs-match](/learn/godot/addons/gs-match)：“回合结束”的来源
+</Related>

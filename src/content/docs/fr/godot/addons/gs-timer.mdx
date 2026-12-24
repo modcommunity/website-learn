@@ -1,0 +1,160 @@
+---
+title: gs-timer
+description: "Chronomètres de speedrun pour le bunny-hop, le surf, le KZ et tout ce qui se joue contre la montre : des zones qu'un mappeur dessine dans le monde, des pistes, des étapes, des styles, des points de contrôle d'entraînement, des rediffusions et des records, comptés en ticks avec des franchissements sous-tick."
+navTitle: gs-timer
+order: 360
+keywords:
+  - "timer"
+  - "speedrun"
+  - "surf"
+  - "bhop"
+  - "KZ"
+  - "zones"
+  - "records"
+  - "splits"
+  - "replay"
+  - "checkpoint"
+  - "practice"
+  - "tickrate"
+  - "sub-tick"
+source:
+  - dev02:godot/gs-timer/README.md
+  - dev02:godot/gs-timer/CLAUDE.md
+  - dev02:godot/gs-timer/docs/timing.md
+  - dev02:godot/gs-timer/docs/records.md
+---
+
+`gs-timer` chronomètre une course contre la montre : des zones dessinées dans le monde, des pistes, des étapes, des styles, des points de contrôle d'entraînement, des rediffusions et des records, pour le bunny-hop, le surf, le KZ ou tout ce qui se court contre le temps.
+
+Nécessite `gs-core`.
+
+**Un temps, c'est un nombre de ticks plus deux fractions sous-tick**, et toute la conception en découle. Un accumulateur flottant dérive. Un simple compteur de ticks quantifie chaque course à la fréquence de tick du serveur, si bien que la même partie vaut jusqu'à 15 ms de plus à 64 Hz qu'à 128 Hz, et sur un classement trié à la milliseconde, c'est alors la fréquence de tick qui décide de l'ordre. Deux serveurs ne peuvent pas partager un tableau de records tant que cela n'est pas réglé, et un tableau de records partagé est tout l'objet social de ce genre. Mesuré : 64 Hz et 128 Hz concordent à moins d'une milliseconde près, là où compter des ticks entiers les écarte de 7,8 ms.
+
+```gdscript
+var manager := GSTimerManager.new()
+manager.authoritative = true          # on the server. A client leaves this false.
+manager.store = GSTimerStoreFile.at("user://records")
+add_child(manager)
+
+manager.set_styles(GSTimerStyle.defaults())
+manager.adopt_engine_tick_rate()      # whatever sv_tickrate says
+manager.load_zones("res://maps/surf_beginner.zones.json")
+manager.add_player(&"p1", "Christian")
+
+manager.record_accepted.connect(func(record, previous, rank):
+    print("%s — rank %d" % [record.formatted_time(), rank]))
+```
+
+et une fois par tick **simulé**, depuis votre boucle de déplacement :
+
+```gdscript
+manager.tick_player(&"p1", state.position, state.velocity,
+                    state.is_grounded(), alive, state.yaw, state.pitch)
+```
+
+<Callout type="warning" title="Pas depuis `_process`">
+Un chronomètre échantillonné à chaque image compte un nombre de ticks différent
+sur un écran 144 Hz et sur un écran 60 Hz, et le temps du joueur dépend alors de
+son matériel. La fréquence vient de `sv_tickrate` via
+`Engine.physics_ticks_per_second`, jamais d'un export sur un nœud : un
+chronomètre comptant 128 par seconde sur un serveur cadencé à 64 produit des
+temps exactement deux fois trop longs, sans aucune erreur.
+</Callout>
+
+## Il ne dépend de rien d'autre que `gs-core`
+
+Volontairement. `GSTimerSample` demande une position, une vitesse et un indicateur de contact au sol ; nommer `GSFpsState` ferait échouer l'analyse de l'addon dans un projet qui ne l'a pas. C'est ce qui permet au même chronomètre, aux mêmes records et au même format de rediffusion de servir une carte de surf en 3D **et** un circuit de course en 2D, dans le même tableau.
+
+## Où un jeu se branche
+
+<Params>
+  <Param name="GSTimerZone.Kind">
+    Ce à quoi le chronomètre réagit dans le monde. `START`, `END`, `STAGE`,
+    `CHECKPOINT`, `RESPAWN`, `STOP`, `SLAY`, `TELEPORT`, `SPAWN`,
+    `SPEED_LIMIT`, `GRAVITY`, `AIR_ACCELERATE`, `PUSH`, `NO_JUMP`, `AUTO_HOP`,
+    `EASY_BHOP`, `FREESTYLE`, `SLIDE`, et **`CUSTOM`** avec un dictionnaire
+    `payload` pour tout ce qu'un jeu invente.
+
+    La numérotation est volontairement compatible avec les types de zones des
+    outils existants du genre, car les zones s'échangent entre administrateurs
+    sous forme de fichiers.
+  </Param>
+  <Param name="GSTimerZonePainter">
+    Dessiner des zones depuis le jeu, comme on zone ces cartes depuis vingt ans :
+    marcher jusqu'à un coin, lancer une commande, marcher jusqu'à l'autre, la
+    relancer. Il ajoute de la hauteur au-dessus des coins marqués, car les deux
+    marques sont prises à vos pieds et une zone sans hauteur est une zone où rien
+    n'entre jamais.
+  </Param>
+  <Param name="GSTimerZoneVolume2D / GSTimerZoneVolume3D">
+    Ou dessinez-les dans l'éditeur. `flatten_for_2d()` rend une boîte illimitée
+    sur Z, ce qu'il faut à un jeu 2D : ses positions sont `(x, y, 0)`, et une
+    boîte créée avec une épaisseur nulle sur le troisième axe ne contient rien du
+    tout.
+  </Param>
+  <Param name="GSTimerStyle">
+    Un poids de classement, un temps minimum et les règles d'un style nommé.
+    Associez-le à un [`GSFpsStyle`](/learn/godot/addons/gs-player-controller) de
+    même id et la transformation de mouvement suit.
+  </Param>
+  <Param name="Sous-classe de GSTimerStore">
+    `put`, `top`, `best_for`, `rank_of`, `count_on`, `remove`. Les versions
+    fichier et mémoire sont fournies ; au-delà de quelques milliers de lignes par
+    tableau, branchez-le sur une base de données.
+  </Param>
+  <Param name="GSTimerRules">
+    Ce que `can_record` refuse, et pourquoi. Chaque refus protège contre un
+    exploit précis.
+  </Param>
+  <Param name="GSTimerConfig">
+    Organisée en couches comme une configuration de serveur, y compris
+    `max_replay_seconds` : un enregistreur sans plafond, c'est un joueur qui reste
+    à ne rien faire dans une course pendant des heures.
+  </Param>
+  <Param name="GSTimerHud">
+    Chronomètre, intermédiaire face au record personnel ou au record, compteur de
+    vitesse, statistiques de strafe. Aucun visuel, aucun thème.
+  </Param>
+  <Param name="GSTimerSplitsPanel">
+    Une barre latérale discrète d'intermédiaires par étape pour une carte à étapes : une ligne par section (la dernière est « Finish »), l'écart par rapport à une comparaison, le temps cumulé, et un pied de page avec la somme des meilleurs temps et le gain possible. On l'alimente, on ne l'interroge pas : appelez `set_reference` quand la carte, la comparaison ou les records changent, et `show_run` une fois par image. Une référence définie pendant une course s'applique au départ de la suivante, si bien qu'une course est comparée à celle avec laquelle elle a commencé. Donnez-lui un `Control` en plein cadre, comme avec `GSTimerHud`.
+  </Param>
+  <Param name="Signaux">
+    `run_started`, `run_finished`, `run_stopped`, `stage_reached`,
+    `zone_entered`, `zone_exited`, `zones_changed`, `player_started`,
+    `player_finished`, `player_staged`, `player_stopped`, `stage_requested`,
+    `record_accepted`, `record_refused`, `effects_changed`, et
+    **`effect_requested`**.
+  </Param>
+</Params>
+
+<Callout type="warning" title="`effect_requested` est celui que vous devez connecter">
+Le chronomètre ne doit **pas** agir sur une réapparition : le sens de
+« réapparaître » diffère dans un jeu à la première personne, un jeu 2D et une
+rediffusion que l'on fait défiler. Les zones `RESPAWN`, `SLAY` et `TELEPORT`
+émettent donc un signal et le jeu agit. Quand rien ne l'émettait, un joueur tombé
+d'une carte de surf tombait pour toujours et le volume de fosse de chaque carte
+n'était que décoration, dans deux jeux, sans aucune erreur nulle part, car
+« a atteint une zone RESPAWN et n'a rien fait » est indiscernable d'un
+comportement correct en tout point à l'intérieur du chronomètre.
+</Callout>
+
+## Rediffusions et entraînement
+
+Les **rediffusions** sont quantifiées et codées par différences à moins de 12 octets par image, avec une lecture échantillonnée *à un instant donné*, pour défiler à la bonne vitesse sur n'importe quel écran.
+
+Le **mode entraînement**, ce sont les points de contrôle `+cp` / `+tp` avec les règles de marquage attendues par le genre : sauvegarder est gratuit, restaurer vous coûte la course. `GSTimerStyle.allow_checkpoints` décide si une course *entraînée* peut être **classée**, pas si l'entraînement existe : un style classé sur lequel personne ne peut apprendre la carte est l'inverse de ce que veut un serveur de records.
+
+<Callout type="info" title="Une zone fine est la façon classique de perdre une course">
+Un joueur franchissant une ligne d'arrivée à 30 m/s parcourt 23 cm en un tick à
+128 Hz et 47 cm à 64 Hz. Un volume d'arrivée plus fin que cela n'est pas
+échantillonné au tick où le joueur est dedans, et la course ne se termine jamais.
+`min_thickness()` est indicatif et c'est la première chose à vérifier quand une
+zone « ne marche pas ».
+</Callout>
+
+<Related>
+- [`gs-player-controller`](/learn/godot/addons/gs-player-controller) : la moitié déplacement
+- [`gs-map`](/learn/godot/addons/gs-map) : d'où viennent les zones
+- [`gs-leaderboard`](/learn/godot/addons/gs-leaderboard) : où vont les temps
+- [game-airdrift](/learn/godot/games#game-airdrift)
+</Related>

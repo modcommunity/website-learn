@@ -1,0 +1,101 @@
+---
+title: "gs-leaderboard"
+description: "排行榜（对每位玩家一个数值的排序，由字符串键限定范围），外加玩家统计、排名积分、存储接口和面向 TMC backbone 的批量上报器。"
+navTitle: "gs-leaderboard"
+order: 390
+keywords:
+  - "leaderboard"
+  - "board"
+  - "ranking"
+  - "rank"
+  - "top"
+  - "scores"
+  - "points"
+  - "statistics"
+source:
+  - dev02:godot/gs-leaderboard/README.md
+  - dev02:godot/gs-leaderboard/CLAUDE.md
+  - dev02:godot/gs-leaderboard/docs/backbone.md
+---
+
+榜单是**对每位玩家一个数值的排序，由字符串键限定范围**，因此“surf_beginner 主赛道普通风格的最快时间”“本周击杀最多”和“竞技场最高分”是同一件事的三种配置。
+
+需要 `gs-core`。`gs-auth` 可选，且从不导入。
+
+```gdscript
+var boards := GSLeaderboardManager.new()
+boards.store = GSLeaderboardStoreMemory.new()
+add_child(boards)
+
+var fastest := GSLeaderboardDef.make(&"fastest", GSLeaderboardDef.Kind.TIME)
+fastest.display_name = "Fastest time"
+fastest.publish = true                # opt in to the site leaderboard
+boards.define(fastest)
+
+# one definition, one board per (map, track, style)
+await boards.submit(&"fastest",
+    {"map": "surf_beginner", "track": "0", "style": "normal"},
+    player_id, player_name, run.time())
+
+var page := await boards.page(&"fastest", {"map": "surf_beginner", ...})
+```
+
+四种排序（`TIME`、`SCORE`、`POINTS`、`PENALTY`），渲染能区分时间和分数。**内存存储在写入时物化名次**，因为“我是第一吗”被问的频率远高于写入；SQL 存储在读取时计算（并列者共享名次），因为存储名次意味着每次提交都要为榜上每个玩家写一次。
+
+## 统计
+
+```gdscript
+var session := GSStatSet.new()
+session.add(&"jumps", stats.jumps)
+session.add(&"distance", metres)
+session.set_best(&"top_speed", stats.max_speed)
+
+await boards.add_stats(player_id, session)
+await boards.publish_stat(&"most_jumps", {}, player_id, player_name, &"jumps")
+```
+
+任何计数器都可以成为榜单。榜单和统计是不同的问题（一个排序的数值与许多累积的数值），因此另有 [`gs-stats`](/learn/godot/addons/gs-stats) 处理后者。
+
+## 游戏接入点
+
+<Params>
+  <Param name="GSLeaderboardStore 子类">
+    `put`、`page`、`entry_for`、`count_on`、`remove`、`add_stats`、`stats_for`。自带两种实现：`GSLeaderboardStoreMemory`，以及通过 `gs-sql` 驱动把榜单和统计存进真实表的 `GSLeaderboardStoreSql`（以鸭子类型持有，所以 `gs-leaderboard` 不依赖 `gs-sql`）。每个 SQL 调用都会挂起，因此配合它要用 `submit_async`、`page_async`、`entry_for_async`；普通形式会拒绝它。两者可互换，上层无需改动。**排序由管理器完成，存储不必排序。**
+  </Param>
+  <Param name="GSLeaderboardDef">
+    类型、显示名、作用域键、数值格式，以及 `publish`（加入网站排行榜的开关）。
+  </Param>
+  <Param name="GSLeaderboardReporter">
+    批量向 backbone 提交，在故障期间保留队列，并设有上限，使 backbone 宕机一天也不会耗尽服务器。`boards.reporter.client` 接收 `gs-auth` 的 `GSBackboneClient`。
+  </Param>
+  <Param name="信号">
+    `entry_accepted`, `entry_refused`, `stats_changed`.
+  </Param>
+</Params>
+
+## 向网站上报
+
+```gdscript
+boards.report_to_backbone = true
+boards.reporter.client = backbone_client
+```
+
+需要服务器或应用级集成上的 `LEADERBOARD_WRITE` 权限范围。不按事件发送：条目入队后批量发送。
+
+<Callout type="info" title="刻意匿名化">
+能断言“这个玩家就是那个会员”的服务器，可以把任何人的名字放在任何人的分数上，因此关联必须由*玩家*证明，这正是 [`gs-auth`](/learn/godot/addons/gs-auth) 中设备码和票据流程的用途。
+</Callout>
+
+<Callout type="warning" title="`to_dictionary()` 不得交出自己的字典">
+GDScript 中 `Dictionary` 是引用，而 `GSLeaderboardDef.scoped()` 正是经由字典往返，于是每个限定范围的榜单和它的模板是**同一个对象**，服务器上所有榜单最终都是最后一次请求的范围。同样的别名问题随后在另外三处被发现。
+</Callout>
+
+<Callout type="warning" title="作用域键按文本排序">
+`scope_key()` 按顺序用作用域的键构造榜单地址。`Array.sort()` 按 StringName 的驻留位置而非文本排序，同一作用域在不同进程中可能指向不同榜单（存储行、网站地址）。现在按文本排序，`StringName` 键或 `String` / `StringName` 混合键给出同一榜单。
+</Callout>
+
+<Related>
+- [`gs-stats`](/learn/godot/addons/gs-stats)
+- [`gs-timer`](/learn/godot/addons/gs-timer)
+- [集成 API](/learn/api/integration/leaderboards)
+</Related>

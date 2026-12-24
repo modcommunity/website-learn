@@ -1,0 +1,117 @@
+---
+title: "库"
+description: "订阅、安装和下载快照——应用保持同步的内容，以及它刻意从不发送的内容。"
+order: 30
+source:
+  - src/types/app-api/contract.ts
+  - src/app/api/app/v1
+---
+
+## 订阅
+
+<Endpoint method="GET" path="/api/app/v1/subscriptions" auth="Token">
+以增量或完整列表的形式返回库。限制为每分钟 120 次。
+</Endpoint>
+
+查询参数：`since`（你上次收到的 `revision`）和 `limit`（1 到 200，默认 200）。响应为 `{ items, removed, revision, full }`。`removed` 列出需要删除的订阅 id。每一项包含 `kind`、`itemId`、`name`、`description`、`image`、`webUrl`、`app`，开关 `autoUpdate`、`notifyUpdates` 和 `paused`，`viaCollectionId`（由合集创建时设置）、`installable`，以及包含最新发布版本的 `version` 和 `file`（`url`、`size`、`sha256`、`name`）的 `release`。
+
+可以订阅三种类型，这个封闭列表很关键：`asset`、`mod`、`collection`。服务器不是可安装的东西；文章也不是设备会保存副本的东西。
+
+### 用修订水位线同步
+
+响应带有单调递增的 **revision**，应用在下一次轮询时将其发回。服务器返回自那以后发生的所有变化。
+
+这使设备可以每分钟轮询而无需传输整个库，也使在**浏览器**中创建的订阅在一次轮询内出现在桌面端。
+
+响应也可以声明自己是**完整**列表而非增量，这告诉应用可以丢弃它持有但不在列表中的任何内容。
+
+<Callout type="info" title="订阅可能指向没有可安装内容的项目">
+订阅解析到的文件**可为空**，因为订阅的寿命长于它所针对的发布版本：某项唯一的发布版本后来被隐藏后，订阅仍然有效，应用必须将其显示为“暂无可安装内容”，而不是在解析整个列表时失败。
+</Callout>
+
+<Endpoint method="POST" path="/api/app/v1/subscriptions" auth="Token">
+订阅或取消订阅。限制为每分钟 60 次，持久型。
+</Endpoint>
+
+```json
+{ "kind": "mod", "itemId": 123, "subscribed": true }
+```
+
+`subscribed` 可选，省略时切换状态。响应为 `{ subscribed, propagated, skipped }`：对于合集，`propagated` 是它创建的（取消订阅时为删除的）条目订阅数，`skipped` 是无法处理的数量。无法订阅的项目返回 `400 not_installable`，附带应用可直接显示的消息；不存在或已隐藏的项目返回 `404 not_found`。
+
+<Endpoint method="POST" path="/api/app/v1/subscriptions/prefs" auth="Token">
+单个订阅的偏好设置。限制为每分钟 60 次，持久型。
+</Endpoint>
+
+发送 `kind`、`itemId` 以及布尔值 `autoUpdate`、`notifyUpdates`、`paused` 中的任意几个；响应为 `{ "ok": true }`。为未订阅的项目设置偏好返回 `404 not_found`。
+
+订阅合集会代你创建条目订阅；这些订阅记得是哪个合集创建的，因此清理是正确的。项目可以通过 `subDisabled` 完全退出一键安装——参见[订阅](/learn/account/subscriptions)。
+
+## 安装
+
+<Endpoint method="GET" path="/api/app/v1/installs" auth="Token">
+此账户各台机器上的沙盒，形如 `{ installs: [...] }`。可选查询参数 `appId` 将其限定为一个游戏。限制为每分钟 120 次。
+</Endpoint>
+
+<Endpoint method="POST" path="/api/app/v1/installs" auth="Token">
+创建沙盒。返回 `201` 和安装信息。限制为每 5 分钟 20 次，持久型。
+</Endpoint>
+
+对同一路径的 `PATCH` 更新某个沙盒（每分钟 60 次，持久型），`DELETE` 删除它（每 5 分钟 30 次，持久型）并返回 `{ "deleted": true }`。`POST` 的请求体接受 `appId`、`name`（1 到 64 个字符），以及可选的 `description`、`gameVersion`、`loader`、`isDefault`、`strategy`、`environment` 和由 `args`、`env`、`options` 组成的 `launch` 块。`PATCH` 和 `DELETE` 通过请求体中的 `id` 标识沙盒；`PATCH` 还可以用 `null` 清除 `description`、`gameVersion` 和 `loader`，并接受 `playedSeconds`（最多一天）累加到安装的游玩时长。官方应用无法管理的游戏返回 `400 app_unsupported`，单个游戏超过 50 个安装返回 `400 too_many`，不属于你或不存在的安装返回 `404 not_found`。
+
+<Endpoint method="POST" path="/api/app/v1/installs/items" auth="Token">
+向安装中添加项目。
+</Endpoint>
+
+请求体为 `installId`、`kind`（`asset`、`mod` 或 `collection`）、`itemId`，以及可选的 `enabled` 和 `order`。对同一路径的 `PATCH` 修改 `enabled` 或 `order`（每分钟 240 次），`DELETE` 移除项目（每分钟 120 次）；`POST` 为每分钟 120 次，均为持久型。每个请求都返回更新后的完整安装。项目或安装不存在返回 `404 not_found`，一个安装最多包含 1,000 个项目（`400 too_many`）。
+
+一个安装包括一个游戏、一组已部署的项目和启动选项。
+
+### 部署策略
+
+应用如何把沙盒中的文件提供给游戏：
+
+| 策略 | |
+| --- | --- |
+| `direct` | 复制到游戏文件夹，并备份被替换掉的内容 |
+| `hardlink`、`symlink` | 使游戏文件夹由指针组成 |
+| `usvfs` | 运行时 API 挂钩——已声明，尚未实现 |
+
+服务器接受 `direct`、`hardlink`、`symlink` 和 `usvfs`，默认为 `hardlink`；无法识别的值**对应用并非致命**——应用会回退到自己的默认值。这使新策略可以先在应用中发布，再在此处发布。
+
+### 环境
+
+`client`、`server` 或 `shared`（默认 `client`）。它并非装饰：它决定为沙盒提供哪些模组，以及显示游戏自身的哪些选项。专用服务器和玩家的游戏是以不同方式排列的相同文件，无法区分两者的管理器会把每个列表的两部分都提供给所有人。
+
+`shared` 两者都接受，这正是模组的 `ALL` 环境的含义。
+
+### 启动选项
+
+每个字段都是可选的，并且都有“保持原样”的含义。它们是 `graphics`（`default`、`low`、`medium`、`high`、`ultra`）、`windowMode`（`default`、`windowed`、`borderless`、`fullscreen`）、`width`、`height`、`monitor`、`fpsLimit`（0 表示不限）、`vsync`、`memoryMb`、`hideOnLaunch` 和 `confirmUpdates`，每项都做范围检查，此外还有 `launch.args`（最多 64 个）和 `launch.env`。绝大多数安装什么都不覆盖，一个默默把 1920×1080 强加给从未提出要求的人的启动器，比完全没有设置的启动器更糟。
+
+每个键对某个游戏**意味着**什么，由该游戏的启动插件决定，而不是由本 API 决定。
+
+## 下载
+
+<Endpoint method="GET" path="/api/app/v1/downloads" auth="Token">
+该用户各设备正在下载的内容，形如 `{ devices: [...] }`，最近上报的排在最前，最多 25 个。每个设备包含 `deviceName`、`isThisDevice`，计数 `active`、`queued`、`paused`、`failed` 和 `finished`，`speedBps`、`remainingBytes`，最多 25 个 `items`（`id`、`label`、`status`、`done`、`total`、`speedBps`）和 `updatedAt`。限制为每分钟 120 次。
+</Endpoint>
+
+<Endpoint method="POST" path="/api/app/v1/downloads" auth="Token">
+应用上报其队列（返回 `{ "ok": true }`）。限制为每 5 分钟 600 次。
+</Endpoint>
+
+记录以令牌为键，因此两台机器就是两条记录，退出其中一台会删除它的记录。未绑定设备的会话返回 `400 no_device`，已退出登录的设备返回 `401 no_device`。对同一路径的 `DELETE` 清除账户的记录（`{ "cleared": true }`，每 5 分钟 60 次）。
+
+有人在台式机上开始下载一个 40 GB 的模组包，之后想从手机上知道是否已经完成。没有其他办法回答这个问题：只有应用知道，而且从运行它的机器之外无法访问它。所以由它上报，这里保存它最后一次说的内容。
+
+<Callout type="warning" title="这是用于显示的快照，而不是队列">
+它从不驱动下载。队列存在于设备上，一切以它为准；这里的数据每次上报都会被覆盖，丢失也无妨。
+</Callout>
+
+请注意下载记录**不**包含什么：没有 URL，没有文件系统路径，除了用户自己给机器起的标签外没有任何设备标识。路径会把某人的用户名和磁盘布局写进记录里。
+
+<Related>
+- [订阅与应用](/learn/account/subscriptions)
+- [合集](/learn/content/collections)
+</Related>

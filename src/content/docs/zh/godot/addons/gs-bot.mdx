@@ -1,0 +1,101 @@
+---
+title: "gs-bot"
+description: "像真人一样玩的玩家机器人 — 一个只能看到玩家所能看到之物、反应迟缓且起初打不准的大脑，四个由可单独覆盖的 bot_* 设置组成的难度预设，一个名字池，以及填补空位的名单管理。"
+navTitle: "gs-bot"
+order: 345
+badge: new
+keywords:
+  - "bot"
+  - "bots"
+  - "ai"
+  - "difficulty"
+  - "bot_difficulty"
+  - "aim"
+  - "roster"
+  - "hide and seek"
+source:
+  - dev02:godot/gs-bot/README.md
+  - dev02:godot/gs-bot/CLAUDE.md
+---
+
+**它是什么。** `gs-bot` 创建由计算机控制的**玩家**。每个 tick，大脑决定真人会按什么 — 看向哪里、如何移动、是否射击、下蹲、跳跃或投掷 — 你的游戏把它变成客户端发送的同样的移动和武器指令。机器人走你的移动代码、通过你的武器射击，所以做不了任何玩家做不到的事。
+
+**何时使用。** 只有两个人时游戏不该显得空荡，或你想要练习对手。对于*不是*玩家的生物（僵尸、野生动物、尸潮），请改用 [gs-npc](/learn/godot/addons/gs-npc) 和 [gs-npc-ai](/learn/godot/addons/gs-npc-ai)。
+
+只需要 `gs-core`，别无其他。
+
+## 最小示例
+
+你用 callable 描述世界，为每个机器人创建一个大脑，每个 tick 询问它会按什么。
+
+```gdscript
+var world := GSBotWorld.new()
+world.contacts_fn = func() -> Array: return my_players_as_contacts()   # Array of GSBotContact
+world.line_of_sight_fn = func(a: Vector3, b: Vector3) -> bool: return trace.line_of_sight(a, b)
+world.waypoints_fn = func() -> PackedVector3Array: return spawn_points
+
+var brain := GSBotBrain.new(bot_id, GSBotSettings.of(game))
+
+# Each tick:
+var intent := brain.think(me_as_contact, world, now)
+intent.write_move(move_command)     # yaw, pitch, move, crouch, jump
+intent.write_fire(fire_command)     # yaw, pitch, attack
+
+world.emit_sound(shooter_position, 1.0, shooter_id, now)   # on every gunshot, so bots hear it
+brain.hurt(attacker_eye_position, now)                      # when a bot is hit
+```
+
+`write_move` 和 `write_fire` 从你自己指令的常量中读取按键位，因此 [gs-player-controller](/learn/godot/addons/gs-player-controller) 的 `GSFpsCommand` 和 [gs-weapon](/learn/godot/addons/gs-weapon) 的 `GSWeaponCommand` 可直接使用。没有 `route_fn` 时机器人走直线，没有 `projectile_speed_fn` 时它把所有武器当作即时命中来瞄准；如果地图的路点之间有墙，或武器发射火箭，请提供它们。
+
+## 机器人知道什么、做什么
+
+大脑只能看到视锥内且视线可及的东西，并能听到听觉范围内的枪声。它经过延迟才反应，最初几枪偏差几度，随战斗进行而变准，视角以有限速度转动。它保持偏好距离、横向移动、远距离点射、重伤时后撤、对目标躲进的拐角预瞄并再次探头、向刚找到掩体的人投手雷，并游荡到最后知道有敌人的地方。
+
+## 难度是预设，每个数字都是 cvar
+
+机器人做得多好，由约三十个数字组成的配置决定。`bot_difficulty` 从四个预设中选一个 — `easy`、`medium`（默认）、`hard`、`nightmare` — 每个数字都有自己的 cvar（`bot_reaction`、`bot_fov`、`bot_aim_error`、`bot_turn_rate`、`bot_grenades` 等）。服务器所有者选一个预设，再修改任意单项设置。你设置的项在切换预设时保留，`bot_settings` 列出所有值并标出你设置的项，`bot_settings_reset` 恢复预设值。
+
+Hard 旨在像优秀的真人一样玩。Nightmare 强于真人，但反应时间从不为零，瞄准也从不完全精确。`bot_through_walls` 用于测试，所有预设中都关闭。
+
+```gdscript
+GSBotSettings.of(game).bind_cvars(add_cvar, GSConVar.FLAG_NOTIFY, add_command)   # on a gs-server module
+GSBotSettings.of(game).bind_console(local_console)                                 # solo, on gs-console's GSConsoleLocal
+```
+
+## 名称与机器人数量
+
+名字池让计分板永远不会出现“Bot 2”。`GSBotRoster` 增删机器人以达到目标数量；[gs-server](/learn/godot/addons/gs-server) 的 `GSBotQuota` 根据在场真人决定应有多少。
+
+```gdscript
+var roster := GSBotRoster.new()
+roster.keep(quota.wanted(humans, max_players), bot_ids,
+    func(name: String) -> int: return add_bot(name),
+    func(id: int) -> void: remove_bot(id),
+    names_in_use)
+```
+
+## 只用瞄准，或捉迷藏
+
+已经自行决定机器人行为的游戏可以只用 `GSBotAim`，机器人仍会按预设转向、失误和反应。对于机器人躲藏与搜寻而非战斗的游戏，`GSBotNav` 根据地图碰撞体烘焙导航网格，`GSBotHiding` 按地图有多少条视线能到达来给藏身点评分，`GSBotSearch` 是搜寻者的记忆：先查可能的地点，看过就划掉，靠近声音的地点重新列入。game-hide-n-seek 的 `game/hs_bots.gd` 是完整示例。
+
+大到无法在一个 tick 内烘焙（需数秒而非数毫秒）的地图使用 `GSBotNav.bake_in_background`，它在工作线程上烘焙；`is_baking()` 表示是否仍在运行。它放弃了 `bake` 的确定性，所以比较网格的测试应使用 `bake`。
+
+## 滑坡（surf）
+
+机器人能在 surf 坡道上滑行。坡道仅从地图学习：在真实移动代码上做离线搜索找出滑行路线，保存为缓存，运行时机器人照最近缓存状态的做法行动，同时用同一套运动器检查接下来一秒半。`GSBotSurfCourse` 描述一条路线（起点、目标和坑），`GSBotSurfPlanner.build` 在工具中运行而绝不在地图加载时运行，`GSBotSurfPilot` 是运行时策略，`GSBotSurfRide` 把驾驶员的各段写入大脑的意图，而大脑保留视角和扳机，所以机器人能在坡道上战斗。模拟器采用鸭子类型，因此 gs-bot 仍不指名其他插件；[gs-player-controller](/learn/godot/addons/gs-player-controller) 的 `GSFpsSimulator` 适用。
+
+`GSBotNav` 不把 surf 坡道放进网格（比坡度上限更陡的面不是地面），因此 surf 地图会烘焙成若干孤岛。`add_ride(from, to, id)` 是两个岛之间的单向连接，`route` 返回每个拐角处开始的滑行，工具用 `islands()`、`island_at()` 和 `on_island()` 构建边。设置 `GSBotWorld.route_detail_fn` 让大脑看到这些路线。缓存的新旧取决于规划时所用的移动与碰撞：任一变化后需重新规划。
+
+## 测试
+
+插件仓库有一个无头自测 `examples/bot_selftest.tscn`，与其他测试套件一样在 `--import` 之后运行（[安装](/learn/godot/installing#那套两步检查)）。它针对一个脚本化对手测量每个预设的反应时间、首发瞄准误差、稳定后瞄准、转向速度和击杀死亡比。
+
+## 浸泡测试
+
+`GSBotSoak` 无头运行游戏机器人 N 个模拟分钟，并按卡住、掉出地图和无法到达的移动者、击杀数、tick 开销和内存增长来评判。在参考游戏中是 `./game.sh soak`；见[机器人浸泡测试](/learn/godot/soak-testing)。
+
+<Related>
+- [参考游戏](/learn/godot/games) — 九个游戏用这些机器人填补空位
+- [gs-npc-ai](/learn/godot/addons/gs-npc-ai) — 非玩家生物的决策
+- [gs-console](/learn/godot/addons/gs-console) — 输入 `bot_*` cvar 的地方
+</Related>

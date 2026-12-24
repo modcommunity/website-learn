@@ -1,0 +1,97 @@
+---
+title: "gs-stats"
+description: "游戏声明一次的玩家统计（计数器、度量值、最高值和最低值），以合并后的增量形式，通过应用或服务器集成上报给 TMC 后端。"
+navTitle: "gs-stats"
+order: 400
+keywords:
+  - "statistics"
+  - "stats"
+  - "counters"
+  - "kills"
+  - "deaths"
+  - "telemetry"
+  - "deltas"
+  - "merge"
+source:
+  - dev02:godot/gs-stats/README.md
+  - dev02:godot/gs-stats/CLAUDE.md
+  - dev02:godot/gs-stats/docs/design.md
+---
+
+排行榜是每个玩家一个数字，按顺序排列。游戏统计的大部分内容并非如此：击杀、死亡、跳跃、米数、游玩秒数、最高速度、等级。这些是每个玩家的许多累积数字。
+
+需要 `gs-core`。`gs-auth` 可选，且从不被导入。
+
+**各方唯一需要达成一致的是新读数如何与旧读数合并。** 因此统计项声明一个*类型*（相加、替换、保留较大、保留较小），这一规则在负责计数的游戏、负责合并的上报器和负责存储的网站上一致地应用。
+
+```gdscript
+var schema := GSStatsSchema.new()
+schema.define(&"kills").publish = true
+schema.define(&"top_speed", GSStatsDef.Kind.BEST, "Top speed").publish = true
+schema.define(&"level", GSStatsDef.Kind.GAUGE)          # kept, never reported
+
+var tracker := GSStatsTracker.new()
+tracker.schema = schema
+tracker.report_to_backbone = true
+tracker.reporter.client = backbone      # gs-auth's GSBackboneClient
+add_child(tracker)
+
+tracker.begin(player_key, display_name) # the SCOPED key, never the account id
+tracker.record(player_key, &"kills")
+tracker.record(player_key, &"top_speed", 41.2)
+tracker.end(player_key)
+```
+
+每 30 秒（以及关闭时再一次），跟踪器发送每个玩家自上次上报以来的增量。**网络上传输的是增量**，这样两台服务器可以上报同一个玩家而不会互相覆盖。
+
+## 另一套接口
+
+玩家自己的客户端用玩家令牌提交自己的数据，附近没有任何集成凭据：
+
+```gdscript
+var mine := GSStatsClient.new()
+mine.schema = schema
+mine.client = auth_client        # gs-auth's GSAuthClient
+add_child(mine)
+
+mine.record(&"launches")
+var held := await mine.fetch_mine()
+```
+
+两者写入**同一批行**，因为客户端以应用自身范围的成员键提交。凡是涉及竞技的内容都放在服务器上；这套接口是用来记日记的。
+
+## 游戏在哪里接入
+
+<Params>
+  <Param name="GSStatsSchema / GSStatsDef">
+    每个统计项声明一次：id、`Kind`（`COUNTER`、`GAUGE`、`BEST`、`LOWEST`）、显示名称和 `publish`。关闭 `publish` 的统计项只保存在本地，从不上报。
+  </Param>
+  <Param name="GSStatsTracker">
+    服务器端接口。`begin`、`record`、`end`，以及指向 `GSBackboneClient` 的上报器。
+  </Param>
+  <Param name="GSStatsClient">
+    玩家端接口，位于 `GSAuthClient`。
+  </Param>
+  <Param name="GSStatsValues">
+    累积的数据集，以及 `GSStatsDef.merge` 定义的合并方式。
+  </Param>
+  <Param name="信号">
+    `recorded`, `refused`, `reported`.
+  </Param>
+</Params>
+
+即将退出的服务器还有尚未发送的增量。基于 [gs-game](/learn/godot/addons/gs-game) 的游戏会在服务器正常退出时发送它们；直接杀掉进程则会跳过。自行放置 `GSStatsBoards` 的宿主在退出前要对它 `await drain()`。
+
+<Callout type="warning" title="拒绝用账户 ID 作为玩家键">
+在离开服务器之前就拒绝。键必须是按范围派生的形式，见 [`gs-user`](/learn/godot/addons/gs-user#身份问题及其解决办法)。
+</Callout>
+
+<Callout type="info" title="合并规则是有意重复的">
+插件中的 `GSStatsDef.merge` 与网站自身的合并是有意相同的函数：只存在于游戏中的规则，网站无法应用到批量数据上，而两者的任何分歧都会在没有任何报错的情况下得出错误数字。两端都对它做直接测试。
+</Callout>
+
+<Related>
+- [`gs-leaderboard`](/learn/godot/addons/gs-leaderboard)：统计是事实，排行榜是它的一种视图
+- [统计目录 JSON](/learn/godot/stats-deployment)：把发布的统计项保存在仓库中并导入网站
+- [集成 API](/learn/api/integration/stats)
+</Related>

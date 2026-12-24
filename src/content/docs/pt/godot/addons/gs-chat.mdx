@@ -1,0 +1,128 @@
+---
+title: "gs-chat"
+description: "Chat de texto com autoridade do servidor: canais com regra de público, sanitização que resiste a marcação e caracteres invisíveis, limites de taxa e repetição, prefixos de comando, histórico e backlog para quem entra."
+navTitle: "gs-chat"
+order: 190
+badge: new
+keywords:
+  - "chat"
+  - "text chat"
+  - "channels"
+  - "team chat"
+  - "whisper"
+  - "proximity"
+  - "sanitisation"
+  - "rate limit"
+  - "scrollback"
+  - "commands"
+source:
+  - dev02:godot/gs-chat/README.md
+---
+
+`gs-chat` decide quem ouve uma linha, o que ela pode conter e que nome aparece ao lado. Não traz janela nem transporte: um `send_fn` recebe um dicionário e uma lista de peers, e seu jogo desenha o resultado.
+
+Requer `gs-core`. [gs-moderation](/learn/godot/addons/gs-moderation) é opcional: se presente, suas mordaças valem aqui sem fiação, porque o roteador pergunta ao que estiver registado como `gs_mute_source` e nenhum addon nomeia o outro.
+
+## Por que o servidor decide os quatro
+
+O chat é o único subsistema em que um jogador põe texto arbitrário na frente de todos, e as mesmas quatro coisas dão errado:
+
+- **Marcação.** Um cliente desenhando o chat num `RichTextLabel` com BBCode deixa qualquer um pôr cor, imagem ou link na janela de todos.
+- **Texto invisível.** Caracteres de largura zero e overrides de direção geram mensagem vazia ou que se lê como outra coisa.
+- **Atribuição.** Um cliente que envia linha pré-formatada decidiu nome e prefixo na única máquina que não pode, e personifica o servidor digitando o prefixo dele.
+- **O público.** Chat de equipa que chega ao outra equipa é um bug que se lança uma vez.
+
+## Uso
+
+```gdscript
+# Server: accept a line and let the router decide who gets it.
+var res := router.submit(peer, &"all", text_they_typed)
+if not res.ok:
+    link.rpc_id(peer, "chat_notice", res.error.message)
+```
+
+<Details title="Exemplo: ligando as duas pontas">
+
+No servidor:
+
+```gdscript
+var router := GSChatRouter.new()
+
+router.peers_fn = func() -> PackedInt32Array: return server.peer_ids()
+router.name_fn  = func(peer: int) -> String: return server.session_of(peer).name
+router.key_fn   = func(peer: int) -> String: return server.session_of(peer).uid
+router.team_fn  = func(peer: int) -> StringName: return game.team_of(peer)
+router.send_fn  = func(wire: Dictionary, to: PackedInt32Array) -> void:
+    for peer in to:
+        link.rpc_id(peer, "chat_line", wire)
+
+add_child(router)
+```
+
+No cliente:
+
+```gdscript
+var chat := GSChatClient.new()
+chat.channels = [GSChatChannel.everyone(), GSChatChannel.team()]
+chat.send_fn = func(text: String, channel: StringName) -> void:
+    link.rpc_id(1, "chat_say", String(channel), text)
+chat.message_received.connect(func(m: GSChatMessage, _c: StringName) -> void:
+    log_label.append_text(GSChatFormat.line(m, chat.channel(m.channel)) + "\n"))
+add_child(chat)
+```
+
+Isso é um chat funcionando: todos, equipa, sussurros, `/me`, limites de taxa e repetição, escape, histórico e backlog para o próximo a entrar.
+
+</Details>
+
+## Canais são uma regra de público
+
+`EVERYONE`, `TEAM`, `RADIUS` (proximidade), `DIRECT` (sussurros) e `MEMBERS` (clã, mortos, admins; o host responde `membership_fn`).
+
+```gdscript
+var proximity := GSChatChannel.make(&"near", "Nearby", GSChatChannel.Scope.RADIUS)
+proximity.radius = 20.0
+router.add_channel(proximity)
+```
+
+Um canal por raio também pode perguntar ao host se um ouvinte no raio realmente ouve: `router.can_hear_fn(listener, speaker, listener_at, speaker_at)` é consultado após o teste de distância, então o roteador segue sem saber de paredes e o nível decide. Sem definir, o raio é a resposta toda.
+
+**Chat de grupo é um canal de membros agrupado**, não um simples. `membership_fn` nunca sabe quem fala, então um canal de grupo sobre ele alcança todo membro de grupo no servidor. Um canal agrupado é um id com uma conversa por grupo, e a linha só chega ao grupo do *remetente*:
+
+```gdscript
+router.add_channel(GSChatChannel.group(&"party", "Party"))
+router.group_fn = func(peer: int, _channel: StringName) -> StringName:
+    return StringName(parties.party_of(uid_of(peer)))   # "" for nobody's party
+```
+
+Quem não está em grupo só alcança a si mesmo, e um canal agrupado sem `group_fn` não alcança ninguém.
+
+A associação é perguntada, nunca guardada: em que equipa um peer está é um facto do seu jogo que muda a cada round, e uma segunda cópia é a que envelhece.
+
+## Comandos
+
+Uma linha começando com `!` ou `/` não é transmitida. Chega como sinal, e a que ninguém reclama é descartada salvo se `GSChatRules.broadcast_unknown_commands` estiver ligado:
+
+```gdscript
+router.command_entered.connect(func(peer, command, args, raw):
+    if command == "rtv":
+        router.claim_command()
+        vote.rock_the_vote(peer))
+```
+
+É assim que o jogo entrega `!rtv` ao [gs-vote](/learn/godot/addons/gs-vote) sem um addon saber do outro. Os comandos do próprio [gs-server](/learn/godot/addons/gs-server) não passam aqui: o gestor de chat dele converte a linha prefixada em comando de console antes de chegar a este roteador, então um jogo com os dois também engancha o evento `player_command` do gs-server.
+
+## Silenciar alguém só para si
+
+`GSChatSelfMute` é a lista de bloqueio do próprio jogador, escrita como `sm` no console ou `!sm` / `/sm` no chat: `sm` lista quem está, numerado; `sm 2`, `sm ada` ou `sm #14` (um userid) alterna um. É uma preferência e nunca vai pela rede: a caixa de chat consome a linha antes de enviar, o silenciado não percebe e o servidor não guarda lista para vazar. É a diferença para a mordaça do moderador, que é do servidor e vale para todos.
+
+`GSChatClient` descarta as linhas say, action e whisper de um silenciado antes do histórico, backlog incluso; avisos de entrada e saída ficam. A voz também é silenciada: a lista se liga ao gestor que o [gs-voice](/learn/godot/addons/gs-voice) publica como `gs_voice_client` (ou a qualquer coisa passada a `attach_voice()` com `set_local_mute(peer, muted)`), então nenhum carrega o outro.
+
+Há uma lista por processo, no registo como `gs_self_mute` (`GSChatSelfMute.shared()`), guardada em `user://gs_self_mute.json` para um jogo para o qual o shell troque achar a mesma. É indexada pela `key` do jogador no placar do servidor, que sobrevive a reconexão ao contrário do userid da sessão, e cai no nome se o servidor não tiver. Uma chave de remetente só acha uma linha do roster quando o nome confere, para um jogo cuja chave de chat é o próprio número do jogador não ser decidido pela linha de outro.
+
+<Related>
+- [gs-moderation](/learn/godot/addons/gs-moderation): mordaças e a quem se aplicam
+- [gs-voice](/learn/godot/addons/gs-voice): a mesma pergunta de público, falada
+- [gs-server](/learn/godot/addons/gs-server) · [gs-vote](/learn/godot/addons/gs-vote)
+- [gs-team](/learn/godot/addons/gs-team): de onde vem a resposta de um canal de equipa
+</Related>

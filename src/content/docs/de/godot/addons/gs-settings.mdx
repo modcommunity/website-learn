@@ -1,0 +1,105 @@
+---
+title: gs-settings
+description: "Einstellungen als begrenztes Dokument: deklarierte Einträge mit Typen und Wertebereichen, drei Geltungsbereiche, darunter die wenigen, die ein Server begrenzen, aber nie lesen darf, atomare entprellte Schreibvorgänge, Migrationen und unbekannte Schlüssel, die für ein Downgrade erhalten bleiben."
+navTitle: gs-settings
+order: 430
+badge: new
+keywords:
+  - "settings"
+  - "options"
+  - "preferences"
+  - "schema"
+  - "scopes"
+  - "fingerprint"
+  - "migration"
+  - "clamp"
+source:
+  - dev02:godot/gs-settings/README.md
+---
+
+`gs-settings` deklariert die Einstellungen eines Spiels einmal, mit Typen, Wertebereichen und Geltungsbereichen, und speichert sie über einen austauschbaren Speicher. Die Alternative, ein Dictionary aus allem, was jemand zufällig gespeichert hat, lässt sich weder auflisten noch prüfen, und ein vertippter Schlüssel ist nicht von einer Einstellung zu unterscheiden, die noch niemand gewählt hat.
+
+Benötigt `gs-core`.
+
+## Verwendung
+
+```gdscript
+schema.add(GSSettingsDef.number(&"master_volume", 0.8, 0.0, 1.0, &"audio"))
+schema.add(GSSettingsDef.integer(&"fov", 90, 70, 120, &"video")
+    .with_scope(GSSettingsDef.Scope.SERVER_CLAMPED))
+
+var settings := GSSettingsManager.new()
+settings.schema = my_schema
+settings.local_store = GSSettingsStoreFile.new()
+settings.app_namespace = &"my_game"
+settings.shared_namespace = &"tmc_account"      # optional
+add_child(settings)
+settings.setup()
+
+settings.get_float(&"master_volume")
+settings.set_value(&"master_volume", 0.4)       # saved, debounced, atomically
+```
+
+Ein Bildschirm listet das Schema auf, eine Konsole vervollständigt dagegen, ein Speicher prüft dagegen und eine Migration schreibt dagegen um, sodass eine neue Einstellung in allen vieren auftaucht, ohne vier Dateien zu bearbeiten.
+
+`to_config()` liefert eine `GSConfig`, deren Eigenschaften die Schlüssel des Schemas sind, und [gs-ui](/learn/godot/addons/gs-ui) erzeugt aus jeder `GSConfig` ein Panel. Der Einstellungsbildschirm ist also geschenkt, und nichts in diesem Addon nennt ein `Control`. `from_config` geht den umgekehrten Weg und leitet ein Schema aus einer `GSConfig` ab, die ein Projekt bereits hat.
+
+## Drei Geltungsbereiche
+
+| | |
+| --- | --- |
+| `DEVICE` | Auflösung, Audiogerät, Thread-Anzahl. **Nie** synchronisiert: Eine synchronisierte Auflösung geht jedes Mal kaputt, wenn ein Spieler den Rechner wechselt. |
+| `ACCOUNT` | Empfindlichkeit, Fadenkreuz, Untertitel, Sprache. Unter `shared_namespace` gespeichert, sodass zwei Spiele, die denselben Namen wählen, eine Empfindlichkeit teilen. |
+| `SERVER_CLAMPED` | Sichtfeld, View-Models, Third Person. Ein Server darf diese begrenzen. |
+
+**Die neueste Wahl einer Kontoeinstellung gewinnt, Schlüssel für Schlüssel.** Sowohl das eigene Dokument des Spiels als auch das gemeinsame enthalten jeden Kontoschlüssel, und jedes vermerkt, wann ein Wert zuletzt gewählt wurde (`stamps` neben `values`, `_stamps` neben den flachen Werten im gemeinsamen Dokument). Beim Laden wird der gemeinsame Wert übernommen, wenn sein Zeitstempel mindestens so neu ist, und beim Speichern wird zuerst das gemeinsame Dokument erneut gelesen und ebenso verfahren. Ein eine Stunde lang offenes Spiel schreibt so weder eine Empfindlichkeit zurück, die ein anderes Spiel geändert hat, noch zeigt es weiter die alte. „Das gemeinsame Dokument gewinnt immer“ würde die verlorene Änderung nur um ein Speichern verschieben, und „die lokale Kopie gewinnt“ hieße, dass eine Änderung ein Spiel, das einmal gespeichert hat, nie erreicht. Ein Zurücksetzen bekommt einen Zeitstempel wie jede andere Wahl. Dateien aus der Zeit vor den Zeitstempeln gelten als nie gewählt, sodass der gemeinsame Wert einmal gewinnt. Die Zeitstempel nutzen die Uhrzeit, sodass zwei Rechner mit abweichenden Uhren das unter sich ausmachen.
+
+## Ein Wert, den niemand gewählt hat, folgt seinem Standard
+
+Ein Dokument speichert jeden Wert, daher sieht ein Wert, der seinem Standard entspricht, wie eine Wahl aus. Das Dokument vermerkt deshalb den Standard, unter dem jeder Wert gespeichert wurde (ein Abschnitt `defaults` neben `values`): Ein Wert, der noch auf dem damaligen Standard steht, wandert einmal auf den neuen, wenn ein Build diesen ändert, und ein Wert, der vom vermerkten Standard abweicht, bleibt. Ein vor diesem Vermerk gespeichertes Dokument hat keine Standards, daher deklariert eine Einstellung, was sie früher war, mit `with_previous_defaults([...])` (`previous_defaults` auf der `GSSettingsDef`), und ein gespeicherter Wert, der einem davon entspricht, wandert einmal. Ein Spieler, der wirklich den alten Standard gewählt hat, verliert diese eine Wahl; das ist der Preis dafür, nicht alle anderen für immer auf dem alten Wert zu lassen. Entferne nie den Abschnitt `defaults`: Er ist weder eine Einstellung noch ein unbekannter Schlüssel und wird bei jedem Speichern neu geschrieben.
+
+## Ein Server darf begrenzen, aber nie lesen
+
+Das Sichtfeld zu begrenzen, ist eine legitime Wettkampfregel. Einen Client aufzufordern, seine Tastenbelegung, sein Audiogerät oder seine Bildschirmauflösung zu melden, ist ein **Fingerabdruck**: eine aus Einstellungen zusammengesetzte stabile Kennung, die ein neues Konto und jeden Bann eines Moderators überlebt. In diesem Addon gibt es überhaupt keine Leserichtung.
+
+Eine Begrenzung ist eine Grenze, kein Wert:
+
+```gdscript
+settings.apply_server_clamps({"fov": 90})
+settings.get_value(&"fov")      # 90 for a player who wanted 110
+settings.chosen_value(&"fov")   # 110, what the screen shows
+```
+
+Gespeichert wird die Wahl, nie die Obergrenze. Spiele, die das falsch machen, machen es in dieselbe Richtung falsch, und das Symptom ist eine Einstellung, die sich bei jedem Beitritt selbst zurückzusetzen scheint.
+
+## Schreibvorgänge
+
+Um einige hundert Millisekunden entprellt, sodass das Ziehen eines Reglers ein einziger Schreibvorgang ist, und atomar über eine temporäre Datei und ein Umbenennen geschrieben. Ein Spiel, das beim Beenden speichert, verliert die Einstellungen bei jedem Absturz, und gerade beim Herunterfahren ist ein Absturz am wahrscheinlichsten. Im Web ist `user://` ein IndexedDB-Spiegel, daher wird er bei jedem Schreibpfad geleert.
+
+## Kontosynchronisierung
+
+Wenn [gs-auth](/learn/godot/addons/gs-auth) einen angemeldeten Spieler hat, hält ein Manager, der in eine Datei speichert, auch eine Kopie auf dessen Konto, sodass die Wahl ihm auf einen anderen Rechner folgt. Es gibt nichts aufzurufen. Setze vor `setup()` `cloud_sync = false` auf dem Manager, um das abzuschalten.
+
+- Die Datei bleibt die Wahrheit. Änderungen werden einige Sekunden nach der letzten gesendet. Abgemeldet oder offline sind die Einstellungen nur lokal.
+- `ACCOUNT`-Einstellungen teilen sich alle Spiele, die der Spieler nutzt. `SERVER_CLAMPED`-Einstellungen werden pro Spiel gehalten, so wie der Spieler sie gewählt hat und nie so, wie ein Server sie begrenzt hat. `DEVICE`- und `private`-Einstellungen verlassen den Rechner nie.
+- Die neueste Wahl jeder Einstellung gewinnt.
+
+Ein anderes Addon kann über den Dienst `gs_account_sync` einen eigenen Abschnitt synchronisieren: `provide(section, read, adopt)`.
+
+<Callout type="info" title="Unbekannte Schlüssel bleiben erhalten, das ist der Downgrade-Weg">
+Ein Spieler, der einen neueren Build nutzt, eine dort hinzugekommene
+Einstellung ändert und zurückwechselt, würde sie sonst stillschweigend verlieren,
+und zwar jedes Mal wieder. Die unbekannte Hälfte wird neben der bekannten
+gespeichert und unverändert zurückgeschrieben.
+
+Eine von Hand bearbeitete Datei verliert eine Zeile, nicht alle: Ein Wert
+außerhalb des Bereichs wird korrigiert, ein unlesbarer Wert fällt auf den
+Standard zurück, und beides wird getrennt gemeldet, weil man einem Spieler damit
+Verschiedenes sagen muss.
+</Callout>
+
+<Related>
+- [gs-ui](/learn/godot/addons/gs-ui): zeichnet das Panel
+- [gs-console](/learn/godot/addons/gs-console): vervollständigt gegen das Schema
+- [Konventionen](/learn/godot/conventions#konfiguration-ist-geschichtet-überall-gleich): die Schichtungsregel
+</Related>

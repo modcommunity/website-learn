@@ -1,0 +1,165 @@
+---
+title: gs-matchmaking
+description: "誰が誰と対戦するか。キューごとの Glicko-2 レーティング、厳しい条件から始まり待つほど広がるプレイリスト、まるごと配置されるパーティー、均衡の取れた陣営、全員の順番を守る承認ステップ、そしてウェブサイトが計算するレーティングです。"
+navTitle: gs-matchmaking
+order: 196
+badge: new
+keywords:
+  - "matchmaking"
+  - "matchmaker"
+  - "queue"
+  - "playlist"
+  - "skill rating"
+  - "mmr"
+  - "elo"
+  - "glicko"
+  - "glicko-2"
+  - "ranked"
+  - "team balance"
+source:
+  - dev02:godot/gs-matchmaking/README.md
+  - dev02:godot/gs-matchmaking/CLAUDE.md
+  - dev02:godot/gs-matchmaking/docs/design.md
+  - dev02:godot/gs-matchmaking/docs/backbone-contract.md
+  - ../website-city/docs/api/integration-api.md
+---
+
+ウェブサイトの[マッチメイキング](/learn/parties/matchmaking)は、パーティーのために
+**サーバー**を探すものです。そこにプレイヤーのキューはなく、このアドオンのために
+レーティングのルートが追加されるまで、スキルレーティングもまったくありませんでした。
+つまり `gs-matchmaking` はプレイヤーキュー側のすべてです。誰が誰と、どのサーバーで
+対戦するか、そして結果が全員のレーティングをどう動かすかを扱います。
+
+`gs-core` が必要です。[gs-party](/learn/godot/addons/gs-party) は依存関係では
+ありません（パーティーは複数の ID を持つ 1 枚のチケットにすぎません）。gs-auth の
+バックボーンクライアントにはダックタイピングでアクセスします。
+
+```gdscript
+var fives := GSMmPlaylist.of(&"ranked5", 2, 5)     # two sides of five
+fives.max_party_size = 3                             # no full five-stacks against strangers
+
+var mm := GSMatchmaker.new()
+mm.playlists = [GSMmPlaylist.of(&"duel", 2, 1), fives]
+mm.allocator = my_servers                            # anything with allocate(match)
+add_child(mm)
+
+mm.enqueue("t-81", &"ranked5", PackedStringArray(["ada", "bo"]),
+        [{"eu": 31, "na": 110}, {"eu": 44}], party_id)
+mm.match_found.connect(func(m, deadline): show_accept_prompt(m, deadline))
+mm.match_ready.connect(func(m): send_everyone_to(m.allocation["address"]))
+```
+
+`GSMatchmaker` はソケットを持たないので、ロビーサーバーでもハブプロセスでも、
+クライアントの声を聞けるものなら何の中でも動きます。
+
+## レーティング：キューごとの Glicko-2
+
+数値 1 つでは、同じ数値の新規プレイヤーと 1000 戦のベテランが同じプレイヤーだと
+言うことになります。Glicko-2 は 3 つを保持します。**レーティング**、**偏差**
+（どれだけ確信があるか）、**ボラティリティ**です。偏差は試合のたびに縮み、
+離れていると再び広がるので、新規や復帰プレイヤーは速く、常連はゆっくり動きます。
+
+- **公開されたアルゴリズムを一段ずつ忠実に**実装し、Glickman の論文の計算例と
+  照合して、正確な値との差は 0.001 以内です（論文は丸めた中間値から計算した値を
+  掲載しています）。
+- **レーティングは 1 つのキューに属します。** 2 対 2 の腕前と 12 人の
+  フリーフォーオールの腕前は別の事実です。
+- **ランキングはレーティングから偏差 2 つ分を引いた値を表示します**
+  （`GSMmRating.conservative()`）。まぐれの 2 勝で首位に立たないようにするためです。
+- **チーム戦ではプレイヤーではなく相手をずらします。** 各プレイヤーは
+  `other_mean - (own_mean - player)` を相手として評価されます。同じ陣営の全員が
+  2 つの平均値が予測する期待値を見て、それぞれの偏差に応じて動きます。1000 の
+  チームにいる 2000 のプレイヤーは、予想どおりの敗北で約 6 ポイントを失い、
+  素朴な 20 ではありません。
+- **途中離脱者は敗北として扱います**（全面的に）。そうしなければ、負け試合を
+  抜けるのがノーリスクになります。試合の 4 分の 1 未満しかいなかったプレイヤーは
+  評価しません。
+
+## 待つほどキューの条件は広がる
+
+<Params>
+  <Param name="最も古いチケットから">
+    各パスは最も長く待っている人を中心に試合を組みます。誰も待ちぼうけにしない
+    唯一の順序です。その人のスキル幅（`skill_window`、`skill_window_growth`、
+    `skill_window_max`）と品質の下限（`min_quality`、`min_quality_decay`）は
+    緩和された値になります。
+  </Param>
+  <Param name="チケットごとの遅延">
+    候補は**自分自身の**遅延上限（`max_latency_ms`、`max_latency_cap_ms` まで
+    拡大）で判定されます。長い待ち時間は待っている側に条件の悪い試合を受け入れ
+    させるもので、新しく来た人に 80 ミリ秒の上乗せを押しつけるものではありません。
+  </Param>
+  <Param name="パーティーは分割しない">
+    パーティーは 1 枚のチケットです。リージョンへの遅延は最も悪いメンバーの値で、
+    マッチング用レーティングは平均から最強のプレイヤー側へ寄せます
+    （`party_skill_blend`、`premade_bonus`）。強いプレイヤーが引っ張るからです。
+  </Param>
+  <Param name="均衡の取れた陣営">
+    `GSMmBalance` は 2 陣営で 16 チケットまでならすべての分け方を試し、それを
+    超えると貪欲法と交換で組みます。常にパーティー単位で動かし、結果は決定論的です。
+  </Param>
+  <Param name="承認ステップ">
+    辞退や時間切れでクールダウンするのは原因となった人だけで
+    （`decline_cooldown_sec`）、そのチケットは破棄されます。残りのメンバーを
+    並び直させると分割になるので、パーティー全体が対象です。**ほかの全員は、
+    最初にキューに入った時刻のまま戻ります。** 空きサーバーのない試合は、誰も
+    クールダウンさせずに流れます。
+  </Param>
+</Params>
+
+## レーティングはウェブサイトが決める
+
+レーティングは他の人が誰と対戦させられるかを左右するので、TMC では**ゲーム
+サーバーではなくウェブサイトが計算します**。`GSMmBackbone` は
+[スキルレーティングのルート](/learn/api/integration/ratings)に*結果*（陣営、順位、
+参加率、離脱者）を送り、返ってきたレーティングを保存します。
+
+```gdscript
+var bb := GSMmBackbone.new()
+bb.client = backbone     # gs-auth's GSBackboneClient: get_integration / post_integration
+bb.store = mm.store
+await bb.define(mm.playlists, mm.config)               # POST rating/define, once at boot
+await bb.submit(&"ranked5", match_id, sides, placements)  # POST rating/submit, per match
+```
+
+gs-stats のマージ規則と同じく、アルゴリズムは意図的にサイト側にも複製されていて、
+両側が同じ 2 つの数値をテストしています。ルートがない場合（自前ホスティングの
+サーバーでは常に）、マッチメーカーは `user://matchmaking/ratings.json` に
+ローカルで評価します。
+
+<Callout type="warning" title="レーティングはストアから取り、クライアントからは受け取らない">
+`enqueue` が受け取るのはプレイヤー ID で、レーティングではありません。自分の
+レーティングを送れるクライアントは、どんな値でも送れてしまいます。同じ理由で、
+サイトに送るプレイヤー ID はスコープごとの仮名です。`backbone:…` の形の ID は
+サーバーを出る前に拒否されます。
+</Callout>
+
+<Callout type="warning" title="サイトが拒否する結果は失われるので、ここで拒否する">
+サイトが受け付けない本文は `400` で返り、`400` は再試行されません。試合はそのまま
+消えます。そのため `GSMmPlaylist.validate()` は、そのキューで試合が行われる前に
+サイトの ID 規則（`A-Za-z0-9._:-` の 1～64 文字で、先頭は英数字）を適用し、
+`submit` はサイトの制限（2～64 陣営、陣営ごとに順位 1 つ、同じプレイヤーの重複
+なし、最大 128 人）を確認して、理由を付けて失敗します。`define` はキューを 25 件
+ずつ送り、`refresh` はプレイヤーを 100 人ずつ読みます。1 つ多いだけでリクエスト
+全体が拒否されるためです。
+</Callout>
+
+<Callout type="info" title="サイトはあなたが設定したのと同じ規則で評価する">
+`define(playlists, config)` は各キューの τ、非活動期間、参加率の下限、離脱者を敗北にするかどうか（`tau`、`ratingPeriodDays`、`minParticipation`、`leaverTakesLoss`）を送り、サイトの範囲を外れる `GSMatchmakingConfig` は送信前に拒否します。そのためランクキューはオフラインでもオンラインでも同じ規則で評価されます。この変更より前のサイトは 4 つのキーを無視します。
+</Callout>
+
+サイトが知らないキューの結果（`404` の "No playlist"）は、そのキューだけを再宣言して結果をもう一度提出します。形式が理由でサイトに拒否された結果は**保持しません**。`flush` は警告を出して手放し、`refused` に数えて先へ進みます。1 件の不正な結果がキューの先頭に居座って後ろのすべてを止めないようにするためです。認証情報やルートがない場合は、これまでどおりフラッシュを止めてすべて保持します。
+
+<Callout type="info" title="まだないもの">
+進行中の試合への途中参加、長い待ち時間の後の人数不足の試合、ロール別キュー、
+そして必要に応じてサーバーを起動するオーケストレーターです。`allocator` は
+メソッド 1 つで、`GSMmAllocatorList` は小規模な構成向けの固定サーバー一覧です。
+</Callout>
+
+<Related>
+- [ウェブサイトのマッチメイキング](/learn/parties/matchmaking)
+- [統合 API：レーティング](/learn/api/integration/ratings)
+- [`gs-party`](/learn/godot/addons/gs-party)
+- [`gs-stats`](/learn/godot/addons/gs-stats)
+- [`gs-leaderboard`](/learn/godot/addons/gs-leaderboard)
+</Related>

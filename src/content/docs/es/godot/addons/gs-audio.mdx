@@ -1,0 +1,98 @@
+---
+title: "gs-audio"
+description: "Un sistema de audio para juegos que no incluye audio — un catálogo de ids a rutas, reproductores en pool con robo por prioridad, topes de simultaneidad y enfriamientos por id, descarte por distancia, buses con deslizador lineal, fundidos de música y ducking."
+navTitle: "gs-audio"
+order: 450
+badge: new
+keywords:
+  - "audio"
+  - "sound"
+  - "music"
+  - "mixer"
+  - "volume"
+  - "ducking"
+  - "voices"
+  - "headless"
+source:
+  - dev02:godot/gs-audio/README.md
+---
+
+`gs-audio` decide qué se oye, a qué volumen, cuántos a la vez y qué pasa en una máquina sin tarjeta de sonido.
+
+Requiere `gs-core`.
+
+## Un sonido es un id y una ruta
+
+Nunca un `AudioStream` cargado. Un servidor dedicado valida todo el catálogo sin tarjeta de sonido y sin los archivos, y un juego entregado como pack de [gs-cloud](/learn/godot/addons/gs-cloud) se monta en tiempo de ejecución, así que un catálogo con `preload` no puede describir contenido entregado.
+
+Por eso `validate()` comprueba todo salvo si el archivo existe; `missing_files()` es una pregunta aparte, que hace el cliente que está a punto de necesitarlos.
+
+No incluye audio, y un juego sin archivos puede sonar igualmente. `GSAudioSynth` genera sonidos cortos a partir de un barrido senoidal, un hash determinista y una envolvente de ataque y caída, y `GSAudioSinkGodot.bank` los guarda **por detrás** del sistema de archivos: en cuanto existe un archivo real en la ruta que ya nombra una def, ese archivo gana y nadie edita una línea:
+
+```gdscript
+var bank := GSAudioSynth.bank(catalogue, {
+    &"fire_rifle": GSAudioSynth.Voice.SHOT,
+    &"hit_marker": GSAudioSynth.Voice.BLIP,
+})
+(audio.sink as GSAudioSinkGodot).bank = bank
+```
+
+La aspereza viene de un hash y no de `randf()`, así que el banco es idéntico byte a byte en toda máquina y ejecución, lo que permite que un test afirme cosas sobre él en vez de escucharlo.
+
+## Uso
+
+```gdscript
+var audio := GSAudioManager.new()
+audio.catalogue = my_catalogue
+add_child(audio)
+audio.setup()                        # picks a sink by asking the driver's name
+
+audio.listener_position = camera.global_position   # once a frame; culling needs it
+audio.play(&"ui_click")
+audio.play_at(&"rifle", muzzle.global_position)
+audio.play_music(&"combat", 1.5)     # crossfade; asking for what is playing does nothing
+audio.duck(&"radio")                 # reference-counted, so two ducks do not fight
+```
+
+Un sonido que ya suena puede remodelarse sin reiniciarlo: `audio.shape(handle, volume_scale, pitch_scale)` recibe las mismas escalas lineales que `play()`, aplicadas sobre la ganancia de la def y el tono sorteado al arrancar el handle, así que un bucle de motor ajustado cada frame conserva ambos. Devuelve `false` cuando la voz ha terminado o ha sido robada, señal para volver a iniciarla, y `audio.voice(handle)` informa de cómo está ajustada una voz en reproducción.
+
+Pásale un [`GSRandomStream`](/learn/godot/addons/gs-core#aleatoriedad-reproducible) y el tono y la variante de un disparo serán iguales en el servidor y en todos los clientes que miran, que es lo que hace reproducible un bug de audio:
+
+```gdscript
+audio.roll_source = rng.stream(&"audio")
+```
+
+<Callout type="warning" title="El motor informa de una tarjeta de sonido que funciona cuando no hay ninguna">
+En una ejecución headless, `AudioServer.get_mix_rate()` es 44100, la lista de dispositivos es `["Default"]` y la latencia de salida es 0.0. **Solo `get_driver_name()` dice `"Dummy"`.** Una comprobación de capacidad basada en cualquiera de los otros pasa en una máquina sin audio, y el síntoma es silencio para siempre sin que nada avise.
+</Callout>
+
+Por eso existe una interfaz `GSAudioSink`, y por eso `GSAudioSinkNull` no es un mock: el catálogo real, el descarte, los enfriamientos, los topes y la máquina de estados de música funcionan por encima, y solo se sustituyen las líneas que crearían un `AudioStreamPlayer`. También es lo que permite que un juego que genera su propio audio siga haciéndolo.
+
+## Pasos, ambiente y una sonoridad para todos los juegos
+
+- **`GSAudioFootsteps`** da al jugador, a otros jugadores y a los bots un paso por cada zancada recorrida, así que un cuerpo movido por la red pisa al ritmo al que se mueve. `track(body, opts)` sigue un cuerpo y `keep(bodies, opts)` un grupo entero. Elige la superficie primero por la forma que tocó el rayo (la meta `surface` de un collider, un grupo `surface_wood`, un nombre como `Floor_Wood` o la meta `gs_fps_surface` que lee gs-player-controller), y `stepped(body, surface, loudness)` se emite en cada paso. Cuando el `is_on_floor()` del cuerpo está desfasado, pregunta al suelo.
+- **`GSAudioAmbience`** reproduce una cama sonora por mapa (`set_map_bed()`) y la cambia dentro de zonas (`add_zone(box, bed, priority)`) con fundido, así que un juego nunca queda en silencio digital entre eventos.
+- **`GSAudioStock`** contiene los pasos y camas de ambiente de serie (todos CC0). `GSAudioStock.add_to(catalogue)` los añade como defs normales, una def propia del juego con el mismo id gana, e `ids()` lista todos los ids de serie para comprobar la lista entera. También suenan desde un pack de addon: un archivo sin salida importada se decodifica desde sus propios bytes.
+- **Un estándar de sonoridad.** `GSAudioLoudness` fija el objetivo (`TARGET_LUFS` -17) y un techo de pico real de -1 dBTP. `GSAudioManager.limit_master` está activado por defecto e instala un limitador maestro con techo de muestra de -2 dBFS. `loudness_trim_db` es el ajuste para todo el juego y se suma a la ganancia de cada voz, porque **una exportación web no ejecuta efectos de bus**: allí el limitador no hace nada, pero los niveles por voz y el ajuste se siguen aplicando.
+
+## Un deslizador de volumen no son decibelios
+
+Mapear un deslizador 0..1 a `volume_db`, incluso escalado a -60..0, da un control en el que todo lo que está por debajo de 0,9 es inaudible. El oído es aproximadamente logarítmico, así que el deslizador lleva una **amplitud lineal** y `linear_to_db` convierte. Cero es un bus silenciado y no -60 dB, porque un deslizador abajo del todo debe ser silencio y no un número que un `+3 dB` posterior vuelve a convertir en sonido.
+
+`GSAudioMixer` es una `GSConfig`, así que gs-ui genera la pantalla y gs-settings la guarda, sin que nada aquí sepa que existen.
+
+## Tres límites, que son tres problemas distintos
+
+| | |
+| --- | --- |
+| `max_concurrent` | Doce rifles idénticos separados medio milisegundo no son doce disparos. Es un disparo doce veces más fuerte, con filtrado de peine. Tres suenan a multitud. |
+| `cooldown_ms` | Un paso lanzado desde un callback de física se dispara dos veces en un frame, y el segundo es inaudible y aun así gasta una voz. |
+| `max_distance` | Un **descarte**, no una curva. Un sonido a 400 metros atenuado hasta ser inaudible sigue costando una carga de stream, una voz y una actualización de posición cada frame. |
+
+El pool es fijo: el sumidero crea sus reproductores una vez y nunca los libera. Crear-reproducir-`queue_free` no tiene techo, y un tiroteo son cien nodos creados y destruidos por segundo, que en la web es un tirón visible. Con el pool lleno se roba la voz de **menor prioridad**, y si no hay ninguna inferior se rechaza el sonido nuevo — que un disparo pierda frente a un paso porque el paso empezó antes es el modo de fallo de todo pool fijo sin prioridad.
+
+<Related>
+- [gs-fx](/learn/godot/addons/gs-fx) — la misma forma, para lo que ves
+- [gs-settings](/learn/godot/addons/gs-settings) · [gs-ui](/learn/godot/addons/gs-ui)
+- [gs-core](/learn/godot/addons/gs-core#aleatoriedad-reproducible) — los flujos con semilla que hacen reproducible un sonido
+</Related>

@@ -1,0 +1,91 @@
+---
+title: "gs-peer-to-peer"
+description: "玩家为彼此托管的会话：加入码、准备状态、作为成员列表纯函数的主机选举，以及对 NAT 不会替你做什么的如实说明。"
+navTitle: "gs-peer-to-peer"
+order: 170
+badge: new
+keywords:
+  - "peer to peer"
+  - "p2p"
+  - "webrtc"
+  - "lobby"
+  - "join code"
+  - "host migration"
+  - "nat"
+  - "relay"
+  - "signalling"
+source:
+  - dev02:godot/gs-peer-to-peer/README.md
+---
+
+`gs-peer-to-peer` 用于由某位玩家托管会话、而非专用服务器的游戏：加入码、成员管理、准备状态和主机迁移。
+
+需要 `gs-core`。WebRTC 是可选的，使用时无需直接写出其类名。
+
+## 它首先是大厅问题，其次才是传输问题
+
+传输部分只是对引擎模块的十几次调用。出问题的地方在大厅：两个人进了同一个位置、用过的代码、主机离开后没人对接任者达成一致、两个节点都以为自己是主机。这些都与套接字无关，因此 `GSP2PLobby` 不持有任何连接，且全部由无头测试套件覆盖。
+
+## 用法
+
+```gdscript
+var p2p := GSP2PSession.new()
+p2p.config = my_config
+p2p.signaller = GSP2PSignallerHttp.new(url, my_id, http)
+add_child(p2p)
+p2p.setup()
+
+var code = (await p2p.host("Ada")).value   # show this to a friend
+await p2p.join("K7M4PX", "Bob")            # or type theirs
+```
+
+`host()` 和 `join()` 会等待信令器，所以它们是协程，必须用 await 调用：HTTP 信令器要到下一帧才应答，不带 await 的调用是一个脚本错误，会让会话停在空闲状态。回环信令器立即应答，所以只有 HTTP 版本暴露过这个问题。
+
+`GSP2PSignaller` 只有四个动词。随附一个用于测试套件和分屏的回环版本，以及一个适用于任何有 URL 和四个路由的服务的 HTTP 版本；backbone、大厅服务或游戏已有的 WebSocket 都可以作为子类。
+
+## 主机选举是一个纯函数
+
+```gdscript
+lobby.elect_host()     # stable first, then longest here, then lowest id
+```
+
+每个节点都根据大家共有的成员列表计算它。需要*达成一致*的选举要进行一轮消息交换，而主机消失的那一刻恰恰是消息收不到的时候。
+
+平局判定是全序且确定的，因为两个节点选出不同结果会造成双方都察觉不到的分裂会话。按加入时间最长而不是延迟最低：每个人测得的延迟不同，两个节点看法不一的值可能选出两个主机。
+
+## 它不会掩盖的三件事
+
+<Params>
+  <Param name="点对点需要服务器才能开始">
+    两台位于两个路由器后面的机器，没有双方都能访问到的东西就找不到对方。P2P 省掉的是承载*游戏流量*的服务器，那才是昂贵的部分；会合过程只是几 KB，仅一次。
+  </Param>
+  <Param name="没有中继，有些玩家之间无法连接">
+    百分之五到十五：两端都是对称型 NAT、运营商级 NAT、部分企业和移动网络。`relay_servers` 默认为空，因为中继要消耗带宽，没人能替你做这个决定；未配置时，这类组合会快速且指明原因地失败，因为“找不到到该玩家的路由”是人可以采取行动的信息，而转圈图标不是。
+  </Param>
+  <Param name="主机也是玩家，可能作弊">
+    `GSP2PConfig.Trust` 让它成为一个选择：主机权威（适合朋友间合作）、验证模式（能抓到粗心的主机，抓不到执意作弊的），或沙盒模式，任何内容都不离开会话：没有记录、没有统计、没有排行榜。能作弊的主机加上排行榜不是两个功能，而是一个漏洞。
+  </Param>
+</Params>
+
+<Callout type="warning" title="从不直接写出传输类名">
+Godot 的 WebRTC 在原生平台上是可选的 GDExtension，在 Web 导出中则内置。没有它的桌面版本中所有 WebRTC 类都不存在，提到该标识符的脚本无法编译，并连带所有引用它的脚本。
+
+因此一切都通过按字符串调用 `ClassDB.instantiate` 完成，没有 WebRTC 的版本仍能解析、仍能运行，并说明是两种原因中的哪一种：
+
+```gdscript
+if not GSP2PSession.available():
+    push_warning(GSP2PSession.unavailable_reason())
+```
+</Callout>
+
+## 加入码的字符集
+
+`23456789ABCDEFGHJKLMNPQRSTUVWXYZ`：没有 0、O、1、I 和 l。一个玩家念代码、另一个输入错字符，是任何带加入码的游戏最常见的客服问题。六个字符约有十亿个代码。
+
+在查找任何内容之前先检查代码的**格式**，这既能更好地回应输入错误，也不会成为探测哪些会话存在的手段。
+
+<Related>
+- [gs-net](/learn/godot/addons/gs-net) — 专用服务器部分
+- [gs-server](/learn/godot/addons/gs-server) · [gs-browser](/learn/godot/addons/gs-browser)
+- [gs-leaderboard](/learn/godot/addons/gs-leaderboard) — 为什么沙盒会话不上报任何数据
+</Related>

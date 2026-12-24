@@ -1,0 +1,117 @@
+---
+title: "ライブラリ"
+description: "サブスクリプション、インストール、ダウンロードのスナップショット。アプリが何を同期し、何を意図的に決して送らないのかを説明します。"
+order: 30
+source:
+  - src/types/app-api/contract.ts
+  - src/app/api/app/v1
+---
+
+## サブスクリプション
+
+<Endpoint method="GET" path="/api/app/v1/subscriptions" auth="Token">
+ライブラリを差分または全件リストで取得します。1 分あたり 120 回までです。
+</Endpoint>
+
+クエリは `since`（最後に受け取った `revision`）と `limit`（1 から 200、既定値 200）です。応答は `{ items, removed, revision, full }` です。`removed` には削除すべきサブスクリプションの id が並びます。各アイテムには `kind`、`itemId`、`name`、`description`、`image`、`webUrl`、`app`、スイッチ `autoUpdate`、`notifyUpdates`、`paused`、`viaCollectionId`（コレクションが作成した場合に設定）、`installable`、そして最新リリースの `version` と `file`（`url`、`size`、`sha256`、`name`）を持つ `release` が含まれます。
+
+購読できる種類は 3 つで、この閉じたリストには意味があります。`asset`、`mod`、`collection` です。サーバーはインストールするものではなく、記事はデバイスがコピーを保持するものではありません。
+
+### リビジョンのウォーターマークによる同期
+
+応答には単調に増加する **revision** が含まれ、アプリは次回のポーリングでそれを送り返します。サーバーはそれ以降の変更をすべて返します。
+
+これによりデバイスはライブラリ全体を転送せずに毎分ポーリングでき、**ブラウザー**で作成したサブスクリプションが 1 回のポーリング以内にデスクトップに現れます。
+
+応答は差分ではなく **full** だと宣言することもでき、その場合アプリはリストにないものをすべて破棄してかまいません。
+
+<Callout type="info" title="サブスクリプションがインストール可能なものを指さない場合があります">
+サブスクリプションが解決するファイルは **null になり得ます**。サブスクリプションは、作成対象だったリリースより長く残るからです。唯一のリリースが後で非表示になったアイテムにも有効なサブスクリプションが残るため、アプリはリスト全体の解析に失敗するのではなく「まだインストールできるものがありません」と表示する必要があります。
+</Callout>
+
+<Endpoint method="POST" path="/api/app/v1/subscriptions" auth="Token">
+購読または購読解除を行います。1 分あたり 60 回まで、永続型です。
+</Endpoint>
+
+```json
+{ "kind": "mod", "itemId": 123, "subscribed": true }
+```
+
+`subscribed` は省略可能で、省略すると状態が切り替わります。応答は `{ subscribed, propagated, skipped }` です。コレクションの場合、`propagated` は作成した（購読解除では削除した）アイテムのサブスクリプション数、`skipped` は作成できなかった数です。購読できないアイテムは `400 not_installable` となり、アプリがそのまま表示できるメッセージが付きます。存在しないか非表示のアイテムは `404 not_found` です。
+
+<Endpoint method="POST" path="/api/app/v1/subscriptions/prefs" auth="Token">
+サブスクリプションごとの設定です。1 分あたり 60 回まで、永続型です。
+</Endpoint>
+
+`kind`、`itemId`、そして真偽値 `autoUpdate`、`notifyUpdates`、`paused` の任意のものを送ります。応答は `{ "ok": true }` です。購読していないアイテムの設定は `404 not_found` です。
+
+コレクションを購読すると、あなたの代わりにアイテムのサブスクリプションが作成されます。それらはどのコレクションが作成したかを記憶しているので、後片付けが正しく行われます。アイテムは `subDisabled` でワンクリックインストールから完全に除外できます。[サブスクリプション](/learn/account/subscriptions)を参照してください。
+
+## インストール
+
+<Endpoint method="GET" path="/api/app/v1/installs" auth="Token">
+このアカウントのマシンにあるサンドボックスを `{ installs: [...] }` として返します。任意のクエリ `appId` で 1 つのゲームに絞れます。1 分あたり 120 回までです。
+</Endpoint>
+
+<Endpoint method="POST" path="/api/app/v1/installs" auth="Token">
+サンドボックスを作成します。`201` とインストールを返します。5 分あたり 20 回まで、永続型です。
+</Endpoint>
+
+同じパスへの `PATCH` は 1 件を更新し（1 分あたり 60 回、永続型）、`DELETE` は削除して（5 分あたり 30 回、永続型）`{ "deleted": true }` を返します。`POST` のボディは `appId`、`name`（1 から 64 文字）、任意で `description`、`gameVersion`、`loader`、`isDefault`、`strategy`、`environment`、および `args`、`env`、`options` からなる `launch` ブロックを受け取ります。`PATCH` と `DELETE` はボディの `id` でサンドボックスを特定します。`PATCH` は `null` で `description`、`gameVersion`、`loader` を消去でき、インストールのプレイ時間に加算する `playedSeconds`（最大 1 日）も受け取ります。公式アプリが管理できないゲームは `400 app_unsupported`、1 ゲームのインストールが 50 を超えると `400 too_many`、自分のものでない、または存在しないインストールは `404 not_found` です。
+
+<Endpoint method="POST" path="/api/app/v1/installs/items" auth="Token">
+インストールにアイテムを追加します。
+</Endpoint>
+
+ボディは `installId`、`kind`（`asset`、`mod`、`collection`）、`itemId`、任意で `enabled` と `order` です。同じパスへの `PATCH` は `enabled` または `order` を変更し（1 分あたり 240 回）、`DELETE` はアイテムを削除します（1 分あたり 120 回）。`POST` は 1 分あたり 120 回で、すべて永続型です。いずれも更新後のインストール全体を返します。アイテムやインストールが存在しないと `404 not_found` で、1 つのインストールに入るアイテムは最大 1,000 件です（`400 too_many`）。
+
+インストールとは、ゲーム、配置されたアイテムの集まり、起動オプションのことです。
+
+### 配置方式
+
+アプリがサンドボックスのファイルをゲームに読ませる方法です。
+
+| 方式 | |
+| --- | --- |
+| `direct` | ゲームフォルダーにコピーし、置き換えたものをバックアップする |
+| `hardlink`、`symlink` | ゲームフォルダーをリンクで構成した状態にする |
+| `usvfs` | 実行時の API フック。宣言のみで未実装 |
+
+サーバーは `direct`、`hardlink`、`symlink`、`usvfs` を受け付け、既定値は `hardlink` です。認識できない値は**アプリにとって致命的ではなく**、アプリ自身の既定値にフォールバックします。これにより、新しい方式をここより先にアプリで提供できます。
+
+### 環境
+
+`client`、`server`、`shared` のいずれかです（既定値は `client`）。飾りではありません。サンドボックスにどの mod を提示し、ゲーム固有のどのオプションを表示するかを決めます。専用サーバーとプレイヤーのゲームは同じファイルを異なる形に配置したもので、区別できないマネージャーは全員にすべてのリストの両方を提示してしまいます。
+
+`shared` は両方を受け付けます。これは mod の `ALL` 環境が意味するものです。
+
+### 起動オプション
+
+すべての項目は省略可能で、どれにも「そのままにする」という意味があります。`graphics`（`default`、`low`、`medium`、`high`、`ultra`）、`windowMode`（`default`、`windowed`、`borderless`、`fullscreen`）、`width`、`height`、`monitor`、`fpsLimit`（0 は無制限）、`vsync`、`memoryMb`、`hideOnLaunch`、`confirmUpdates` があり、それぞれ範囲チェックされます。そのほかに `launch.args`（最大 64 個）と `launch.env` があります。圧倒的に多いインストールは何も上書きしません。頼んでもいない人に黙って 1920×1080 を強制するランチャーは、設定がまったくないものより悪質です。
+
+各キーが特定のゲームにとって何を**意味する**かは、この API ではなくそのゲームの起動プラグインが決めます。
+
+## ダウンロード
+
+<Endpoint method="GET" path="/api/app/v1/downloads" auth="Token">
+このユーザーの各デバイスがダウンロード中の内容を `{ devices: [...] }` として返します。最後に報告があった順で最大 25 台です。各デバイスには `deviceName`、`isThisDevice`、件数 `active`、`queued`、`paused`、`failed`、`finished`、`speedBps`、`remainingBytes`、最大 25 件の `items`（`id`、`label`、`status`、`done`、`total`、`speedBps`）、`updatedAt` があります。1 分あたり 120 回までです。
+</Endpoint>
+
+<Endpoint method="POST" path="/api/app/v1/downloads" auth="Token">
+アプリがキューを報告します（`{ "ok": true }` を返します）。5 分あたり 600 回までです。
+</Endpoint>
+
+行はトークンをキーにしているため、2 台のマシンは 2 行になり、1 台をサインアウトするとその行が削除されます。デバイスに紐づかないセッションは `400 no_device`、その後サインアウトされたデバイスは `401 no_device` です。同じパスへの `DELETE` はアカウントの行を消去します（`{ "cleared": true }`、5 分あたり 60 回）。
+
+誰かがデスクトップで 40 GB の modpack を開始し、後でスマートフォンから終わったかどうかを知りたいとします。これに答える方法はほかにありません。知っているのはアプリだけで、動作しているマシンの外からは到達できないからです。そこでアプリが報告し、ここには最後に伝えた内容が保持されます。
+
+<Callout type="warning" title="これは表示用のスナップショットであり、キューではありません">
+これがダウンロードを動かすことはありません。キューはデバイス上にあり、すべてについてそれが正となります。これは報告のたびに上書きされ、失われても問題ありません。
+</Callout>
+
+ダウンロードの行に**含まれないもの**に注目してください。URL もファイルシステムのパスも、ユーザーがマシンに付けたラベル以外のデバイス識別子もありません。パスがあれば、誰かのユーザー名やドライブ構成が行に入ってしまいます。
+
+<Related>
+- [サブスクリプションとアプリ](/learn/account/subscriptions)
+- [コレクション](/learn/content/collections)
+</Related>

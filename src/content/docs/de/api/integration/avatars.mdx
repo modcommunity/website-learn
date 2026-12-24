@@ -1,0 +1,123 @@
+---
+title: "Avatare"
+description: "Den Avatar eines Spielers über seinen bereichsgebundenen Schlüssel lesen und veröffentlichen, das Dokumentformat und warum ein Server nie eine Konto-ID erfährt."
+order: 50
+keywords:
+  - "cosmetics"
+  - "skins"
+  - "character"
+  - "backbone"
+  - "gs-user-avatar"
+  - "godot"
+  - "scoped key"
+source:
+  - docs/api/avatar-protocol.md
+  - src/app/api/integration/v1/user/[key]/avatar
+  - src/app/api/avatar/v1
+---
+
+Der Avatar eines Spielers folgt ihm von Server zu Server. Über diese Endpunkte liest ein Spiel, wie ein Spieler aussieht, und veröffentlicht – mit einem zweiten Scope – in seinem Namen eine Änderung.
+
+Sie sind das, was das quelloffene Godot-Addon [`user-avatar`](https://github.com/gamespice-platform/user-avatar) aufruft, und dieses Addon ist die Referenzimplementierung des gesamten Protokolls: Wenn es und diese Seite sich widersprechen, hat der Code recht und dies ist ein Fehler. Im Folgenden steht, was ein Integrator auf dieser Website braucht.
+
+## Die Endpunkte
+
+<Endpoint method="GET" path="/api/integration/v1/user/{key}/avatar" auth="Integration" scope="AVATAR_READ">
+Wie dieser Spieler aussieht.
+</Endpoint>
+
+```json
+{
+  "avatar": {
+    "version": 1,
+    "schema_id": "builtin",
+    "parts": { "top": "top.jacket" },
+    "colours": { "top": ["2b4c7e"] }
+  },
+  "digest": "81ac5b2e0a82a697",
+  "schema": { "id": "builtin", "version": 1 },
+  "saved": true,
+  "twoD": { "url": "https://…/avatar-2d.png", "digest": "3f1c…", "width": 128, "height": 128 },
+  "updatedAt": "2026-08-27T10:04:00.000Z"
+}
+```
+
+`saved` lohnt sich. Das Dokument fehlt nie – ein Spieler, der nie einen Editor geöffnet hat, bekommt die Vorgaben des Schemas, also eine angezogene Figur statt eines Lochs – daher ist dies die **einzige** Möglichkeit, „das ist er“ von „so sieht jeder aus“ zu unterscheiden.
+
+Der `digest` ist sechzehn Zeichen lang und sorgt dafür, dass eine Rangliste mit dreißig Spielern dreißig Digests mitführt und nur die Dokumente abruft, die sie noch nicht hat.
+
+<Endpoint method="PUT" path="/api/integration/v1/user/{key}/avatar" auth="Integration" scope="AVATAR_WRITE">
+Ein Dokument im Namen des Spielers veröffentlichen.
+</Endpoint>
+
+<Endpoint method="DELETE" path="/api/integration/v1/user/{key}/avatar" auth="Integration" scope="AVATAR_WRITE">
+Vergiss es. Der nächste Lesevorgang fällt auf die Vorgaben des Asset-Sets zurück.
+</Endpoint>
+
+Der `PUT`-Body ist das Avatar-Dokument selbst: `version` (eine ganze Zahl), `schema_id` (höchstens 64 Zeichen), `parts` (Slot zu Teil-ID, beide höchstens 64 Zeichen) und `colours` (Slot zu höchstens drei Farbzeichenketten von höchstens 16 Zeichen). Jedes Feld ist optional. Die Antwort ist das gespeicherte Dokument in derselben Form wie beim Lesen. `DELETE` antwortet mit `{ "ok": true }`.
+
+Ein `{key}`, der nicht aus 8 bis 64 Zeichen aus Buchstaben, Ziffern, `_` oder `-` besteht, kann niemandem gehören und antwortet mit `404` und `No such player.`, wie ein Schlüssel aus einem anderen Scope. Wenn die Website Avatare abgeschaltet hat, antwortet stattdessen jede Methode mit `404` und `Avatars are not available on this site.`.
+
+Schreiben ist ein **vom Lesen getrennter Scope**, weil es ändert, wie dieses Mitglied auf der Website und in jedem anderen Spiel aussieht. Fast jeder Server muss seine Spieler zeichnen; fast keiner muss sie einkleiden.
+
+Zwei öffentliche Lesezugriffe brauchen gar keine Zugangsdaten, weil sie Inhalte statt eine Person beschreiben:
+
+| | |
+| --- | --- |
+| `GET /api/avatar/v1/schema` | Das Asset-Set als `GSAvatarSchema` |
+| `GET /api/avatar/v1/manifest` | Dasselbe Asset-Set in der eigenen Form der Website |
+
+Cache das Schema. Es ändert sich, wenn ein Betreiber neue Assets ausrollt – Wochen, nicht Sekunden – und die Antwort sagt das in `Cache-Control`.
+
+## Der Spielerschlüssel
+
+<Callout type="danger" title="`{key}` ist keine Mitglieds-ID">
+Er ist eine Ableitung pro Scope, also ist **dasselbe Mitglied auf jedem Server ein anderer Schlüssel**. Zwei Betreiber können keine Logs vergleichen und die Bewegungen von jemandem über die Plattform hinweg rekonstruieren.
+</Callout>
+
+```
+key = base64url(HMAC-SHA256(secret, scope + U+001F + account_id))[:22]
+```
+
+- **`scope`** identifiziert den Server oder die Community. Hier ist es das eigene Ziel der Zugangsdaten – `server:412`, `app:7`.
+- **`secret`** verlässt uns nie. Auf dieser Eigenschaft ruht alles: Ein Server, der die Ableitung selbst berechnen könnte, könnte Spieler auf eigene Faust korrelieren, und die Bereichsbindung wäre Theater.
+- Es ist ein **MAC mit Schlüssel, kein Hash.** Ein schlüsselloser Hash einer Konto-ID ist durch Aufzählen der Bevölkerung umkehrbar, was etwa eine Sekunde dauert.
+- **22 base64url-Zeichen** (132 Bit), weil ein Schlüssel in Logs, Sperrlisten und URLs eingefügt wird und 43 Zeichen unbrauchbar sind.
+
+Ein Schlüssel ist für diesen Spieler auf diesem Server stabil – Sperren, Profile und Avatare funktionieren also – und in jedem anderen Scope anders.
+
+Deine Zugangsdaten lösen Schlüssel **nur im eigenen Scope** auf. Ein Schlüssel aus dem Scope eines anderen Servers antwortet mit `404`, genau wie ein unbekannter Spieler.
+
+### Wie dein Server einen bekommt
+
+**Aus einem Connect-Ticket (bevorzugt).** Der Ticket-Ablauf von `gs-auth` erzeugt ein kurzlebiges, an eine Audience gebundenes, einmal verwendbares signiertes Token, das ein Server offline prüft. Der bereichsgebundene Schlüssel steckt darin, sodass der Server den Schlüssel **und** die Gewissheit erhält, dass der Spieler wirklich der ist, für den der Schlüssel steht.
+
+**Vom Client**, über [`POST /api/app/v1/play/scope-key`](/learn/api/app/play#der-bereichsgebundene-spielerschlüssel). Einfacher und für eine freundliche Umgebung ausreichend – aber ein Schlüssel ist ein **Bezeichner, kein Beweis**: Ein Client kann einen Schlüssel vorlegen, den ihm jemand anderes gegeben hat. Was das bringt, ist das Outfit eines anderen Spielers zu tragen, weil alles hinter dem Schlüssel auf deine eigenen Zugangsdaten beschränkt ist. Wo es darauf ankommt, nutze ein Ticket.
+
+## `404` ist eine normale Antwort
+
+Ein Erstspieler ist der Normalfall, und ein Client muss `404` als „dieser Spieler hat noch keinen Avatar“ behandeln, nicht als Fehlschlag. Ein Server, der es als Fehler behandelte, würde jeden neuen Spieler abweisen.
+
+## Was repariert wird, und das eine, das nicht
+
+Beim Schreiben ist ein Dokument mit **abweichender `schema_id` ein `409`** (`{ "error": "…", "reason": "…" }`): Nichts darin bedeutet hier etwas, es gibt also nichts zu reparieren – und den Spieler stillschweigend auf die Vorgaben zurückzusetzen und dabei Erfolg zu melden, ist genau die Art, wie jemand einen Avatar verliert, an dem er zehn Minuten gearbeitet hat.
+
+Alles andere wird abgeschwächt statt abgelehnt: Ein unbekanntes Teil fällt auf den Standard des Slots zurück, ein unter dem falschen Slot abgelegtes Teil wird verworfen, eine Farbe außerhalb der Palette bleibt erhalten. Ein Teil auszumustern oder einen Pflicht-Slot hinzuzufügen macht jedes vorhandene Dokument ungültig, und diese abzulehnen hieße, dass ein Spieler, der einen Monat nicht angemeldet war, in einem Fehler statt mit einem leicht anderen Hut lädt.
+
+<Callout type="info" title="Der eigene Client des Spielers nutzt eine andere Adresse">
+`GET` und `PUT /api/app/v1/avatar` sind dieselben Dokumente als „ich“ adressiert, authentifiziert durch das eigene App-Token des Spielers. In dieser Adresse steht bewusst kein bereichsgebundener Schlüssel: Die Bindung existiert, damit ein *Server* keinen Spieler korrelieren kann, und wer nach sich selbst fragt, muss vor nichts geschützt werden.
+</Callout>
+
+## Replay-Schutz
+
+Ein Schreibzugriff kann `ts` (Unix-**Sekunden**) und `nonce` mitführen, genau wie [jeder andere Integrations-Schreibzugriff](/learn/api/authentication#replay-schutz-bei-schreibzugriffen).
+
+Sie sind hier weniger wert als bei einem Statistik-Endpunkt – ein wiederholtes `PUT` schreibt denselben Avatar neu, und ein wiederholtes `DELETE` löscht einen bereits gelöschten, beide sind also idempotent. Was sie begrenzen, ist, wie lange eine *abgefangene* Veröffentlichung nützlich bleibt.
+
+Sie sind **nicht Teil des Dokuments** und dürfen nie als Slots behandelt werden.
+
+<Related>
+- [Spielen und Avatare](/learn/api/app/play) – die Hälfte des Spielers
+- [Statistiken](/learn/api/integration/stats) – derselbe bereichsgebundene Schlüssel, für Zahlen verwendet
+- [Dein Profil](/learn/account/profile)
+</Related>

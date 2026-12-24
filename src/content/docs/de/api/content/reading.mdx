@@ -1,0 +1,179 @@
+---
+title: "Lesen ohne Schlüssel"
+description: "Die anonyme Oberfläche – was antwortet, was genau zurückkommt, die Kontingente und warum die Nutzlast eine Zusammenfassung statt des Datensatzes ist."
+order: 10
+source:
+  - docs/api/public-content-api.md
+---
+
+`GET /api/content/<type>` und `GET /api/content/<type>/<id>` antworten **ganz ohne `Authorization`-Header**, für vollständig öffentliche Einträge.
+
+```bash
+curl "https://api.moddingcommunity.com/api/content/mod/123"
+```
+
+Sonst tut das auf dieser Oberfläche nichts – jeder Schreibzugriff, jede Relation und jedes Lesen eines Nicht-Inhaltstyps braucht weiterhin einen Schlüssel.
+
+## Drei Hürden, die alle bestanden werden müssen
+
+<Params>
+  <Param name="Die Website erlaubt es">
+    Ein einziger seitenweiter Schalter (`api.anon.enabled`).
+  </Param>
+  <Param name="Der Inhalt ist vollständig öffentlich">
+    Nicht verborgen (ein Entwurf oder eine Moderationssperre), nicht NSFW und nicht unter einem verborgenen Elternobjekt abgelegt – dieselbe Regel, die die Listen der Website anwenden.
+  </Param>
+  <Param name="Das Team des Inhalts hat nicht widersprochen">
+    `apiPublic` am Eintrag, standardmäßig an und im Bearbeitungsformular änderbar. Es regelt nur diese Oberfläche: Ein authentifizierter Schlüssel von jemandem, der den Eintrag ohnehin sehen darf, ist nicht betroffen.
+  </Param>
+</Params>
+
+## Was antwortet
+
+Die sieben Inhaltstypen: `asset`, `mod`, `server`, `community`, `article`, `collection`, `group`.
+
+Die Relationstypen – `comment`, `review`, `media`, `release`, `tag`, `favorite`, `filter` – sind **nicht** abgedeckt. Ein Kommentar sind die Worte einer Person, die an ein Konto gebunden sind, und weder er noch ein Favorit ist eine „grundlegende Information über einen Inhalt“.
+
+## Was zurückkommt
+
+Eine **Zusammenfassung**, nicht der Datensatz:
+
+```json
+{
+  "data": {
+    "type": "mod",
+    "id": 123,
+    "name": "Better Vehicles",
+    "slug": "better-vehicles",
+    "path": "/example-game/m/better-vehicles",
+    "url": "https://moddingcommunity.com/example-game/m/better-vehicles",
+    "description": "…",
+    "createdAt": "2026-01-04T10:00:00.000Z",
+    "updatedAt": "2026-08-19T22:13:04.000Z",
+    "official": false,
+    "archived": false,
+    "app": { "id": 4, "name": "Example Game", "slug": "example-game" },
+    "categories": [{ "id": 9, "name": "Vehicles", "slug": "vehicles" }],
+    "tags": [{ "id": 812, "name": "vehicles" }],
+    "stats": {
+      "views": 10432,
+      "favorites": 218,
+      "likes": 190,
+      "dislikes": 4,
+      "comments": 61
+    }
+  }
+}
+```
+
+`path` ist relativ zur Website. `url` ist dieselbe Adresse absolut und ist `null` bei einer Installation, die keinen eigenen Ursprung konfiguriert hat – dieser Endpunkt hat dafür keine andere ehrliche Quelle, da Antworten unter einem Schlüssel ohne Ursprung zwischengespeichert werden und sonst der `Host` des ersten Aufrufers allen danach ausgeliefert würde. `path` ist nur dann `null`, wenn sich der Eintrag wirklich nicht verorten lässt: ein Artikel, der zu nichts als seinem Autor gehört, dessen URL aus dem Besitzer gebaut wird, den diese Oberfläche nicht veröffentlicht.
+
+`tags` sind die Tag-Chips des Eintrags, auf **zwölf** begrenzt und nie ein verborgener oder NSFW-Tag. Ein Tag hat keinen eigenen Slug – `name` ist eindeutig und ist das, was die Links `/blog/tag/<name>` der Website einsetzen, also zugleich Beschriftung und Schlüssel. Das Feld **fehlt**, statt ein leeres Array zu sein, wenn der Eintrag keine hat.
+
+Ein **Artikel** trägt zusätzlich `image`: die absolute CDN-URL seines Kartenbilds, gewählt über dieselbe Fallback-Kette, die auch die Karten der Website durchlaufen – die Karte des Artikels, dann sein Banner, dann das Bild seiner einzigen Kategorie, dann das seiner App, dann deren Icon. Private Uploads werden übersprungen statt veröffentlicht, weil der Bucket sie ablehnen würde, sodass stattdessen ein Fallback gewinnt. Das Feld fehlt, wenn nichts in dieser Kette auslieferbar ist oder die Installation kein CDN konfiguriert hat. Die anderen Typen haben dieselben Ketten und können es genauso übernehmen; heute veröffentlicht nur `article` eines.
+
+### Server tragen einen Live-Block
+
+Nur bei `server` vorhanden, und seine Adressfelder sind **nur befüllt, wenn der Server sie veröffentlicht** – derselbe `showNetInfo`-Schalter, der die Adresse auf seiner Seite unkenntlich macht. Sonst sind alle `null`.
+
+```json
+"server": {
+  "online": true,
+  "players": 12,
+  "maxPlayers": 64,
+  "bots": 0,
+  "map": "Procedural",
+  "gameMode": "ffa",
+  "version": "1.0",
+  "password": false,
+  "secure": true,
+  "lastOnline": "2026-08-19T22:13:04.000Z",
+  "address": "203.0.113.7",
+  "port": 27015,
+  "connect": "203.0.113.7:27015"
+}
+```
+
+`connect` ist die eine Zeichenkette, die jemand in eine Konsole einfügt, erzeugt von derselben Hilfsfunktion, die der Kopier-Button der Website verwendet – IPv6 kommt geklammert zurück (`[2001:db8::1]:27015`), und ein Server, der sich mit Hostnamen präsentiert, kommt als dieser Hostname zurück.
+
+Sie wird **neben** `address` und `port` geführt, statt sie zu ersetzen: Wer eine Verbindungs-URL zusammensetzt, will die Teile, und wer eine Adresse anzeigt, will die Beschriftung.
+
+### Was bewusst fehlt
+
+<Params>
+  <Param name="Der Besitzer">
+    Ein Mitglied hat drei getrennte Anonymitätsschalter, und ein Endpunkt, der „wer hat das erstellt“ beantwortet, müsste alle nachbilden und läge dabei irgendwann falsch.
+  </Param>
+  <Param name="Alles aus einer Beziehungstabelle außer einer Anzahl, einem Tag-Chip oder einem Kartenbild">
+    Medien, Dateien, Releases, die Spielerliste. Das ist die teure Hälfte, und dafür gibt es Schlüssel. Tags und Kartenbild sind die Ausnahmen, weil ein Aufrufer, der den Eintrag *darstellt*, sie braucht und keines eine Nutzlast ist: Ein Tag ist eine öffentliche Beschriftung, und das Bild ist eine URL.
+  </Param>
+  <Param name="Interaktionszahlen am LIST-Endpunkt">
+    Eine Seite mit zwanzig Einträgen wären hundert Zählabfragen für Zahlen, die auf dieser Ebene niemand angefragt hat. Hole einen Eintrag per ID für seine `stats` – die Liste sagt das in einem `note`-Feld, statt dich rätseln zu lassen, ob der Eintrag keine hat.
+  </Param>
+</Params>
+
+## Auflisten
+
+`GET /api/content/<type>` nimmt `?page`, `?limit` (standardmäßig auf 20 begrenzt) und – für `asset`, `mod`, `server` und `article` – `?appId` und `?official`. Sortiert wird nach ID, neueste zuerst.
+
+Es gibt bewusst **keine Suche, keinen Tag-Filter und kein `mine`**: Die anonyme Oberfläche soll Integratoren die Form der API zeigen, nicht als Suchmaschine dienen.
+
+`?official=1` schränkt eine Liste auf die eigenen Beiträge der Website ein und `?official=0` auf alles andere. Es gibt ihn, weil bei Artikeln dieser Filter das Blog **ist** – das Flag macht einen Beitrag dazu –, und ohne ihn müsste ein Aufrufer, der das Blog will, die ganze Artikeltabelle durchblättern und clientseitig filtern und bekäme jedes Mal, wenn ein Mitglied veröffentlicht, eine andere, schrumpfende Antwort:
+
+```
+GET /api/content/article?official=1&limit=20
+```
+
+Alles außer `0`, `false` oder `no` wird als wahr gelesen, und bei Typen ohne dieses Flag wird der Parameter ignoriert.
+
+## Die Serverliste
+
+`GET /api/content/server/list` ist der Startpunkt für den Serverbrowser eines Spiels: **nur Adressen**. Ein Browser fragt jeden Server direkt, was läuft und wie voll er ist; das Einzige, was er von einem Server nicht erfahren kann, ist, dass es ihn gibt.
+
+```
+GET /api/content/server/list?app=hungario&page=1&limit=200
+```
+
+```json
+{
+  "data": [
+    { "id": 703, "host": "203.0.113.7", "port": 6060, "queryPort": null, "protocols": ["A2S"], "app": { "id": 70, "url": "hungario" } }
+  ],
+  "pagination": { "page": 1, "limit": 200, "total": 1, "totalPages": 1 }
+}
+```
+
+<Params>
+  <Param name="host">
+    Die Adresse, die der Verbinden-Button der Website verwendet: der Hostname, wenn das Team einen gewählt hat, sonst die IP.
+  </Param>
+  <Param name="queryPort">
+    Nur gesetzt, wenn Abfragen an einen anderen Port als `port` gehen. `null` bedeutet, auf `port` anzufragen.
+  </Param>
+  <Param name="protocols">
+    Die Abfrageprotokolle des Spiels, ein Hinweis für Clients, die mehrere sprechen.
+  </Param>
+  <Param name="appId / app">
+    Optional. `?appId=` oder `?app=<url slug>` schränkt auf ein Spiel ein und passt auf das Spiel, unter dem ein Server abgelegt ist, oder eines, das er zusätzlich betreibt. Beide zusammen müssen dasselbe Spiel nennen. Ein Spiel, das nicht existiert oder verborgen ist, ergibt `404 unknown_app`, nie eine leere Liste; ein fehlerhaftes ergibt `400 invalid_app`.
+  </Param>
+  <Param name="limit">
+    Standard und Obergrenze ist `api.anon.serverListMax` (200), größer als die allgemeine anonyme Seite, weil eine Zeile zwei Ports und eine Adresse sind. Neueste zuerst nach ID.
+  </Param>
+</Params>
+
+Ein Server wird nur gelistet, wenn er alles erfüllt, was die anonyme Zusammenfassung verlangt, nicht ausgelistet ist, unter keiner aktuellen Sanktion steht, innerhalb des Entfernungsfensters online gesehen wurde und seine Adresse veröffentlicht. Die Online-Fenster-Regel verhindert, dass eine eingetippte Adresse, die nie geantwortet hat, an die Browser aller Spieler verteilt wird. Eine Zeile enthält weder Besitzer noch Name, Spielerliste oder Zählerstände.
+
+Es ist die anonyme Oberfläche: derselbe Schalter `api.anon.enabled`, dasselbe Kontingent und dieselben Header pro Adresse, derselbe Antwort-Cache. Eine Anfrage mit Schlüssel bekommt dieselbe Antwort und zählt gegen dasselbe Kontingent. Nur `GET` und `OPTIONS`. Es ist ein statisches Segment und hat daher Vorrang vor `/api/content/server/<id>`; Eintrags-IDs sind numerisch, sodass nie ein Server als `list` erreichbar war.
+
+## Kontingente
+
+Pro Quelladresse, in zwei Zeitfenstern, in denen beiden Budget vorhanden sein muss. Siehe [Ratenbegrenzungen](/learn/api/rate-limits#anonyme-lesezugriffe) zu den Zahlen, den Headern und dazu, was passiert, wenn der Zähler selbst nicht verfügbar ist.
+
+## CORS
+
+`access-control-allow-origin: *`, und `OPTIONS` wird beantwortet. Die Oberfläche trägt keine Zugangsdaten und setzt kein Cookie, daher ist eine Seite auf einer anderen Website, die sie aus dem Browser aufruft, der vorgesehene Gebrauch.
+
+<Related>
+- [Einträge](/learn/api/content/items) – die authentifizierte Oberfläche
+- [Das Inhaltsmodell – API-Sichtbarkeit](/learn/content/model#api-freigabe)
+</Related>

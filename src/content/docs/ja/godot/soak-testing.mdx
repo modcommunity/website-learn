@@ -1,0 +1,74 @@
+---
+title: "ボットのソークテスト"
+description: "ゲームのボットをヘッドレスでシミュレーション上の N 分間動かし、./game.sh soak と gs-bot の GSBotSoak で実行結果を判定します（動けない、落下した、到達できないボット、キル、ティックのコスト、メモリー増加）。"
+navTitle: "ボットのソークテスト"
+order: 55
+badge: new
+keywords:
+  - "soak"
+  - "bot soak"
+  - "GSBotSoak"
+  - "GSBotSoakConfig"
+  - "game.sh soak"
+  - "stuck"
+  - "memory leak"
+  - "tick cost"
+  - "SOAK"
+source:
+  - dev02:godot/gs-bot/docs/soak.md
+  - dev02:godot/game-fatal-contact/game.sh
+---
+
+短いテストは、ゲームが起動してラウンドが終わることを示します。4 分後に角にはまり込むボット、ワールドから落ちる移動体、ラウンドごとに増えるオブジェクト数は示しません。**ソーク**はゲームのボットをヘッドレスで一定のシミュレーション時間動かし、1 つの問いに答えます。短いテストでは見えない不具合が起きたか、です。
+
+## 実行する
+
+リファレンスゲームでは次のとおりです。
+
+```bash
+./game.sh soak                  # the default map, the default length
+./game.sh soak some_map 10      # a map and a number of minutes
+```
+
+ゲームの `tools/soak.tscn` を実行し、`SOAK` 行とエラーを出力し、レポートを `.godot/test-logs/soak-<map>.json` に書き、失敗した場合は非ゼロで終了します。`tools/soak.tscn` のないゲームはその旨を表示します。ほかのヘッドレス実行と同じく `--timeout` で上限がかかります。
+
+## 何を計測し、何で失敗するか
+
+`GSBotSoak` は `sample_sec` ごとに計測し、終了時にしきい値に照らして判定して、`ok` と `reasons` の一覧を持つレポートを返します。
+
+| チェック | 理由の接頭辞 | 既定値 |
+| --- | --- | --- |
+| 目標があるのに進んでいない移動体 | `stuck:` | 10 s（`max_stuck_sec`） |
+| ワールドから落ちた移動体 | `fell_out:` | 1 つも許可しない |
+| ナビゲーションメッシュから外れた、またはプレイヤーに到達できない移動体 | `off_nav:`、`unreachable:` | 上限を設定するまで無効 |
+| ウォームアップ後のオブジェクト数と静的メモリーの増加 | `leak:` | 25 % と 50 % |
+| 遅いティック | `tick cost:` | p95 が 16 ms 超 |
+| 長時間なのにキルが 1 件もない | `combat:` | 120 s 経過後 |
+
+しきい値は `GSBotSoakConfig` で、これは [`GSConfig`](/learn/godot/addons/gs-core) です。既定値、JSON ファイル、`GS_SOAK_*` 環境変数、コマンドラインの `--soak-*` の順に適用します。増加はウォームアップ後の最初の計測から測るため、マップ読み込みはリークに数えません。
+
+## ゲームに組み込む
+
+ゲームは `tools/soak.tscn` を持ち、ボット入りの通常のヘッドレスワールドを作ってハーネスを実行します。`gs-bot` に必要なのは `gs-core` だけです。動けない、落下、到達不能の検出は `gs-spawn` の `GSSpawnWatch` によるもので、ダックタイピングで渡し、なければスキップします（レポートには `"watch": false` と出ます）。
+
+```gdscript
+var soak := GSBotSoak.new(cfg)   # cfg = GSBotSoakConfig.new(), cfg.apply_cli()
+soak.movers_fn = func() -> Array: return world.bots_as_movers()   # {id, position, kind, has_goal}
+soak.stats_fn = world.combat_totals                               # {kills, deaths, damage}
+var report := await soak.run(get_tree())
+print(GSBotSoak.summary(report))
+print(GSBotSoak.report_line(report))                             # one SOAK {...} line for CI to grep
+get_tree().quit(0 if report["ok"] else 1)
+```
+
+自分でワールドを進めるホストは `step_fn` を設定し、ループで `advance(tick)` を呼びます。任意のフックは `players_fn`、`object_count_fn`、`tick_cost_fn`、`describers` で、`describe_lines()` の出力はレポートにコピーされます。
+
+<Callout type="info" title="合格を信じる前に検出器を実証する">
+gs-bot の `examples/soak_selftest.tscn` は、偽の移動体による単純なアリーナに対して、すべての検出器とレポートのスキーマを動かします。検出器が切れているために合格したソークは、良いソークとまったく同じに見えます。
+</Callout>
+
+<Related>
+- [gs-bot](/learn/godot/addons/gs-bot)
+- [最初のゲームを作る](/learn/godot/build-a-game)
+- [gs-core](/learn/godot/addons/gs-core)
+</Related>

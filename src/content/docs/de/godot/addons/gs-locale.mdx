@@ -1,0 +1,88 @@
+---
+title: "gs-locale"
+description: "Lokalisierung, die die Sprachdateien der Website selbst liest. ICU MessageFormat, CLDR-Pluralregeln, Zahlengruppierung pro Sprache, eine Fallback-Kette, die beim Schlüssel endet, und Pseudo-Lokalisierung."
+navTitle: "gs-locale"
+order: 435
+badge: new
+keywords:
+  - "locale"
+  - "localisation"
+  - "localization"
+  - "i18n"
+  - "translation"
+  - "icu"
+  - "messageformat"
+  - "plural"
+  - "cldr"
+  - "pseudo-localisation"
+source:
+  - dev02:godot/gs-locale/README.md
+  - dev02:godot/gs-locale/CLAUDE.md
+  - dev02:godot/gs-locale/docs/design.md
+---
+
+Davor **lokalisierte nichts in der Familie** etwas: Kein Addon und kein Spiel rief `TranslationServer` auf, und jeder Text auf jedem Screen war ein englisches Literal. Dabei ist die Website in neun Sprachen übersetzt und lehnt API-Anfragen mit **Schlüsseln** ab (`party.join.deny.full`) statt mit Prosa. gs-locale macht aus einem solchen Schlüssel einen Satz in der Sprache des Spielers, ohne zweite Tabelle.
+
+Benötigt `gs-core`. Sonst nichts.
+
+```gdscript
+var loc: GSLocale = GSLocaleConfig.new().make().value   # reads res://locales
+label.text = loc.t("party.ready.count", {"count": 3})
+status.text = loc.explain(result.error)                    # a website refusal, in the player's language
+```
+
+## Das Layout der Website, so gelesen wie es ist
+
+Ein Ordner pro Sprache, eine JSON-Datei pro Bereich, darin verschachtelte Objekte:
+
+```
+locales/
+  en/party.json    { "join": { "deny": { "full": "This party is full." } } }
+  de/party.json    { "join": { "deny": { "full": "Diese Party ist voll." } } }
+```
+
+Der Schlüssel einer Meldung ist der Dateiname plus ihr Pfad; `party.join.deny.full` ist also derselbe Schlüssel in der API der Website, in ihren Sprachdateien und in einem Spiel. `explain()` rendert einen `GSError`, dessen Detail so einen Schlüssel trägt, und fällt auf die englische Meldung des Fehlers zurück, wo der Katalog ihn nicht hat.
+
+Die Dateien der Website werden nicht ins Addon kopiert, denn sie ändern sich nach deren Zeitplan. Ein Spiel liefert die genutzten mit oder holt sie: [`gs-cloud`](/learn/godot/addons/gs-cloud) liefert ein Sprachpaket wie jeden anderen Inhalt.
+
+## Was es tut
+
+| | |
+| --- | --- |
+| **ICU-Meldungen** | `{user} joined.`, `{n, number}`, `select` und `plural` mit `=N` und `#`, beliebig verschachtelt: die Teilmenge, die next-intl auf der Website rendert. Ein Muster, das sich nicht parsen lässt, wird roh angezeigt. |
+| **Pluralregeln** | Die von CLDR, pro Sprache: Russisch wählt anhand der letzten ein oder zwei Ziffern unter vier Formen, Französisch zählt null zur Eins, Japanisch hat eine Form. Die Regeln folgen der Sprache des **Musters**, ein englischer Fallback für einen russischen Spieler wird also englisch gebeugt. |
+| **Zahlen** | So gruppiert, wie der Leser es erwartet: `12,500` auf Englisch, `12.500` auf Deutsch, `12 500` auf Französisch. |
+| **Fallback** | `pt-BR → pt → en → der Schlüssel selbst`. Nie ein leeres Label. `missing_keys()` listet jeden angefragten Schlüssel, den keine Sprache hatte. |
+| **Pseudo-Lokalisierung** | `--locale-pseudo true` zeigt jede Meldung mit Akzenten, geklammert und etwa ein Drittel länger: `[Ŝáɱ ĵóíñéð. ~·~·]`. Reines Englisch auf diesem Screen ist ein hartcodierter Text; eine fehlende schließende Klammer ist ein Label, das auf Deutsch abschneidet. |
+| **Prüfungen** | `catalogue.missing_in("de")` listet die Schlüssel, die einer Sprache fehlen; `catalogue.argument_mismatches("de")` findet Übersetzungen, deren Platzhalter vom englischen abweicht. |
+
+## Wo ein Spiel andockt
+
+<Params>
+  <Param name="GSLocaleConfig">
+    `language`, `default_language`, `directory`, `pseudo`, geschichtet, sodass `--locale-language de` ohne Einstellungsscreen funktioniert. `make()` lädt den Katalog und gibt den Übersetzer zurück.
+  </Param>
+  <Param name="GSLocale">
+    Der Übersetzer: `t`, `explain`, `set_locale`, `chain`, `missing_keys` und das Signal `locale_changed`. **Kein Autoload und kein Node**: Ein Server, der Meldungen für Spieler in vier Sprachen rendert, braucht vier Übersetzer. `register()` legt einen in `GSRegistry` für Code, der ihn finden will, ohne ihn zu benennen.
+  </Param>
+  <Param name="GSLocaleCatalogue">
+    locale → Schlüssel → Muster. `load_dir` liest das Layout der Website; eine fehlerhafte Datei wird nur selbst abgelehnt, mit Datei, Zeile und Meldung im Ergebnis.
+  </Param>
+  <Param name="to_translation(tag)">
+    Eine Engine-`Translation` mit nur den **argumentfreien** Meldungen, sodass ein `Control` mit Auto-Translate statischen Text aus demselben Katalog zeigt. `tr()` kennt kein ICU; ein Plural darin würde seine Klammern zeigen.
+  </Param>
+</Params>
+
+<Callout type="warning" title="Die englische Pluralregel ist in den meisten Sprachen der Website falsch">
+„1 ist Singular, alles andere Plural“ besteht jede englische Prüfung und ist in Russisch, Polnisch, Französisch und Portugiesisch falsch. Der erste Abschnitt des Selbsttests existiert, um das zu beweisen: Jede englische Prüfung besteht gegen eine Regel, die die anderen verfehlt.
+</Callout>
+
+<Callout type="info" title="Noch nicht da">
+Rechts-nach-links-Layout (die Website hat keine RTL-Sprache), Datums- und Zeitformatierung (`{d, date}` zeigt den Rohwert), Ordinalzahlen (`selectordinal` wird als Plural geparst, was bei „1st, 2nd“ falsch ist) und CJK-Font-Fallback, was eine Theme-Entscheidung ist, keine Textfrage.
+</Callout>
+
+<Related>
+- [`gs-ui`](/learn/godot/addons/gs-ui)
+- [`gs-settings`](/learn/godot/addons/gs-settings)
+- [`gs-cloud`](/learn/godot/addons/gs-cloud)
+</Related>

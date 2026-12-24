@@ -1,0 +1,70 @@
+---
+title: "gs-telemetry"
+description: "Opt-in-Spielanalytik mit deklariertem Ereignisschema, Batching, Sampling und Backoff, gesendet, wohin du willst."
+navTitle: "gs-telemetry"
+order: 482
+keywords:
+  - "telemetry"
+  - "analytics"
+  - "funnel"
+  - "crash free rate"
+  - "events"
+source:
+  - dev02:godot/gs-telemetry/README.md
+---
+
+Analytik-Ereignisse mit deklariertem Schema, begrenzter Warteschlange, Sampling pro Sitzung und Backoff, wenn dein Collector nicht erreichbar ist. Aus, bis du es einschaltest.
+
+Braucht `gs-core`. Installiere es mit `gs-bootstrap` oder kopiere `addons/gs_telemetry` und `addons/gs_core` in dein Projekt. Der Quellcode liegt unter [gamespice-platform/telemetry](https://github.com/gamespice-platform/telemetry).
+
+<Callout type="warning" title="Den Collector stellst du">
+Das Addon stellt keine HTTP-Anfrage, und die Website hat keine Ingest-Route. Es übergibt dir ein Batch in `batch_ready`; du sendest es und meldest das Ergebnis mit `shipped`. Frage Spieler nach ihrer Einwilligung und steuere `set_enabled` nach ihrer Antwort.
+</Callout>
+
+```gdscript
+var telemetry := GSTelemetry.new()
+telemetry.config = GSTelemetryConfig.from_files().value
+add_child(telemetry)
+
+telemetry.schema.declare(&"round_end", {"map": "string", "seconds": "float"})
+telemetry.batch_ready.connect(func(batch):
+    var ok: bool = await my_uploader.post(batch)   # your code
+    telemetry.shipped(ok, batch))
+
+telemetry.set_enabled(player_said_yes)
+telemetry.start_session(session_id)
+telemetry.track(&"round_end", {"map": map_name, "seconds": elapsed})
+```
+
+`track` prüft ein Ereignis gegen seine Deklaration und schlägt bei Abweichung fehl; so fällt eine umbenannte Eigenschaft auf, bevor sie eine Woche Daten verschmutzt. Das Abschalten der Telemetrie leert die Warteschlange. Ein fehlgeschlagenes Batch kommt zurück in die Warteschlange, und die Wartezeit bis zum nächsten Flush verdoppelt sich bis `max_backoff_seconds`.
+
+`flush_on_exit` löst nur ein letztes `batch_ready` aus. Ein asynchroner Upload wird vor Prozessende vielleicht nicht fertig, also speichere `queue.to_array()`, wenn ein Verlust zählt.
+
+`rollup` fasst im Speicher zusammen, was dieser Prozess erfasst hat: `define_funnel`, `funnel`, `crash_free_rate` und `top_errors`, gespeist durch `track_error`.
+
+<Callout type="info" title="Nutze main, nicht das neueste Tag">
+Die Namen auf dieser Seite liegen auf dem main-Branch und sind noch in keinem Release. Das neueste Tag, `v0.2.1`, liefert noch `addons/dot_telemetry` mit `Dot`-Klassennamen.
+</Callout>
+
+## Einstellungen
+
+| Einstellung | Standard | Wirkung |
+| --- | --- | --- |
+| `enabled` | false | Nichts wird gesammelt, bis dies true ist |
+| `flush_seconds` | 30 | Zeit zwischen Batches |
+| `batch_size` | 100 | Ereignisse pro Batch |
+| `max_queue` | 5000 | Während des Wartens gehaltene Ereignisse |
+| `max_backoff_seconds` | 600 | Längste Wartezeit nach Fehlern |
+| `flush_on_exit` | true | Flush beim Schließen oder Pausieren |
+| `sample_rate` | 1.0 | Anteil der erfassten Sitzungen |
+| `max_string` | 256 | Längste String-Eigenschaft |
+| `allow_unknown_events` | false | Ereignisse ohne Deklaration annehmen |
+
+Umgebungsvariablen `GS_TELEMETRY_*` und Flags `--telemetry-*` überschreiben die Dateien.
+
+Lege keine Namen, Adressen oder Chattexte in Eigenschaften ab.
+
+<Related>
+- [gs-stats](/learn/godot/addons/gs-stats): Spielerstatistiken, die die Website tatsächlich speichert
+- [gs-profile](/learn/godot/addons/gs-profile): wohin die Framezeit geht, nicht was Spieler getan haben
+</Related>

@@ -1,0 +1,104 @@
+---
+title: "Достижения"
+description: "Объявление собственного каталога достижений игры, регистрация разблокировок игроков и чтение достижений одного игрока, а также почему всё это никогда не затрагивает аккаунт сайта и очки сайта."
+order: 47
+keywords:
+  - "unlock"
+  - "trophy"
+  - "badge"
+  - "catalogue"
+  - "rules"
+  - "gs-achievements"
+source:
+  - src/app/api/integration/v1/achievements
+  - src/types/integration/achievements.ts
+  - src/lib/integration/achievements.ts
+---
+
+**Собственные** достижения игры: те, что объявляют и о которых сообщают её серверы. Это не достижения участника сайта (ступени, которые вы получаете за использование сайта), и здесь не начисляются очки сайта. Игрок — это собственный псевдонимный ключ учётных данных (тот же [ключ игрока с ограниченной областью](/learn/api/integration/avatars), что и везде в этом API), и он **никогда не сопоставляется с аккаунтом сайта**.
+
+Клиент — это репортер аддона [gs-achievements](/learn/godot/addons/gs-achievements), а эти структуры — его формат передачи. Как и в других интеграционных маршрутах, тело не называет ни приложение, ни сервер: чьи это достижения, решают учётные данные.
+
+## Объявление каталога
+
+<Endpoint method="POST" path="/api/integration/v1/achievements/define" auth="Integration" scope="ACHIEVEMENTS_WRITE">
+Отправляйте весь каталог один раз при каждом запуске. Идемпотентно: неизменённый каталог ничего не записывает. `PUT` тоже принимается. Учётные данные должны быть ограничены приложением или одним из его серверов.
+</Endpoint>
+
+```json
+{
+  "achievements": [
+    {
+      "id": "first_blood",
+      "name": "First blood",
+      "description": "Get a kill.",
+      "points": 10,
+      "require_all": true,
+      "rules": [{ "stat": "kills", "op": "at_least", "value": 1, "merge": "sum" }],
+      "category": "combat",
+      "hidden": false,
+      "secret": false,
+      "series": "",
+      "tier": 0
+    }
+  ]
+}
+```
+
+```json
+{ "ok": true, "created": 1, "updated": 0, "unchanged": 0 }
+```
+
+- Идентификатор — `id` (или `key`, имя в маршрутах статистики; если переданы оба, они должны совпадать). Это буквы, цифры, `.`, `_`, `:` или `-`, до 64 символов.
+- `rules` принимает от 1 до 16 условий по [статистике](/learn/api/integration/stats): `op` — `at_least`, `at_most`, `equals` или `not_equals`; `merge` — `sum`, `latest`, `highest` или `lowest`, то есть виды статистики `COUNTER`, `GAUGE`, `BEST` и `LOWEST`.
+- `points` — от 0 до 100000, по умолчанию 10; `name` по умолчанию равно id.
+- Потолки: **500 достижений на запрос и на владельца.** Один id дважды в запросе — это `400`. Те, что сайт отклоняет по имени, возвращаются в `refused`, остальные всё равно применяются.
+- Отправляемое репортером поле `app` верхнего уровня игнорируется.
+- `category` и `series` — не более 64 символов, `icon` — 128, `description` — 500, `name` — 120. `tier` — от 0 до 1000, а `hidden`, `secret` и `require_all` — булевы значения (`require_all` по умолчанию `true`). `value` правила лежит в пределах ±1e12, `op` по умолчанию `at_least`, `merge` — `sum`.
+- Учётные данные, не привязанные ни к приложению, ни к одному из его серверов, дают `400`; `define` и `unlock` принимают `POST` и `PUT`, а чтение — только `GET`.
+
+## Регистрация разблокировок
+
+<Endpoint method="POST" path="/api/integration/v1/achievements/unlock" auth="Integration" scope="ACHIEVEMENTS_WRITE">
+До **пятидесяти** строк `{ player, key, unlockedAt }` на запрос, `unlockedAt` в **секундах Unix**.
+</Endpoint>
+
+```json
+{ "unlocks": [{ "player": "…", "key": "first_blood", "unlockedAt": 1735689600 }] }
+```
+
+```json
+{ "ok": true, "unlocked": 1, "already": 0 }
+```
+
+- **Идемпотентно по игроку и ключу.** Повторный пакет ничего не меняет, а повторное сообщение о разблокировке может лишь сдвинуть её время на более раннее.
+- Достижение должно быть уже объявлено. Неизвестный ключ называется в `refused`, а остальной пакет применяется.
+- `unlockedAt` принимается в пределах 2000–2100 годов, благодаря чему миллисекунды явно отклоняются. Время в будущем не отклоняется, а приравнивается к текущему.
+- `player`, похожий на id аккаунта (`backbone:…`), отклоняется с `400` по той же причине, что и в оценках.
+- Некорректный пакет — это `400`. Репортер отбрасывает его, а не повторяет вечно.
+
+## Чтение разблокировок игрока
+
+<Endpoint method="GET" path="/api/integration/v1/achievements/player" auth="Integration" scope="ACHIEVEMENTS_READ">
+Все достижения одного игрока у владельца этих учётных данных, начиная с самых старых. `player` передаётся в строке запроса.
+</Endpoint>
+
+```json
+{
+  "ok": true,
+  "player": "…",
+  "points": 10,
+  "unlocks": [
+    { "key": "first_blood", "name": "First blood", "description": "Get a kill.",
+      "points": 10, "category": "combat", "icon": "", "unlockedAt": 1735689600 }
+  ]
+}
+```
+
+`points` — сумма по этим разблокировкам в собственных очках игры. Области разделены по той же причине, что и в любой паре: HUD, который только читает, не должен иметь возможности записывать.
+
+<Related>
+- [Статистика](/learn/api/integration/stats) — что читает правило
+- [gs-achievements](/learn/godot/addons/gs-achievements)
+- [Интеграционный API](/learn/api/integration)
+</Related>

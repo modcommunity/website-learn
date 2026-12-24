@@ -1,0 +1,181 @@
+---
+title: "Comment fonctionne l'analyse"
+description: "Découverte, protocoles de requête, la file d'analyse et ses sept niveaux, réparation des ports et les détecteurs automatiques qui signalent une fiche."
+order: 20
+badge: new
+keywords:
+  - "a2s"
+  - "query port"
+  - "spy"
+  - "uptime"
+  - "offline"
+  - "player count"
+  - "heartbeat"
+  - "ping"
+source:
+  - prisma/models/spy.prisma
+  - prisma/models/spy-scanner.prisma
+  - prisma/models/spy-seed.prisma
+  - prisma/models/spy-protocol-port.prisma
+  - src/types/server/scan_tier.ts
+  - src/lib/server/scan-queue.ts
+---
+
+L'analyseur (en interne, **Spy**) est ce qui transforme une adresse en fiche en direct. Il tourne en continu sur environ deux millions de serveurs, et la fréquence à laquelle il atteint le vôtre n'a rien d'arbitraire.
+
+## Les trois processus
+
+Un déploiement de l'analyseur exécute trois choses indépendantes :
+
+<Params>
+  <Param name="Scanners">
+    Prélèvent des serveurs dans la file des échéances et les interrogent. C'est l'essentiel du travail et la source de tout ce qui figure sur la page d'un serveur.
+  </Param>
+  <Param name="Seeds">
+    Découverte. Ils trouvent des serveurs qui ne sont pas encore dans la base. Quatre types, voir ci-dessous.
+  </Param>
+  <Param name="La file des parties">
+    Une courte file distincte pour les serveurs hébergeant une [party](/learn/parties) tierce active. Elle est séparée des analyseurs parce qu'elle ne doit pas leur disputer la rotation, elle ne crée aucun serveur et n'a donc rien à voir avec les graines, et elle est bornée par le nombre de parties actives plutôt que par la taille du parc, ce qui permet un intervalle bien plus court.
+  </Param>
+</Params>
+
+## Découverte : les quatre types de graines
+
+| Type | Trouve des serveurs en |
+| --- | --- |
+| `VMS` | Interrogeant la liste des serveurs maîtres de Valve via la Steam Web API |
+| `TS3` | Énumérant les serveurs virtuels derrière un port ServerQuery TeamSpeak 3 : un hôte en expose beaucoup sur des ports vocaux sans lien, et seul le port de requête peut les nommer |
+| `WEB` | Extrayant une liste publique de serveurs d'une page web |
+| `SWEEP` | Sondant les ports voisins d'adresses que nous détenons déjà |
+
+`SWEEP` est le plus intéressant. Tous les autres trouvent des serveurs que **quelqu'un a publiés**. Celui-ci trouve ceux que personne n'a publiés : les serveurs de jeu viennent par blocs, une machine qui en fait tourner un en fait généralement tourner d'autres sur les ports voisins. Il ne visite que des adresses déjà présentes dans la base : il n'y a pas de champ de bloc réseau et, volontairement, aucun moyen d'en ajouter.
+
+### Enrichissement
+
+Ce que produit une graine est une **affirmation**. Une requête de suivi la remplace par ce que le serveur rapporte lui-même et écarte les candidats qui ne répondent rien.
+
+Un serveur interrogé peut aussi corriger l'application sous laquelle il est classé, d'après le répertoire de jeu renvoyé par sa propre requête : le seul identifiant que son exploitant ne peut pas changer à la légère. Cette correction est **désactivée par défaut**, car elle n'est juste que lorsque la requête est la source la plus fiable : une fiche extraite qui dit « tf2 » mérite vérification ; le serveur maître de Valve a déjà répondu à la question.
+
+## Protocoles de requête
+
+| | |
+| --- | --- |
+| `A2S` | Source / GoldSrc |
+| `MINECRAFT`, `MINECRAFT_SLP` | |
+| `QUAKE3` | |
+| `GAMESPY1`–`GAMESPY4` | |
+| `FROSTBITE` | |
+| `SAMP`, `GTA_NETWORK`, `GTA_RAGE`, `FIVEM` | |
+| `SCUM`, `HYTALE_NITRADO` | |
+| `TEAMSPEAK3`, `DISCORD` | Plateformes vocales |
+| `PALWORLD_REST` | L'API REST de Palworld |
+
+`PALWORLD_REST` est à part : c'est le seul protocole qui exige un **identifiant** (le mot de passe administrateur du serveur), l'analyseur les conserve donc dans sa propre configuration locale et ignore tout serveur pour lequel il n'en a pas. Associez-le *à* `A2S` plutôt que de le remplacer : A2S répond pour tout serveur Palworld mais renvoie une liste de joueurs vide, et l'API REST est la seule source de la liste, du vrai nombre maximal de joueurs et des réglages.
+
+Les protocoles essayés, les ports, les délais d'expiration et les nouvelles tentatives se configurent **par application**. Voir [Applications](/learn/content/apps#configuration-des-serveurs).
+
+## Trouver le port de requête
+
+Le port de *requête* d'un serveur est la seule chose que la découverte ne peut pas déduire. L'adresse est publiée, le port de jeu généralement aussi, et le port de requête est celui qu'a attribué le panneau de l'hébergeur : c'est pourquoi un port de requête enregistré est parfois tout simplement faux et pointe vers un serveur voisin ou vers rien.
+
+Il y a de quoi s'orienter : chaque protocole a une poignée de ports sur lesquels il se trouve presque toujours, car les jeux ont un port par défaut et les panneaux attribuent des blocs à partir de celui-ci. Ce savoir est une table qu'un opérateur peut modifier : qui remarque qu'un nouvel hébergeur attribue des serveurs Rust en 28080 peut agir sans nouvelle version de l'analyseur.
+
+Deux passes de réparation parcourent les fiches dont le port semble faux :
+
+<Params>
+  <Param name="La passe rapide">
+    Essaie les ports probables du protocole. Répare la plupart des lignes.
+  </Param>
+  <Param name="La passe approfondie">
+    Parcourt tout l'espace des ports à **une sonde toutes les trente secondes**, seule chose qui distingue une réparation d'un balayage de ports de la machine d'autrui, et qui porte un parcours complet d'une adresse à environ 23 jours.
+
+    Aucune exécution ne dure aussi longtemps, la progression appartient donc à la **ligne** : chaque passe couvre un tronçon, note où elle s'est arrêtée et la suivante reprend de là.
+  </Param>
+</Params>
+
+Chaque passe garde son propre curseur. Ils sont indépendants : en partager un ferait qu'un tronçon profond d'une heure compterait comme une vérification rapide (masquant la ligne à la passe qui en répare le plus) et que chaque passe rapide remettrait à zéro le repos de la passe profonde, qui n'avancerait alors jamais.
+
+Les deux enregistrent leur résultat **même lorsqu'elles n'ont rien trouvé**, ce qui évite de resonder chaque nuit la même adresse sans espoir.
+
+## La file d'analyse
+
+Chaque serveur porte sa **propre échéance** et un **niveau**. La file lit « ce qui est échu, le niveau le plus urgent d'abord ».
+
+### Pourquoi pas une seule file plate
+
+L'analyseur puisait autrefois dans une liste triée par « analysé le moins récemment ». À deux millions de lignes, « tout garder frais » devient « analyser toute la table à chaque cycle », ce qui est impossible ; un ensemble de compteurs échangeait donc périodiquement tout le filtre pour donner son tour à une autre tranche de la table. Un serveur avec 200 joueurs et un propriétaire déclaré était analysé exactement au même rythme qu'une IP morte n'ayant jamais répondu.
+
+Des échéances par serveur remplacent cela. La charge cesse d'être une course et devient un réglage.
+
+### Les niveaux
+
+Classés par urgence. **Ces cadences sont des valeurs par défaut, configurables par l'opérateur** ; ce qui est fixe, c'est la *voie* où arrive chaque classe de serveur.
+
+| Niveau | Cadence | Contient |
+| :-: | --- | --- |
+| 0 | Dès que possible | Une réanalyse forcée (revendication, modérateur, personne surveillant le formulaire d'ajout) et les serveurs jamais analysés |
+| 1 | ~1 min | Le serveur revendiqué d'un **supporter** et un serveur hébergeant une **party active** |
+| 2 | ~2 min 30 | Revendiqué et en ligne |
+| 3 | ~3 min 30 | **Actif** : des joueurs en ce moment, ou vide mais habituellement utilisé |
+| 4 | ~5 min | Revendiqué et hors ligne ; vient de passer hors ligne |
+| 5 | ~10 min | En ligne et vide ; hors ligne mais depuis peu |
+| 6 | ~30 min | Hors ligne depuis longtemps |
+| 7 | ~12 h | Serveurs **signalés** et adresses n'ayant jamais répondu |
+
+Trier *uniquement* par échéance jugerait « six heures de retard sur une cadence de 24 heures » plus urgent qu'« une minute de retard sur une cadence de deux minutes » : chaque fois que l'analyseur prenait du retard, le fatras lent évinçait précisément les serveurs que les cadences doivent garder frais. La colonne de niveau l'empêche.
+
+<Callout type="info" title="Le niveau 3 est volontairement étroit">
+Il contient exactement les serveurs **allumés et utilisés** : ceux qu'un lecteur pourrait rejoindre pour y trouver une partie. Tout ce qui est seulement *intéressant* (une revendication sur un serveur éteint, une adresse tombée il y a une minute) est au niveau 4 ou en dessous. Ils partageaient autrefois cette voie, qui n'avait alors aucun nom dans lequel on puisse se reconnaître.
+</Callout>
+
+Le niveau 0 réunit volontairement deux populations. Une réanalyse **forcée** y est écrite directement avec une échéance sentinelle. Une ligne **jamais analysée** y arrive aussi, car « nous ignorons tout de cette adresse » est la seule question à laquelle une analyse répond instantanément et définitivement : une analyse la reclasse sur sa vraie cadence, le niveau 0 se vide donc et ne se remplit pas. Dans la voie, une réanalyse forcée passe toujours avant le balayage à froid.
+
+Le coût assumé : un import massif de *N* adresses place *N* lignes devant le parc planifié jusqu'à ce que chacune ait été examinée une fois.
+
+### Les serveurs signalés sont ralentis, pas exclus
+
+Un serveur [signalé](/learn/community/penalties#marquages-de-serveur) descend au niveau le plus lent au lieu d'être filtré. C'est ce qui rend les signalements **auto-réparateurs** : un serveur qui corrige ce qui l'a fait signaler est réexaminé à terme et désignalé automatiquement, sans que personne ait à le remarquer.
+
+## Détecteurs automatiques
+
+Trois contrôles s'exécutent indépendamment, et chacun possède exactement un sous-type de signalement :
+
+<Params>
+  <Param name="Filtres de scan">
+    Déclenché lors d'une analyse normale. Un nom de serveur correspondant à un motif de **mot grossier**, une adresse dans une plage de **mauvaises IP** ou un réseau dans un **mauvais ASN**.
+
+    Une liste de **bonnes IP** prime sur ceux-ci, et une table de **serveurs officiels** reconnaît les serveurs exploités par des entreprises d'après un motif de nom, une plage d'adresses ou un ASN.
+  </Param>
+  <Param name="Détection des doublons">
+    Fermes de redirection et de proxys : trop de serveurs *visibles* partageant une même IPv4.
+  </Param>
+  <Param name="Détection des faux joueurs">
+    Une population qui bouge à peine sur des milliers d'analyses. Les bornes se configurent par application, car ce qui est suspicieusement plat diffère entre un shooter à 64 places et un serveur de survie persistant.
+  </Param>
+</Params>
+
+Chaque détecteur ne peut poser et lever que **son propre** signalement et doit laisser les autres. Un signalement sans sous-type a été posé par un humain, et aucune tâche automatique n'y touche jamais. Le raisonnement figure dans [Sanctions](/learn/community/penalties#marquages-de-serveur).
+
+## Détection automatique
+
+En plus de l'état en direct, l'analyseur détermine :
+
+| Quoi | Temps de recharge |
+| --- | --- |
+| À quelle **application** appartient le serveur | Par analyseur, 5 minutes par défaut |
+| À quelle **catégorie** il appartient, d'après des motifs de nom / carte / mode de jeu | 5 minutes par défaut |
+| Dans quel **pays** il se trouve, par géolocalisation IP | 24 heures par défaut |
+
+Chacune peut être désactivée par serveur une fois que vous l'avez réglée correctement à la main (`autoDetectApp`, `autoDetectCat`, `autoDetectCountry`).
+
+La correspondance de catégorie utilise les règles de motifs de la catégorie elle-même : voir [Catégories](/learn/content/categories#motifs-de-détection-automatique).
+
+## Ce que l'analyseur n'écrase pas
+
+Un propriétaire peut reprendre un champ avec une **surcharge de requête**, et l'analyseur cesse alors de l'écrire. Voir [Signaler vos propres statistiques](/learn/servers/reporting).
+
+<Related>
+- [Signaler vos propres statistiques](/learn/servers/reporting)
+- [Signalements et sanctions des serveurs](/learn/community/penalties#marquages-de-serveur)
+- [Applications : configuration serveur](/learn/content/apps#configuration-des-serveurs)
+</Related>

@@ -1,0 +1,57 @@
+---
+title: "gs-save"
+description: "スロット、バージョン、マイグレーション、アトミックな書き込み、整合性チェックを備えたセーブ機能です。ディスクに保存するか、サインインしたプレイヤーの場合はサイトに保存します。"
+navTitle: "gs-save"
+order: 268
+keywords:
+  - "save"
+  - "cloud saves"
+  - "migrations"
+  - "slots"
+  - "GSSaveCloud"
+source:
+  - dev02:godot/gs-save/README.md
+---
+
+セーブは、小さな封筒（format、version、time、sha256）に入った JSON ペイロードです。`GSSaveSlots` は `GSSaveStore` を通じて名前付きスロットに書き込み、直前のコピーをバックアップとして残し、読み込み時にチェックサムを検証し、最新のコピーが壊れていればバックアップに切り替え、マイグレーションを実行します。
+
+必要なのは `gs-core` だけです。`gs-bootstrap` でインストールするか、`addons/gs_save` と `addons/gs_core` をコピーしてください。ソースは [gamespice-platform/save](https://github.com/gamespice-platform/save) にあります。
+
+```gdscript
+var cfg := GSSaveConfig.from_files().value
+cfg.current_version = 2
+var slots := GSSaveSlots.new(GSSaveStoreFile.new(cfg.directory, cfg.atomic_writes), cfg)
+slots.migrations.add(1, func(d: Dictionary) -> Dictionary:
+    d["gold"] = d.get("coins", 0)    # a step turns version N into N+1
+    d.erase("coins")
+    return d)
+
+var r := slots.save("slot_1", {"gold": 120})
+var loaded := slots.load_slot("slot_1")    # {payload, version, saved_at, from_backup}
+```
+
+`GSSaveAutosave` は、変更がある間は一定間隔で、また終了時や一時停止時に書き込みます。別の場所に保存するには `GSSaveStore` を書いてください。
+
+## クラウドセーブ
+
+`GSSaveCloud` は、サインインしたプレイヤーのセーブをアプリ用にサイト上に保持します。プレイヤー自身のゲームではなくゲームサーバーで動き、`SAVES_READ` と `SAVES_WRITE` のスコープを持つ `gs-auth` のバックボーンクライアントが必要です。ルートは[クラウドセーブ](/learn/api/integration/saves)にあります。
+
+```gdscript
+var cloud := GSSaveCloud.new()
+add_child(cloud)
+
+var opened := await cloud.open(key)    # the player's scoped_key; a guest has none
+if opened.ok:
+    var slots: GSSaveSlots = opened.value
+    slots.save("main", {"gold": 120})
+
+await cloud.close(key)                 # they left: sends what is unsent
+await cloud.flush_all()                # before the server quits
+```
+
+[`gs-game`](/learn/godot/addons/gs-game) 上のゲームではこのコードは不要です。モジュールの `_cloud_save_slot()` と `_cloud_save_loaded()` をオーバーライドしてください。
+
+<Related>
+- [クラウドセーブ API](/learn/api/integration/saves)
+- [`gs-settings`](/learn/godot/addons/gs-settings)
+</Related>

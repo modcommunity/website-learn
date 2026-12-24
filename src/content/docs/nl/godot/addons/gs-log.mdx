@@ -1,0 +1,131 @@
+---
+title: "gs-log"
+description: "De sinklaag voor GSLog van gs-core — een roterend bestand, een geheugenring, syslog, een databasetabel of een gehoste collector, met filtering, redactie en batching één keer vóór allemaal."
+navTitle: "gs-log"
+order: 12
+badge: new
+keywords:
+  - "logging"
+  - "log"
+  - "sink"
+  - "syslog"
+  - "Loki"
+  - "Datadog"
+  - "Seq"
+  - "OpenTelemetry"
+  - "Sentry"
+  - "redaction"
+  - "rate limit"
+source:
+  - dev02:godot/gs-log/README.md
+  - dev02:godot/gs-log/CLAUDE.md
+  - dev02:godot/gs-log/docs/design.md
+  - dev02:godot/gs-log/docs/wiring.md
+---
+
+Elke andere addon in de collectie roept al `GSLog` aan. Deze beslist waar die records daadwerkelijk heen gaan.
+
+Vereist `gs-core`.
+
+```gdscript
+var router := GSLogRouter.new()
+router.set_context({"service": "fc", "env": "prod", "host": "eu-1"})
+
+router.targets.append(GSLogTargetFile.new("user://logs", "fc"))
+router.targets.append(GSLogTargetMemory.new(512))   # the console, and bug reports
+
+add_child(router)                                    # starts on _ready
+```
+
+<Callout type="info" title="`GSLog` is de voordeur en verandert niet">
+Honderden bestanden in de familie roepen `GSLog.info(...)` aan, en geen daarvan verandert. gs-log koppelt als **sink** aan en neemt de andere helft van de vraag over: wat er met een record gebeurt nadat het is uitgezonden. Er is geen autoload — je plaatst een `GSLogRouter` waar je er een wilt.
+</Callout>
+
+## Waarom dit een addon is en niet vier regels `FileAccess`
+
+Het log van een dedicated server is een operationeel artefact: beheerders grepen erin, moderatiebesluiten worden erop gebaseerd, en op een headless machine is het de enige interface die er is. Zodra je meer dan één server draait, zijn de nuttige vragen niet meer te beantwoorden vanuit een bestand op één machine.
+
+Alles wat ergens heen sturen *veilig* maakt in plaats van alleen mogelijk, is voor elke bestemming hetzelfde, en dat is wat deze addon is:
+
+<Params>
+  <Param name="Een stortvloed mag geen storing worden">
+    Het log dat een server onder aanval produceert is niet het normale: één misvormd pakket in een lus maakt van een regel per seconde tienduizend identieke. gs-log vouwt ze samen tot één regel en een telling, begrenst de snelheid per kanaal en zegt hardop hoeveel het onderdrukte.
+  </Param>
+  <Param name="Een wachtrij moet begrensd zijn">
+    Een collector verdwijnt, het spel blijft loggen, en veertig minuten later wordt de server gedood wegens geheugengebrek — door zijn eigen logging. Elke wachtrij heeft een grens in records *en* in bytes, een dropbeleid en een registratie van wat er is gedropt.
+  </Param>
+  <Param name="Geheimen mogen niet naar buiten">
+    Een bestand op de machine van een beheerder mag een sessieticket bevatten; een gehoste dienst met web-UI en negentig dagen bewaartijd niet, en de bugmelding die iemand in een openbare tracker plakt ook niet. Redactie gebeurt één keer, vóór elke bestemming.
+  </Param>
+  <Param name="Een dode collector mag geen frames kosten">
+    Eén verzoek onderweg, een circuit dat opengaat na herhaalde fouten, en een batch die nooit geaccepteerd kan worden wordt weggegooid in plaats van eeuwig opnieuw geprobeerd vóór alles wat erachter staat.
+  </Param>
+</Params>
+
+## Niveaus zijn een belofte, geen volumeknop
+
+| Niveau | Betekent | Wie moet handelen |
+| --- | --- | --- |
+| `TRACE` | Detail per frame, pakket, entity | Niemand. Je bent nu aan het debuggen. |
+| `DEBUG` | Een beslissing of een statusovergang | Jij, later, bij het teruglezen. |
+| `INFO` | Iets dat een beheerder wil bewaren | Niemand. Het is het verslag. |
+| `WARN` | Herstelbaar, en iemand moet een keer kijken | Iemand, een keer. |
+| `ERROR` | De bewerking is mislukt | Iemand, vandaag. |
+| `FATAL` | Het proces kan niet doorgaan | Iemand, nu. |
+
+De waarde van `ERROR` zit er volledig in dat het nooit *"een speler typte een onbekend commando"* heeft betekend.
+
+<Callout type="warning" title="`FATAL` is gereserveerd, en het is een belofte">
+Het betekent dat het opstarten mislukte, de listener niet kon openen, de benodigde toestand weg is — niet "een heel erge fout". De belofte is dat er een afsluiting volgt, en die is alleen iets waard omdat hij zelden wordt gedaan: er is precies **één** `FATAL` in de hele familie. gs-log houdt zich aan zijn kant en **flusht elke bestemming zodra er een binnenkomt**, want een record dat nog in een buffer zit als het proces verdwijnt, leest niemand ooit. `log test fatal` wordt om dezelfde reden geweigerd.
+</Callout>
+
+Het niveau staat in elke regel, in elk formaat, altijd:
+
+```
+2026-09-14T04:59:08.051Z inf server   booting hostname="fc" port=27015 slots=16
+2026-09-14T04:59:09.114Z WRN vote     could not open the vote yet reason=time
+```
+
+Drie tekens op vaste breedte, zodat de berichtkolom uitlijnt in een muur van regels en het oog de hoofdletters vindt zonder te lezen.
+
+In de database zijn het **twee kolommen** — `level` als geheel getal om op te sorteren en filteren, `level_name` ernaast om te lezen. Alleen op de naam sorteren geeft `ERROR < FATAL < INFO < WARN`: alfabetisch, en bijna precies de verkeerde volgorde.
+
+## Waar records heen kunnen
+
+| Bestemming | Voor |
+| --- | --- |
+| `GSLogTargetFile` | Het roterende bestand dat elke dedicated server heeft. Leesbaar formaat of JSON-regels. |
+| `GSLogTargetMemory` | Een ringbuffer: de ingame-console, `status`-uitvoer, bugmeldingen en de breadcrumbs bij een crash. |
+| `GSLogTargetSyslog` | RFC 5424 over UDP of TCP. Luistert al op elke Linux-host en vraagt geen account. |
+| `GSLogTargetSql` | Een tabel, via elke driver met `execute(sql, params)`. Gebatchte inserts, verwijderen op bewaartijd en een tail-query. |
+| `GSLogTargetHttp` | Alles wat gehost is, met een `GSLogFormat` dat de bytes bepaalt. |
+
+## Wire-formaten
+
+| Formaat | Opmerkingen |
+| --- | --- |
+| `GSLogFormatNdjson` | Eén JSON-object per regel. Wat elke agent, pipeline en zelfgeschreven ontvanger accepteert. **Begin hier.** |
+| `GSLogFormatLoki` | De push-API van Grafana Loki, met labels bewust met lage kardinaliteit. |
+| `GSLogFormatElastic` | Elasticsearch en OpenSearch via `_bulk` — en het controleert de body, want die API antwoordt `200` als hij alles heeft geweigerd. |
+| `GSLogFormatSplunk` | De HTTP Event Collector. |
+| `GSLogFormatDatadog` | De v2-loginname. |
+| `GSLogFormatSeq` | Seq, in CLEF. Degene op deze lijst die een community in een middag zelf kan hosten. |
+| `GSLogFormatGelf` | Graylogs GELF over HTTP. |
+| `GSLogFormatOtlp` | OpenTelemetry-logs over OTLP/HTTP. Richt het op een collector en verdeel van daaruit. |
+| `GSLogFormatSentry` | Foutopvolging in plaats van logverzameling: alleen de ernstige records worden events, en de ringbuffer levert de breadcrumbs. |
+
+Een nieuwe toevoegen is één klein bestand — de body bouwen, pad en header benoemen, zeggen hoe een geslaagde respons eruitziet.
+
+## Het commando `log`
+
+`GSLogCommands` heeft de vorm die de `GSConsoleBridge` van [gs-console](/learn/godot/addons/gs-console) via duck typing accepteert, dus het past in een client- of serverconsole zonder dat gs-log van een van beide afhangt:
+
+```gdscript
+console.add_source(GSConsoleBridge.wrap(GSLogCommands.new(router), "log"))
+```
+
+<Related>
+- [gs-core](/learn/godot/addons/gs-core) — waar `GSLog` zelf leeft
+- [gs-console](/learn/godot/addons/gs-console)
+- [gs-server](/learn/godot/addons/gs-server) — het ene proces met een log dat het volgen waard is
+</Related>

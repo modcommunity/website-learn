@@ -1,0 +1,220 @@
+---
+title: gs-map
+description: "Maps als Inhalt statt als Builds — ein Katalog, eine Rotation mit Abklingzeit, ein Map-Zeitlimit mit Rock the Vote, Nominierungen und Abstimmungen und ein Loader, der über gs-cloud lädt."
+navTitle: gs-map
+badge: updated
+order: 370
+keywords:
+  - "maps"
+  - "levels"
+  - "rotation"
+  - "changelevel"
+  - "nextmap"
+  - "rtv"
+  - "nominate"
+  - "catalogue"
+  - "map sync"
+source:
+  - dev02:godot/gs-map/README.md
+  - dev02:godot/gs-map/CLAUDE.md
+  - dev02:godot/gs-map/docs/changing.md
+  - dev02:godot/gs-map/docs/rotation.md
+  - dev02:godot/gs-map/docs/content.md
+---
+
+**Ein Godot-Spiel, hundert Maps, unter Live-Spielern gewechselt.**
+
+`gs-map` behandelt Maps als Inhalt statt als Builds: Eine Map ist eine ID, eine
+Version, ein Szenenpfad und optional ein
+[`gs-cloud`](/learn/godot/addons/gs-cloud)-Pack, und ein Spiel wechselt zwischen
+hundert davon, während Spieler online sind.
+
+Benötigt `gs-core`. `gs-cloud` ist optional und wird nie importiert.
+
+Die naheliegende Alternative — hundert Godot-Projekte — sind hundert
+Export-Pipelines, hundert Kopien jedes Addons, ein Spieler, der ein ganzes Spiel
+herunterlädt, um eine Map auszuprobieren, und Rekorde, die sich nicht vergleichen
+lassen, weil jedes Projekt seine eigenen hat.
+
+```gdscript
+var session := GSMapSession.new()
+session.world_ref = GSNodeRef.of_path(^"../World")
+add_child(session)
+
+session.load_catalogue("res://maps/catalogue.json")
+await session.change_to(&"surf_beginner")
+```
+
+```json
+{
+  "format": 1,
+  "maps": [
+    {
+      "id": "surf_beginner", "version": "1.0.0", "name": "Surf Beginner",
+      "kind": "surf", "tier": 1,
+      "scene": "res://maps/surf_beginner/map.tscn",
+      "zones": "res://maps/surf_beginner/zones.json"
+    },
+    {
+      "id": "surf_kitsune", "version": "2.1.0", "kind": "surf", "tier": 6,
+      "content": "surf_pack_2024",
+      "scene": "res://packs/surf_pack_2024/kitsune/map.tscn"
+    }
+  ]
+}
+```
+
+Die zweite Map wird **ausgeliefert**: Ihre Szene liegt in einem Pack, das geholt
+und eingehängt wird, bevor die Szene geladen wird.
+
+Ein Spiel, dessen Maps als ein Pack pro Map veröffentlicht werden (`release-maps.yml` von ci), listet sie in den `maps:` seines Deskriptors als festgepinnte Schlüssel `<owner>/<map id>@<version>`, und [`gs-server`](/learn/godot/addons/gs-server) gibt sie als `GSGameManager.current_maps()` zurück. `GSMapCatalogue.add_delivered(key, scene)` macht aus jedem eine ausgelieferte Map, mit dem letzten Segment der Content-ID als der ID, die ein Spieler eintippt (darunter `GSMapDef.from_content_key`):
+
+```gdscript
+for key in server.games.current_maps():
+    catalogue.add_delivered(key, "map.tscn")
+```
+
+## Rotation, Zeitlimit und Abstimmung
+
+```gdscript
+session.rotation.mode = GSMapRotation.Mode.RANDOM
+session.rotation.cooldown = 5          # recently played, off the menu
+
+session.map_seconds = 1800.0
+session.time_limit.rtv_fraction = 0.6
+
+session.map_over.connect(func(map, reason):
+    await session.change_to(session.rotation.choose(player_count).id))
+
+session.advance(delta)                 # once per simulated tick
+session.rock_the_vote(player_id, player_count)
+```
+
+Rock the Vote braucht `time_limit.rtv_min_players` Spieler, bevor es als Abstimmung zählt; der Standard von 1 lässt einen allein auf einem Server befindlichen Spieler weiterziehen, statt auf einer Map festzusitzen, die er nicht verlassen kann. `session.follow_hibernation(server)` hält das Zeitlimit an, während ein gs-server ohne Spieler schläft, und startet es beim Aufwachen mit dem vollen Limit der Map neu (`restart_on_wake`, standardmäßig an).
+
+Der Katalog ist bewusst **nicht** die Rotation: Welche Maps es gibt und was als
+Nächstes gespielt wird, sind verschiedene Fragen, und ein Server, der sie mit
+einer Liste beantwortet, kann keine Map installiert, aber aus der Rotation haben.
+
+## Befehle auf einem Server
+
+`GSMapCommands.install(self, session, sync_host)` legt `map`, `maps` und
+`mapinfo` in eine [gs-server](/learn/godot/addons/gs-server)-Konsole, per
+Duck-Typing, sodass gs-map auch ohne ihn installierbar bleibt. `map` wechselt die
+**Map**; der Spielwechsel von gs-server ist `changelevel`, weil das zwei
+verschiedene Vorgänge sind und der schlichte Name zur schlichten Sache gehört.
+
+**`map <id>` akzeptiert eine Map, die auf dem Content-Origin liegt.** Auf einem
+Server, dessen Maps alle auf der Platte liegen, *ist* der Katalog die Menge, und
+eine unbekannte ID ist ein Tippfehler. Auf einem Server, dessen Maps über das
+Netz kommen, enthält der Katalog nur, was geholt wurde — ein frisch gestarteter
+enthält die Boot-Map und sonst nichts — daher bedeutete das Ablehnen einer
+unbekannten ID, eine Map abzulehnen, die auf dem CDN lag, noch bevor der zum
+Holen geschriebene Code überhaupt erreicht wurde. Setze `may_fetch_unknown`, und
+eine unbekannte ID geht an den Changer; ein Tippfehler wird trotzdem mit
+„Meintest du“ beantwortet, einen Austausch später, sobald das Holen leer
+zurückkommt. Es ist standardmäßig aus, sodass ein kataloggestützter Server seine
+sofortige Ablehnung behält.
+
+`map` kann im Chat getippt werden. Wer die Map wechseln darf, bestimmt das Flag
+`changemap`, wo immer die Zeile getippt wurde, und `sv_chat_commands` des Hosts
+hat das letzte Wort; setze `allow_chat_change = false` für einen Rekordserver,
+auf dem ein Mapwechsel einen bewussten Gang zur Konsole kosten soll.
+
+<Callout type="warning" title="Ein `nextmap` gibt es hier absichtlich nicht">
+[gs-vote](/learn/godot/addons/gs-vote) registriert `nextmap` und `timeleft`
+über dieselben Maps, und bei zwei Befehlen mit einem Namen gewinnt stillschweigend
+der zuletzt registrierte. `mapinfo` beantwortet beide Fragen, ohne einen Namen zu
+nehmen, den schon jemand anderes hat.
+</Callout>
+
+## Oberflächenmaterialien und Workshop-Maps
+
+`GSMapSurfaces` gibt einem Map-Generator ein Fotomaterial pro Oberflächenart (`&"brick"`, `&"asphalt"`, `&"tile_dark"` usw., fünfzehn CC0-Arten), im Weltraum gemappt, sodass per Code gebaute Boxen keine UVs brauchen. `kinds()` listet sie auf, `has_kind()` und `resolve()` bilden einen Namen ab, `material(kind, tint)` gibt das `StandardMaterial3D` zurück und `try_material()` dasselbe als `GSResult`; `metallic_scale` dreht das Metallische für einen Renderer herunter, der es übertreibt. `tools/sync-surfaces.sh` holt nur die Arten ins Projekt, die ein Spiel nutzt. Das ist API-Level 4.
+
+`GSMapCatalogue.follow_content(index, accepted_kinds)` listet die Maps auf, die die abonnierten Workshop-Packs eines Spielers liefern, mit dem Pack in ihren Labels markiert. Eine Map, die der Katalog schon unter derselben ID hat, gewinnt immer, eine `map_kind`, die das Spiel nicht akzeptiert, bleibt im Index und wird niemandem angeboten, und `unfollow_content()` beendet das.
+
+## Wo ein Spiel andockt
+
+<Params>
+  <Param name="GSMapDef in einem Katalog">
+    ID, Version, Name, Art, Tier, Szene, Zonen, Content-Pack und ein
+    `meta`-Dictionary für alles, was dein Spiel braucht. Eine JSON-Datei, die ein
+    Betreiber bearbeitet.
+  </Param>
+  <Param name="GSMapRotation / GSMapVote">
+    Was als Nächstes gespielt wird: Modi, Abklingzeiten, ein Pool, der die
+    Spielerzahl berücksichtigt, Nominierungen und eine Auszählung. Oder übergib die
+    ganze Frage über `GSVoteMapSource` an
+    [`gs-vote`](/learn/godot/addons/gs-vote).
+  </Param>
+  <Param name="GSMapTimeLimit">
+    Sekunden, Warnungen, Verlängern mit Obergrenze und der
+    Rock-the-Vote-Anteil.
+  </Param>
+  <Param name="GSMapLoader">
+    Löst eine Map zu einer Szene auf und erreicht `gs_cloud_client` **über die
+    Registry** statt über den Namen — sodass ein Projekt ohne `gs-cloud` trotzdem
+    parst und Maps von seiner Platte lädt.
+  </Param>
+  <Param name="GSMapSyncHost.send_fn / GSMapSyncClient.send_fn" type="Callable">
+    Wie ein Mapwechsel die Clients erreicht: Ankündigen, Fortschritt, Bereit,
+    Laden, Abbrechen. `on_timeout_fn` entscheidet, was mit einem Nachzügler
+    geschieht.
+  </Param>
+  <Param name="GSMapSyncClient.accept_unknown_maps">
+    Was ein Client auf das Wort eines Hosts hin lädt. Standardmäßig an und sicher,
+    weil ein Host sagen darf, *welche* Map, niemals, was die Map ist: Eine Map, die
+    der Client nicht hat, muss ausgelieferter Content sein. Ein Spiel, dessen Maps
+    Daten sind, die eine Szene im eigenen Build liest, listet diese Szene in
+    `trusted_template_scenes`, und jeder pfadförmige String im `meta` der
+    ausgelieferten Map (`template_path_keys`) ist auf ihr Pack beschränkt.
+  </Param>
+  <Param name="Was der erste echte Transport geklärt hat">
+    Map-Sync über gs-net in einem echten Spiel zu betreiben, hat die Ränder des
+    Protokolls geklärt: Ein Peer, der mitten in einer Map beitritt und Bereit
+    meldet, wird mit einem Laden beantwortet, einmal pro Peer und Map; ein Wechsel
+    wartet nur auf die Peers, die bei seinem Beginn registriert waren, sodass ein
+    Neuzugang ihn nicht aufhalten kann; ein abgelehntes Laden übernimmt die
+    abgelehnte Map nicht mehr; ein Laden, das sein eigenes Holen überholt, wartet
+    auf das Holen; und Fortschrittsmeldungen werden durch `progress_interval_sec`
+    gedrosselt. Eine ausgelieferte Map, an die sich der Client erinnert, wird
+    sowohl an der `content_version` ihres Packs als auch an ihrer eigenen `version`
+    verglichen, weil eine neu veröffentlichte Map die zweite behält und die erste
+    ändert — nur an `version` verglichen, spielte ein Client mit dem alten Pack die
+    alte Geometrie.
+  </Param>
+  <Param name="Signale">
+    `changing`, `changed`, `change_failed`, `change_finished`,
+    `change_aborted`, `fetching`, `fetch_progress`, `fetch_failed`,
+    `content_ready`, `sync_progress`, `peer_progress`, `peer_timed_out`,
+    `map_over`, `time_warning`, `extended`, `rocked`, `opened`, `voted`,
+    `closed`.
+  </Param>
+</Params>
+
+<Callout type="warning" title="Ein Mapwechsel ist kein Spielwechsel">
+Ein **Spiel** zu wechseln ersetzt das Modul, das Netcode und die Szene des Clients
+und schickt alle durch den Signon. Eine **Map** zu wechseln ersetzt die Welt und
+sonst nichts und passiert alle paar Minuten. `addons/gs_map/net/` ist bewusst ein
+eigenes Protokoll statt des Spielwechsels von gs-server.
+
+Bevor es das gab, tauschte `GSMapSession` die Welt im eigenen Prozess und sagte
+keinem Peer etwas — sodass ein Dedicated Server beim Mapwechsel jeden Client in
+einer Welt spielen ließ, die es nicht mehr gab.
+</Callout>
+
+<Callout type="info" title="`ensure` und `is_mounted`, nicht `acquire` und `is_ready`">
+Der Loader fragt einen Cloud-Client seit dem Tag seiner Entstehung nach
+`ensure(content_id, version)` und `is_mounted(content_id, version)`. Als
+`gs-cloud` ein anderes Paar anbot, scheiterte jede *ausgelieferte* Map mit „the
+registered cloud client does not speak the content interface“ — und der einzige
+Loader-Test lief ganz ohne Cloud-Client, nahm also den Zweig, der auf die Platte
+zurückfällt, und bestand.
+</Callout>
+
+<Related>
+- [`gs-cloud`](/learn/godot/addons/gs-cloud)
+- [`gs-timer`](/learn/godot/addons/gs-timer) — die Zonen, die eine Map trägt
+- [`gs-vote`](/learn/godot/addons/gs-vote)
+</Related>

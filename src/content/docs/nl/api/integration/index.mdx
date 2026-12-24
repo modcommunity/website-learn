@@ -1,0 +1,361 @@
+---
+title: Integratie-API
+description: "Hoe een gameserverplugin of gamemod de status aan ons doorgeeft: wat die kan, wat die bewust niet kan en hoe je die authenticeert."
+order: 50
+source:
+  - docs/api/integration-api.md
+---
+
+Via de integratie-API geeft een **gameserverplugin of een gamemod** de status aan
+ons door: wie er in een party zit, welke map draait, wat iedereen scoorde en wat er
+in de chat van het spel is gezegd.
+
+Ze is bewust niet hetzelfde als de [openbare content-API](/learn/api/content). Die
+laat een *persoon* scripten wat hij in de browser zou kunnen doen. Deze laat een
+*programma*, draaiend op een machine die de eigenaar niet per se als enige beheert,
+feiten melden over **één specifiek content-item** en verder niets.
+
+**Basis-URL:** `https://api.moddingcommunity.com/api/integration/v1`. Alles is
+JSON. Het apex-adres wordt doorgestuurd naar dezelfde dienst en blijft werken, zie
+[de API-index](/learn/api#de-apis-staan-op-hun-eigen-origin).
+
+Beheer je inloggegevens onder **Dashboard → Integrations**.
+
+![Het formulier New integration met Name, Acts for, Item, Authentication en Permissions](/learn/img/api/integrations.webp)
+
+| Veld | Wat je invult |
+| --- | --- |
+| **Name** | Een label voor jezelf, bijvoorbeeld de server waarop ze draait |
+| **Acts for** | Het soort item: app, server, mod, asset, artikel, community, collectie, groep of servermap |
+| **Item** | Zoek op naam. Alleen items die van jou zijn of waartoe je volledige toegang hebt, kunnen worden gekozen |
+| **Authentication** | **Bearer token** of **Signed assertion (Ed25519)** |
+| **Permissions** | De [scopes](#scopes) die ze heeft. Geef alleen wat nodig is |
+
+<Cards>
+  <Card title="Parties" href="/learn/api/integration/parties">
+    Status, sessies, matches, aanmaken en beëindigen, en de ledenlijst van een party
+    lezen.
+  </Card>
+  <Card title="Servers" href="/learn/servers/reporting">
+    Je eigen statistieken en spelerslijst melden. Deze twee staan buiten `/v1`, en
+    het is goed te weten waarom.
+  </Card>
+  <Card title="Chat" href="/learn/api/integration/chat">
+    De chat in het spel doorsturen naar de site en de sitechat terug het spel in
+    voeren.
+  </Card>
+  <Card title="Ranglijsten" href="/learn/api/integration/leaderboards">
+    De eigen lijsten van het spel declareren, inzendingen doen en een pagina ervan
+    teruglezen voor een HUD in de client.
+  </Card>
+  <Card title="Statistieken" href="/learn/api/integration/stats">
+    Cijfers per speler die het spel bijhoudt (tellers, meters en records) en hoe een
+    meting wordt gecombineerd met de opgeslagen waarde.
+  </Card>
+  <Card title="Skillratings" href="/learn/api/integration/ratings">
+    De wachtrijen van het spel declareren, afgelopen matches insturen en ratings
+    teruglezen voor een matchmaker.
+  </Card>
+  <Card title="Achievements" href="/learn/api/integration/achievements">
+    De eigen achievementcatalogus van een spel, de ontgrendelingen van spelers en
+    het teruglezen van die van één speler.
+  </Card>
+  <Card title="Avatars" href="/learn/api/integration/avatars">
+    De avatar van een speler lezen en publiceren via zijn beperkte sleutel, zodat
+    die hem naar je server volgt.
+  </Card>
+  <Card title="Spelersprofielen" href="/learn/api/integration/profiles">
+    Het spelprofiel van een speler per bereik, en de openbare helft die een
+    scorebord leest.
+  </Card>
+  <Card title="Cloudsaves" href="/learn/api/integration/saves">
+    De opslaggegevens van een speler voor je app, gelezen en geschreven door de
+    gameserver.
+  </Card>
+  <Card title="Bans en mutes" href="/learn/api/integration/moderation">
+    De bans en mutes van een spel, gedeeld door al zijn servers, met actieve
+    sitebrede straffen.
+  </Card>
+  <Card title="Winkel" href="/learn/api/integration/store">
+    Wat te koop is en wat een speler bezit, ondertekend zodat een server het kan
+    controleren.
+  </Card>
+  <Card title="App-punten" href="/learn/api/integration/points">
+    Ondertekende gebeurtenissen van de servers van een spel die de eigen valuta
+    ervan opleveren.
+  </Card>
+  <Card title="Serveraanmelding" href="/learn/api/integration/enrolment">
+    Hoe een server bij de eerste start zijn token krijgt.
+  </Card>
+</Cards>
+
+## Waarom ze bestaat
+
+Het partysysteem kent drie integratieniveaus, en die bepalen hoeveel we mogen
+geloven:
+
+| Niveau | Wat het betekent |
+| --- | --- |
+| `NATIVE` | Volledig ingebouwd. Speelbaar in de browser via de webloader van de app, en de status is gezaghebbend |
+| `THIRD_PARTY_SUPPORTED` | Niet native geïntegreerd, maar een mod meldt via **deze API**, dus ledenlijst en scores zijn gezaghebbend |
+| `THIRD_PARTY` | Niets geïntegreerd. Wie er in het spel zit, leiden we af door weergavenamen te vergelijken met de spelerslijst van de queryserver |
+
+**Met deze API gaat een spel van de derde rij naar de tweede.** De site markeert de
+ledenlijst van een `THIRD_PARTY`-party overal als een schatting; een ondersteunde
+wordt als feit getoond. Zie [Techniekniveaus](/learn/parties/tech-levels).
+
+## Authenticatie
+
+```
+Authorization: Bearer tmci_xxxxxxxxxxxxxxxxxxxxxxxx
+```
+
+Een losse header `X-TMC-Integration: <token>` wordt ook geaccepteerd, voor
+HTTP-clients die `Authorization` niet kunnen instellen.
+
+Integratietokens beginnen met `tmci_`, bewust een **andere naamruimte** dan `tmc_`
+van de content-API, zodat inloggegevens nooit bij het verkeerde oppervlak kunnen
+worden aangeboden.
+
+[Ondertekende Ed25519-assertions](/learn/api/authentication#ondertekende-assertions-ed25519)
+zijn de sterkere optie en zijn hier ook beschikbaar.
+
+Het maakt niet uit welke header het token droeg; de vorm van het token bepaalt de route: `tmci_` gevolgd door 64 hexadecimale tekens is een bearer-geheim, drie door gs gescheiden segmenten zijn een ondertekende assertion, en al het andere wordt geweigerd voordat de database wordt aangeraakt.
+
+Een requestbody is JSON van maximaal 512 KB. Een route zonder body (elke `GET`) leest de invoer uit de querystring, waarbij alleen `ts`, `offset` en `limit` getallen worden.
+
+### Weigeringen
+
+Elke authenticatiefout stuurt dezelfde body, `{ "error": "Unauthorized." }`, wat de oorzaak ook is, en de oorzaak komt in het requestlogboek van de eigenaar:
+
+| Status | Oorzaak |
+| --- | --- |
+| `401` | Geen token, een misvormd of onbekend token, of een handtekening die niet klopt |
+| `403` | De inloggegevens zijn ingetrokken of inactief, verlopen, komen van een adres buiten de allowlist, of missen een scope die de route nodig heeft (**alle** scopes van de route zijn vereist) |
+| `429` | Het requestbudget per inloggegeven of per adres is overschreden; de body zegt nog steeds `Unauthorized.` |
+| `400` | Een `ts` die meer dan vijf minuten van onze klok afwijkt, of een al eerder geziene nonce of `jti` |
+
+Een payload die niet door de validatie komt is de enige uitzondering: `400` met `{ "error": "Invalid payload.", "detail": "…" }`. Een interne fout is een `500` met `{ "error": "Internal error." }` en niets meer. Geen enkel antwoord is cachebaar.
+
+## Scopes
+
+Elke integratie is gebonden aan **precies één content-item** (in de praktijk een
+app of een server) en een set scopes:
+
+| Scope | Staat toe |
+| --- | --- |
+| `PARTY_READ` | Een party, de ledenlijst en de rondes lezen |
+| `PARTY_WRITE` | Parties aanmaken en beëindigen |
+| `PARTY_STATE` | De huidige map, modus en spelerslijst melden |
+| `PARTY_SESSION` | Exacte tijden van deelnemen en vertrekken melden |
+| `PARTY_STATS` | Scores per speler en per ronde melden |
+| `CHAT_READ` | De party- of serverchat lezen |
+| `CHAT_WRITE` | Chat uit het spel doorsturen naar de site |
+| `USER_LOOKUP` | Een naam in het spel aan een lid koppelen, **alleen binnen de eigen parties** |
+| `ITEM_READ` | De openbare metadata van het item lezen |
+| `SERVER_STATS` | De live statistieken van de server zelf melden |
+| `SERVER_USERS` | De huidige spelerslijst van de server melden |
+| `LEADERBOARD_READ` | De ranglijsten van het item lezen |
+| `LEADERBOARD_WRITE` | Ranglijsten declareren en er inzendingen op doen |
+| `STATS_READ` | De statistieken per speler van het item lezen |
+| `STATS_WRITE` | Statistieken declareren en metingen insturen |
+| `AVATAR_READ` | De avatar van een speler lezen via de beperkte sleutel die aan deze inloggegevens is gegeven |
+| `AVATAR_WRITE` | De avatar van een speler namens hem publiceren of wissen |
+| `RATING_READ` | Skillratings van spelers in de wachtrijen van het item lezen |
+| `RATING_WRITE` | Wachtrijen declareren en afgelopen matches insturen voor rating |
+| `ACHIEVEMENTS_READ` | De ontgrendelingen van een speler in de catalogus van het item lezen |
+| `ACHIEVEMENTS_WRITE` | De catalogus declareren en ontgrendelingen insturen |
+| `PROFILE_READ` | Het spelprofiel van een speler lezen via de beperkte sleutel die aan deze inloggegevens is gegeven |
+| `PROFILE_WRITE` | Dat profiel schrijven |
+| `SAVES_READ` | De cloudsaves van een speler voor deze app lezen via de beperkte sleutel die aan deze inloggegevens is gegeven |
+| `SAVES_WRITE` | Die saves schrijven en verwijderen |
+| `STORE_READ` | Winkelitems, de rechten van een speler en de wijzigingsfeed lezen |
+| `POINTS_WRITE` | Ondertekende app-punten-gebeurtenissen insturen, vanaf een dedicated server |
+| `MODERATION_READ` | De bans en mutes van spel en server lezen, en actieve sitebrede straffen voor spelers waarvoor er een sleutel is |
+| `MODERATION_WRITE` | De eigen bans en mutes van het item uitvaardigen en opheffen |
+| `MAP_DATA_READ` | De mapdata-bundels van het spel lezen |
+| `MAP_DATA_WRITE` | Mapdata-bundels publiceren |
+| `LISTING_WRITE` | De vermelding van het spel importeren, met inloggegevens van een spel |
+
+Inloggegevens met serverbereik mogen alleen parties **op die server** aanraken,
+die met app-bereik alleen parties **van die app**. Al het andere (bijvoorbeeld
+inloggegevens met mod-bereik die partystatus proberen te melden) wordt geweigerd.
+
+Scopes zijn optelbaar en bewust fijnmazig: een melder voor map-rotatie heeft
+`PARTY_STATE` nodig en niets anders, en mag de ledenlijst niet kunnen lezen of in
+de chat kunnen posten.
+
+**Lezen en schrijven zijn bij elk paar gescheiden**, steeds om dezelfde reden: een
+HUD die de top tien toont mag nooit kunnen insturen, en een melder die alleen
+instuurt mag niet elke speler die ooit scoorde kunnen opsommen.
+
+<Callout type="info" title="SERVER_USERS staat bewust los van SERVER_STATS">
+Een spelerslijst is persoonsgegevens van derden. Een plugin die een *aantal*
+spelers meldt, mag hen niet als bijwerking ook kunnen noemen.
+</Callout>
+
+## De twee harde regels
+
+Lees deze voordat je code schrijft, want dit zijn de twee dingen die je het meest
+zullen verrassen.
+
+### 1. Je kunt niemand lid van een party maken
+
+Een melder stuurt wat hij weet: een weergavenaam en een platform-id als die er is.
+We vergelijken dat met leden die **zelf al op de site aan de party hebben
+deelgenomen**. Een speler die we niet kunnen koppelen wordt een niet-gekoppelde
+regel op het scorebord, nooit een lid.
+
+Als een gameserver mocht beweren "speler X is gebruiker Y", zou die elk account in
+elke party kunnen zetten en er speeltijd aan toekennen.
+
+Koppelen gebeurt op volgorde van betrouwbaarheid:
+
+1. **Steam-id**, opgelost via de eigen gegevens van de speler op de server van de
+   party. De enige aanwijzing die een identificatie is en geen label.
+2. **De onthouden naam in het spel** van een eerdere geslaagde koppeling.
+3. **De weergave- of gebruikersnaam op de site**, hoofdletterongevoelig.
+
+Een naam die bij meer dan één lid past, wordt aan **niemand** toegewezen. Gokken
+tussen twee kandidaten zou de score van de een aan de ander toekennen, en een fout
+antwoord is erger dan geen antwoord.
+
+### 2. Status is absoluut, niet incrementeel
+
+Stuur elke tick de **volledige** spelerslijst. Wij verzoenen die: spelers in het
+rapport worden als aanwezig gemarkeerd en ontbrekende als niet aanwezig.
+
+Een incrementeel protocol zou vereisen dat je de aflevering van elke join en leave
+garandeert, en één verloren pakket zou iemand voor altijd "in" een party laten.
+
+*In de party* zijn (een lobby op onze site) en *met het spel verbonden* zijn, zijn
+verschillende dingen, en deze API meldt altijd alleen het tweede. Een speler die in
+een statusrapport ontbreekt, wordt als niet in het spel gemarkeerd; hij wordt
+**niet** uit de party verwijderd.
+
+## `GET /me`
+
+<Endpoint method="GET" path="/api/integration/v1/me" auth="Integration">
+Controle van identiteit en mogelijkheden. Heeft **geen scope** nodig, dus dit is de
+juiste eerste aanroep bij het aansluiten van een plugin.
+</Endpoint>
+
+```json
+{
+  "ok": true,
+  "integrationId": "12",
+  "ownerId": "clx…",
+  "scopes": ["PARTY_READ", "PARTY_STATE"],
+  "target": { "kind": "server", "id": 4821 },
+  "rateLimit": 600,
+  "serverTime": 1753822800
+}
+```
+
+`serverTime` is er zodat je je klok met de onze kunt vergelijken **voordat** je tijdstempels gaat sturen.
+
+## Andere routes
+
+De paden staan onder de basis-URL hierboven.
+
+### Instellingen
+
+`GET /settings` vereist geldige inloggegevens en geen scope. Het antwoordt met
+`appId` en de openbare instellingen van elke sectie met hun versie. Het stuurt een
+`ETag`; stuur die terug als `If-None-Match` voor een `304`.
+
+### Controle van spelerslogin
+
+`POST /player/introspect` met `{ "access_token" }` (8 tot 512 tekens) vereist
+`USER_LOOKUP`. Het accepteert een jointoken of een toegangstoken van het spel en
+antwoordt `{ "user": { "key", "name", "username" } }`. Een verlopen token is een
+`401` met `code: "token_expired"`; een token voor een andere audience of app is een
+`403`.
+
+### Partyreserveringen
+
+`GET /party/reservation` (`PARTY_READ`) antwoordt `{ ok, reservation }`, waarbij
+`reservation` `null` kan zijn. `POST /party/reservation/release` met
+`{ "reservationId" }` (`PARTY_WRITE`) antwoordt `{ ok, released }`; `404` betekent
+dat zo'n reservering niet bestaat en `409` dat ze nog niet actief is. Beide vereisen
+inloggegevens van een server.
+
+### Mapdata
+
+| Route | Scope | Invoer |
+| --- | --- | --- |
+| `GET /map-data` | `MAP_DATA_READ` | `game`, `map`, `offset`, `limit` (standaard 50) |
+| `GET /map-data/bundle` | `MAP_DATA_READ` | `game`, `map`, `version` |
+| `PUT /map-data/bundle` | `MAP_DATA_WRITE` | `format`, `schema`, `game`, `map: {id, version, digest}`, `sections`, `meta` |
+
+Een bundel is hoogstens 4 MiB. Een nieuwe publiceren antwoordt `201`, anders `200`.
+
+### Imports
+
+`POST` of `PUT` met `{ "doc", "apply" }`, waarbij `apply` standaard `true` is. Het
+antwoord is `{ ok, applied, plan }`, en `apply: false` toont het plan zonder iets te
+wijzigen. Alle drie vereisen inloggegevens van een spel, niet van een server.
+
+| Route | Scope |
+| --- | --- |
+| `/listing/import` | `LISTING_WRITE` |
+| `/achievements/defs-import` | `ACHIEVEMENTS_WRITE` |
+| `/leaderboard/defs-import` | `LEADERBOARD_WRITE` |
+
+`GET /stats/defs-export` (`STATS_READ`) geeft de definities van de statistieken.
+
+### Statistiekbatches
+
+`POST /stats/v2/submit` (`STATS_WRITE`) neemt `v: 2`, een optionele `batch`-UUID,
+`sessions`, `kills` en een verplichte lijst `players`. Eén request bevat hoogstens
+50 spelers, 200 sessies en 200 kills. Een `409` betekent dat dezelfde batch nog
+wordt verwerkt, dus probeer het zo opnieuw.
+
+### Zelfregistratie van servers
+
+Deze vereisen geen inloggegevens en zijn per bronadres begrensd. Ze vermelden een
+server die niet met de hand is toegevoegd.
+
+| Route | Body | Antwoord |
+| --- | --- | --- |
+| `POST /server/register` | `protocol: 1`, `app`, `port`, optioneel `query_port`, `enet_port`, `version`, `name`, `map`, `players`, `bots`, `max_players`, `password` | `201` met `registration`, `challenge`, `query_address`, `expires_in` (600 seconden) |
+| `POST /server/register/complete` | `registration` | `200` met `server_id`, `token`, `port`, `heartbeat_sec`; `202` betekent opnieuw vragen |
+| `POST /server/register/heartbeat` | `token`, `name`, `map`, `players`, `bots`, `max_players`, `password` | `200` met `heartbeat_sec` (60) |
+| `POST /server/register/remove` | `token` | `200` |
+
+Publiceer tussen de eerste twee aanroepen `challenge` in de A2S-regels die op de
+querypoort worden beantwoord. De vermelding blijft 180 seconden na een heartbeat
+actief, en het token werkt alleen vanaf het adres dat zich registreerde.
+
+## Er zijn geen Discord-endpoints
+
+Er waren er vier, onder een scope `DISCORD_BOT`. Ze zijn verwijderd, net als de
+scope. De bot spreekt helemaal geen HTTP meer met de site: hij verbindt rechtstreeks
+met de worker via hetzelfde privétransport dat de serverscanner gebruikt.
+
+De reden is goed om te weten als je je eigen melder ontwerpt: de bot was hier de
+enige credential waarvan de payload **zijn eigen doel benoemde**. Alle andere in
+deze API zijn aan één item vastgepind, zodat een id in de body nog maar één gemiste
+controle verwijderd zou zijn van een gelekt token dat de hele tabel herschrijft. Zo
+had de bot nooit kunnen werken: één bot bedient elke guild die hem installeert,
+guilds worden toegevoegd en verwijderd door mensen van wie we nooit horen, en hij
+kan nergens een geheim per guild bewaren.
+
+Een Discord-server als *gebruiker* vermelden gaat via de guildkiezer op de pagina
+om een server toe te voegen, en dat is niet veranderd.
+
+## Intrekken
+
+**Dashboard → Integrations → Revoke** maakt de inloggegevens direct en definitief
+onbruikbaar. Bij intrekken wordt de opgeslagen hash vervangen door een waarde die
+niets kan voortbrengen, dus het token is dood als eigenschap van de inloggegevens
+zelf en niet als een status die iemand moet onthouden te controleren: de rij
+terugzetten wekt het niet opnieuw tot leven.
+
+Revoke behoudt het requestlogboek. **Delete** verwijdert beide.
+
+<Related>
+- [Een spel integreren](/learn/parties/integration) — de conceptuele uitleg
+- [Authenticatie](/learn/api/authentication)
+- [Rate limits](/learn/api/rate-limits#integraties)
+</Related>

@@ -1,0 +1,119 @@
+---
+title: "gs-combat"
+description: "Godot シューター向けの体力・ダメージ・ヒット登録。解析的ヒットボックス、決定的な拡散、ラグ補償付きのヒット登録、そしてあらゆる射撃を 1 つのルールでダメージに変換するリゾルバーです。"
+navTitle: "gs-combat"
+order: 230
+keywords:
+  - "weapons"
+  - "damage"
+  - "health"
+  - "armour"
+  - "hitbox"
+  - "headshot"
+  - "spread"
+  - "recoil"
+  - "hit registration"
+  - "lag compensation"
+  - "friendly fire"
+source:
+  - dev02:godot/gs-combat/README.md
+  - dev02:godot/gs-combat/CLAUDE.md
+  - dev02:godot/gs-combat/docs/design.md
+---
+
+`gs-combat` は射撃をダメージに解決します。解析的ヒットボックス、決定的な拡散、ラグ補償を、1 つのルールで、1 回だけ適用します。射撃が*起きた*ことを決めるのは武器で、何に当たったかを決めるのがここです。
+
+`gs-core` が必要です。**もう武器が何かを知りません**。プレイヤーが持って使うものは [`gs-weapon`](/learn/godot/addons/gs-weapon) に移り、`GSShot` が自身のダメージ、射程、スプラッシュを表すため、弓、投げた爆薬、罠、タレット、環境ハザードもライフルと同じように射撃を作れます。
+
+```gdscript
+# Once, on the server.
+var combat := GSCombatManager.new()
+combat.trace = GSTracePhysics.for_world(get_world_3d())
+combat.rules = GSDamageRules.strict()
+add_child(combat)
+
+# Per shootable entity.
+hitbox_set.register_with(combat, player_id)
+combat.register_health(player_id, health)
+
+# Per shot. Anything can build one; gs-weapon is what usually does.
+var shot := GSShot.make(&"rifle", player_id, tick, index)
+shot.origin = eye_position
+shot.direction = aim
+shot.damage = 25.0
+shot.max_range = 200.0
+shot.scatter()
+
+if is_server:
+    combat.resolve_shot(shot, client_view_tick)
+```
+
+射撃を作ったものは所有クライアントでもサーバーでも同じように動き、拡散は乱数ストリームからの抽選ではなく**射撃のハッシュ**なので、同じ入力から両者は同じ射撃にたどり着きます。
+
+`GSCombatManager.resolve_shot()` はどのピアでも射撃をトレースしますが、ダメージを適用するのは `is_authority` が設定されている場所だけです。自分の射撃を自分で解決するクライアントは、誰が死ぬかを決めるクライアントになってしまいます。
+
+## 設計の軸となった 3 つの失敗パターン
+
+**自分自身と一致する射撃。** `RandomNumberGenerator` による拡散は、射撃を予測したクライアント、再実行したサーバー、そして照合のリプレイごとに違うパターンになります。`GSSpread` は (射手, ティック, 射撃, ペレット) の純粋関数なので、3 者とも一致します。
+
+**壁を抜ける射撃。** ワールドのジオメトリとエンティティのヒットボックスは一緒にトレースされ、ワールドへのヒットが探索を短くし、ヒットボックスと壁面が同距離なら壁が勝ちます。遮蔽物に張り付くプレイヤーは壁越しに撃たれません。
+
+**漏れる巻き戻し。** ラグ補償はレベル内の全ヒットボックスを過去に動かします。`resolve_shot()` のすべての出口がそれを元に戻します。**拒否の経路も含めてです**。戻されない巻き戻しはワールドを過去に置き去りにし、全員の射撃が黙って外れ始めるという症状になります。
+
+**射線上の味方。** 射撃は、ヒットボックスがすでに銃口を含んでいる味方（車両内の同乗者や射手に密着している人）を通り抜けます。そうしないと射撃がすぐに当たるか遮られるためです。サーバー cvar `mp_teammate_passthrough` はこれを広げます。`0` は味方に当たり射撃を遮る、`1`（既定）は銃口にいる味方だけを通る、`2` は射線上のすべての味方を通る、です。`GSCombatManager.bind_cvars` で登録すると `GSDamageRules` がライブで同期されます。`cvar_specs()` は独自の方法で登録するホスト向けに同じ cvar をデータとして返します。gs-server の `FLAG_REPLICATED` で登録し、各クライアントのマネージャーで `follow_cvars(source)` を呼べば、クライアントはサーバーが解決する射撃を予測できます。「誰が誰の中に立てるか」がチームの問題でないゲームは `pass_through_fn` を割り当てます。
+
+**無視される登録はそう通知されます。** エンティティ ID 0（予約済み。ネットワーク ID が付いてから登録してください）や null ノードでの `register_hitboxes` と `register_health` は、以前は黙って消えていましたが、今は `GSLog` で警告を記録し、数えられます。
+
+## ゲームが組み込む場所
+
+<Params>
+  <Param name="GSShot">
+    発射された 1 つのもので、自身のダメージ、射程、スプラッシュを表します。通常は [`gs-weapon`](/learn/godot/addons/gs-weapon) が作り、ほかにもダメージを与えるものなら何でも作れます。
+  </Param>
+  <Param name="GSHealth">
+    体力、アーマー、回復、スポーン保護。リプレイできるようティックで数えます。`cannot_die` は管理者の buddha モード向けに、殺さずにダメージを与えます。
+  </Param>
+  <Param name="GSDamageType">
+    距離減衰、アーマー分担、自己ダメージと味方ダメージの倍率。ゲーム側で独自に追加できます。
+  </Param>
+  <Param name="GSHitGroup">
+    名前付きの体の部位とその倍率。**enum ではなく表**なので、尻尾や四本脚のあるゲームでも何もフォークせずに済みます。
+  </Param>
+  <Param name="GSDamageRules + GSDamageResolver.adjust" type="Callable">
+    フレンドリーファイア、自己ダメージ、ヒットグループ、距離減衰、クランプを、1 つの順序で 1 回だけ適用します。`adjust` は最後の `maximum` と `minimum` へのクランプを除くすべてのルールの後に実行され、`team_of` によって誰がどちらの側かを知ります。
+  </Param>
+  <Param name="GSTrace のサブクラス">
+    `_world_ray` **だけです**。ヒットボックスの走査、壁との同点処理、復元は基底クラスが担います。実ワールドには `GSTracePhysics`、ヘッドレスには `GSTraceFlat` があり、両方あるからこそ全体にオフラインのテストスイートがあります。
+  </Param>
+  <Param name="GSCombatManager.rewind_fn / restore_fn" type="Callable">
+    2 つの代入でラグ補償が有効になります。
+
+    ```gdscript
+    combat.rewind_fn = func(view_tick: float) -> void:
+        net.history.rewind(net.registry.all(), int(view_tick), net.clock.tick)
+    combat.restore_fn = net.history.restore
+    ```
+
+    未設定の場合、射撃は現在に対して解決されます。ホスト自身の射撃には正しく、遅延のある射手には誤りです。
+  </Param>
+  <Param name="GSHitbox / GSHitboxSet">
+    カプセル、ボックス、球を、物理サーバーを通さず、レイに対して解析的に判定します。
+  </Param>
+  <Param name="GSCombatNetSync">
+    何をレプリケートするか。`gs-net` の型は名指ししません。
+  </Param>
+  <Param name="シグナル">
+    `shot_resolved`、`shot_refused`、`damaged`、`damage_applied`、`healed`、`armour_changed`、`died`、`revived`、`entity_killed`。発射、リロード、弾薬のシグナルは [`gs-weapon`](/learn/godot/addons/gs-weapon) のものです。
+  </Param>
+</Params>
+
+<Callout type="warning" title="最大値の大きさの検査は半月でも通る">
+`GSSpread.unit()` はかつて 63 ビットのミキサー出力を 40 右シフトして 24 ビットをマスクしていましたが、残るのは 23 ビットなので、0.5 を超える値を返すことがありませんでした。ショットガンのパターンはすべて照準の片側の半月になり、コーンは指定角度の 1/√2 にしか届きませんでした。ここでは見えず、[`gs-2d`](/learn/godot/addons/gs-2d) では明らかでした。同じ行が散った全ペレットをワールドの片隅に置いていたのです。散布のテストを書くなら、大きさではなく**象限**を確認してください。
+</Callout>
+
+<Related>
+- [`gs-weapon`](/learn/godot/addons/gs-weapon)：射撃を行うもの
+- [`gs-loadout`](/learn/godot/addons/gs-loadout)：プレイヤーが持ち込むもの
+- [`gs-match`](/learn/godot/addons/gs-match)：キルの価値
+- [`gs-net`](/learn/godot/addons/gs-net)：`rewind_fn` の出どころ
+</Related>

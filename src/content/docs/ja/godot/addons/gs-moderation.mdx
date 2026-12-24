@@ -1,0 +1,223 @@
+---
+title: gs-moderation
+description: "BAN、キック、チャットのギャグ、ボイスミュート、警告を、差し替え可能なストレージを持つ1つの永続レコードに — ミュートが再接続を越えて残り、複数サーバーを運営するコミュニティが1つのリストを共有できます。"
+navTitle: gs-moderation
+badge: updated
+order: 180
+keywords:
+  - "moderation"
+  - "ban"
+  - "kick"
+  - "mute"
+  - "gag"
+  - "warning"
+  - "punishment"
+  - "immunity"
+  - "SQL"
+  - "sqlite"
+  - "postgres"
+  - "teleport"
+source:
+  - dev02:godot/gs-moderation/README.md
+  - dev02:godot/gs-moderation/CLAUDE.md
+  - dev02:godot/gs-moderation/docs/mod-tools.md
+  - dev02:godot/gs-moderation/docs/records.md
+  - dev02:godot/gs-moderation/docs/storage.md
+---
+
+`gs-moderation` は BAN、キック、チャットのギャグ、ボイスミュート、警告を1つの永続レコードとして
+保持します。保存され、期限があり、スコープを持ち、取り消し可能で、人に対しても
+アドレスに対しても適用できます。
+
+`gs-core` が必要です。`gs_mute_source` と `gs_ban_source` を公開し、
+[`gs-voice`](/learn/godot/addons/gs-voice) のルーター、
+[`gs-chat`](/learn/godot/addons/gs-chat) のルーター、
+[`gs-server`](/learn/godot/addons/gs-server) の入場チェックがそれを参照します。
+どれも他をインポートしません。
+
+## BAN できるサーバーがあるのに、なぜ必要か
+
+[`gs-server`](/learn/godot/addons/gs-server) には BAN、キック、免疫付きの管理者フラグ、
+監査ログがあります。無いのは **セッションを超えて残るミュート** です。
+`GSClientSession.silence()` はセッションオブジェクトにミュートフラグ、ギャグフラグ、期限を
+設定しますが、セッションはプレイヤーが切断すると破棄されます。そのためミュートされた
+プレイヤーは再接続してまた話せます。ミュートされた人が最初に試すのはそれです。BAN は
+残るのにミュートは残らないのは設計ではなく、状態がたまたまどこにあったかの事故です。
+
+## モデル
+
+`GSPunishment` は、種類、対象、理由、発行者、発行時刻、期限です。`BAN`、`KICK`、
+`VOICE_MUTE`、`GAG`、`WARN` は種類が違うだけの同じレコードです。サーバーはどれに
+ついても同じ4つの問いをするからです。
+
+- **対象は不透明な永続キーであり、ピア ID ではありません。** ピア ID は数分で再利用され、
+  切断後は何の意味も持ちません。
+- **期限は読み取り時に判定し、タイマーで掃除しません。** 一晩停止していたサーバーが、
+  昨日のミュートを適用したまま起動することになるからです。
+- **取り消してもレコードは残ります。** 履歴こそが目的で、次の判断を弁護できるものにします。
+- **キックと警告は決して「アクティブ」になりません。** それは起きた出来事であり、今も
+  起き続けているものではありません。
+- **対象は人かマシンか** であり、`GSPunishmentSubject` がそれぞれの書き方を決めます。
+  `uid:backbone:abc` と `ip:203.0.113.9` で、ポートや装飾は取り除かれます。不透明なのは
+  正しい — ただし「不透明」と「呼び出し側が好き勝手に書く」は別物です。`1.2.3.4` への
+  BAN と `1.2.3.4:51234` のチェックは決して一致しない2つの文字列で、エラーも出ません。
+
+## 適用させる
+
+ここには接続を拒否できるものがありません。セッション一覧もソケットもないからです。そこで
+マネージャーは **`gs_ban_source`** として自身を公開し、`gs-server` は参加のたびに
+問い合わせます。
+
+```gdscript
+check_admission(uid: String, address: String) -> GSResult
+```
+
+[`gs-voice`](/learn/godot/addons/gs-voice) がすでに参照している `gs_mute_source` という
+名前と同じ形です。レジストリ名1つ、メソッド1つで、どちらのアドオンも相手を名指し
+しません。**何も登録されていなければ、ここに記録した `BAN` は誰も止めないファイルの
+1行にすぎず**、`describe_lines()` は運営者が見る場所でそう告げます。
+
+## ストレージ
+
+テーブルは `GSPunishmentSchema` で一度だけ定義され、どのバックエンドも同じ14列を持ちます。
+
+| バックエンド | クラス | 状態 |
+| --- | --- | --- |
+| **JSON ファイル** | `GSPunishmentStoreFile` | そのまま動作します。サーバー1台に適しています。 |
+| **REST API** | `GSPunishmentStoreRest` | そのまま動作します。エンドポイント4つ。自前の BAN システムを残せます。 |
+| **SQLite** | `GSPunishmentStoreSql` + `GSSqlDriverSqlite` | godot-sqlite GDExtension が必要です。 |
+| **PostgreSQL / MySQL** | `GSPunishmentStoreSql` + `GSSqlDriverGateway` | データベースのそばに gs-sql の HTTP ゲートウェイ（`GSSqlDriverGateway`）が必要です。PostgreSQL や MySQL のワイヤークライアントは同梱していません。 |
+
+**Godot に無いものを把握してください。** エンジンには `SQLite`、`PostgreSQLClient`、
+`MySQL` クラスがなく、どちらのワイヤープロトコルも、認証ハンドシェイク、バイナリ形式、
+コネクションプールを実装せずに GDScript から話すことはできません。それはファイル1つでは
+なくプロジェクトであり、半端な実装は機能不足ではなくセキュリティ問題です。
+
+そのため SQL 側は、ここで *できる* こと — 方言ごとの DDL、バインドパラメータ、行の
+マッピング、upsert、インデックス — をすべて行い、実行は
+[gs-sql](/learn/godot/addons/gs-sql) ドライバーに渡します。ダックタイピングで保持するので、
+このアドオンはそれに依存しません。**データベースを HTTP の背後に置くのは、ほとんどの
+デプロイがいずれにせよやるべきことです。** Postgres のパスワードを持つゲームサーバーは、
+侵害されればデータベースも侵害されるゲームサーバーです。
+
+ステートメントは **常にパラメータ化されます**。BAN 理由はモデレーターが入力し、半分は
+違反者の名前を引用するので、まさに文字列連結で SQL に届いてはならない文字列です。
+
+### REST の契約
+
+```
+GET    {base}/punishments                  -> {"punishments": [ {...}, ... ]}
+GET    {base}/punishments?subject=uid:123  -> the same, filtered
+PUT    {base}/punishments/{id}             <- one record   -> {"ok": true}
+DELETE {base}/punishments/{id}                             -> {"ok": true}
+```
+
+レコードは `GSPunishment.to_dictionary()` が生成する JSON で、ファイルストアが書くものと
+同じです。全バックエンドで形式が1つなので、切り替えは1行です。
+
+<Callout type="warning" title="読み取り失敗は決して空のリストではない">
+API 障害が「誰も BAN されていない」と読まれれば、全員が黙って再入場します。どのエラー経路も
+失敗を返し、マネージャーはすでに持っていたものを保持します。
+</Callout>
+
+## モデレーションツール
+
+`GSModTools` は、目の前のプレイヤーにモデレーターが行う操作です。`teleport`、`bring`、
+`goto`、`send`、そして **`return_player`** です。
+
+`return_player` があるからこそ他を安全に使えます。取り消しがなければ、ラウンド中の
+「bring」は躊躇され、躊躇するモデレーターはモデレーションできません。`goto` を含め、
+すべての移動はまず位置を保存します。
+
+ワールドのことは何も知りません。位置は `position_fn` から得て、移動は `teleport_fn` を
+通ります。どちらもあなたのものです。位置は `Variant` なので、**2D は回避すべきもの
+ではなく一級の利用者** です。
+
+### ライブツール：コミュニティ管理者セット
+
+noclip、god、buddha、凍結、即死、平手打ち、リスポーン、体力、速度、重力、付与、剥奪、
+改名、炎上、目つぶし、ビーコン — これらは **ゲームが埋めるハンドラー表** で、能力ごとに
+1つです。
+
+```gdscript
+tools.handlers[GSModTools.ACTION_GOD] = func(id: StringName, args: Dictionary) -> GSResult:
+    world.player(id).health.invulnerable = args["on"]
+    return GSResult.success(args["on"])
+tools.unsupported_reasons[GSModTools.ACTION_NOCLIP] = "A 2D arena has no walls to pass through."
+```
+
+表にする理由：「god」の意味はゲームの問題ですが、その *周囲* はどこでも同じで、そこを
+アドオンが担います。免疫チェック、行ったことの監査レコード、誰がどの切り替えを有効にし
+誰が有効にしたか、リスポーンで noclip と凍結を解除しつつ god と buddha は引き継ぐこと
+（`persist_on_respawn`）、プレイヤーが去ったらすべて忘れること、そして解除前に同じ付与の
+ままかを確認する時限解除（`release_after`）です。ハンドラーのない能力は
+`CODE_UNSUPPORTED` とゲームの理由で拒否され、`describe_lines()` はゲームがサポートする
+ものと拒否するものを一覧します。
+
+`GSModToolCommands.install(host, tools, server)` は、これらすべてを gs-server コンソールに
+載せます — `noclip`、`god`、`buddha`、`freeze`、`unfreeze`、`slay`、`slap`、`respawn`、
+`rename`、`burn`、`blind`、`beacon`、`hp`、`speed`、`gravity`、`give`、`strip`、`bring`、
+`goto`、`send`、`return`、`modtools` — チャットでは `!noclip` のように入力でき、
+プレイヤー名の補完があります。対象はサーバー自身の `resolve_target` に加え、`@me`、
+`@all`、`@others`、そしてゲームが生存と陣営を教える場合は `@alive`、`@dead`、
+`@team:<name>` で解決されます。`freeze` と `blind` は秒数を取ります。目つぶしは状態では
+なく呪文で、時間指定がなければ「誰かが解除を思い出すまで」続きます。権限フラグは
+gs-server 標準の `slay`（人の扱い）、`cheats`（ゲームの改変）、`teleport`（人の移動）で、
+`permissions` でどれも上書きできます。ダックタイピングなので、このアドオンは依然として
+gs-server に依存しません。[gs-game](/learn/godot/addons/gs-game) のサービス層が構築して
+バインドしてくれます。
+
+**ライブツールの記録は、人に対してストアに届きます。** 各操作はマネージャー経由で、
+evidence をストアへの書き込み *前* に設定して記録されます。後で設定すると、SQL や REST の
+ストアには何が行われたか届きませんでした。また、起動のたびに振り直されるセッション ID では
+なくマネージャー自身のピア対応表に対して記録するので、「管理者に凍結された」に来週も
+答えられます。
+
+<Callout type="warning" title="自分自身は抜け道ではない">
+自分への操作は免疫チェックを省くため、自分への `respawn`、`slap`、`send`、`return` は
+ただの有利な手段になっていました。他人に対してはモデレーションですが、自分に対しては
+`cheats` が必要です。数値も同じ理由で上限があります。無限の時間は発火しないタイマーになり、
+十分大きな平手打ちは god を突き抜けました。
+</Callout>
+
+## ゲームが組み込む場所
+
+| 変えるもの | 場所 |
+| --- | --- |
+| 処罰の保存先 | `GSPunishmentStore` のサブクラス |
+| どのデータベースか | `GSSqlDriver` のサブクラス、または `GSPunishmentStoreRest` |
+| プレイヤーの位置と動かし方 | `GSModTools.position_fn` / `teleport_fn` |
+| noclip、god、slay などがゲームで何を意味するか | `GSModTools.handlers`（能力ごとに callable 1つ）、拒否するものは `unsupported_reasons` |
+| コマンド名と必要なフラグ | `GSModToolCommands.names` / `prefix` / `permissions` / `skip` |
+| 誰が生存扱いで、どのチームか | `GSModToolCommands.alive_fn` / `team_fn` |
+| ピアと人の対応 | `GSModerationManager.key_for_peer` |
+| 処罰が対象とするサーバー | `GSModerationManager.server_scope` |
+| gs-server がこれらの BAN を適用するか | `GSModerationManager.register_ban_source` |
+| 許される最長の処罰 | `GSModerationManager.max_duration_sec` |
+| 同格同士の操作を許すか | `GSModerationManager.equal_immunity_may_act` |
+
+シグナル：マネージャーの `punished`、`revoked`、`expired`。`GSModTools` の `acted`、`refused`、`toggled`。
+
+<Callout type="warning" title="免疫ゼロは「最高位」ではなく「尊重すべき免疫がない」">
+常に厳密に上位の免疫を要求する取り消し経路では、0 が 0 に対して操作できませんでした。
+免疫を一切設定していないサーバーの普通の `unmute` はすべてそれに当たります。
+</Callout>
+
+<Callout type="info" title="スコープのないサーバーも自分の処罰を見られなければならない">
+未設定の状態は、サーバー1台のコミュニティにとって唯一の状態ですが、まさにそれが黙って
+何も適用していませんでした。
+</Callout>
+
+## 意図的に含まないもの
+
+処罰のコンソールコマンド（`mute`、`gag`、`ban` は、権限チェックと監査記録をすでに持つ
+`gs-server` のコンソールのものです。独自コマンドを持つのはライブツールだけです）、
+`GSBanManager` と並行する第2の BAN リスト、アドレスごとの接続数制限（それは入場の
+仕事です）、誰かのキック（ここにはソケットがありません）、異議申し立てのワークフロー —
+`evidence` はチケット番号を持ち、ワークフローはウェブサイトです。
+
+<Related>
+- [`gs-server`](/learn/godot/addons/gs-server)
+- [`gs-voice`](/learn/godot/addons/gs-voice)
+- [サイトでのコミュニティモデレーション](/learn/community/moderation)
+</Related>

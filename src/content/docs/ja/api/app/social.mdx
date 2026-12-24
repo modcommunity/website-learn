@@ -1,0 +1,255 @@
+---
+title: "パーティー、フレンド、プレゼンス"
+description: "ゲームクライアントがソーシャル機能で使う API です。パーティーへの参加と運営、準備確認、予約、フレンド申請、プレイヤーの居場所をフレンドに伝える機能を扱います。"
+navTitle: "パーティーとフレンド"
+order: 45
+badge: new
+keywords:
+  - "party"
+  - "friends"
+  - "friend request"
+  - "presence"
+  - "online status"
+  - "ready check"
+  - "invite"
+  - "reservation"
+  - "gs-party"
+  - "gs-friends"
+source:
+  - docs/api/app-social.md
+  - src/app/api/app/v1/party
+  - src/app/api/app/v1/friends
+  - src/app/api/app/v1/presence
+  - src/lib/party/limits.ts
+---
+
+これらは**ゲームクライアント**がソーシャル機能で呼び出すルートです。[gs-party](/learn/godot/addons/gs-party) の `GSPartyBackendApp` が呼ぶパーティールートと、[gs-friends](/learn/godot/addons/gs-friends) の `GSFriendsBackendApp` が呼ぶフレンドとプレゼンスのルートです。
+
+すべて `/api/app/v1` の下にあり、プレイヤー自身のトークンを受け取り、クロスオリジン（プリフライトを含む）に応答し、**ゲームトークンを受け付けます**。これは[ウェブプレイヤー](/learn/api/app/auth#ウェブプレイヤーへの引き継ぎ)内のゲームが持つ認証情報です。デバイストークンも使えます。
+
+ゲーム*サーバー*側の機能（パーティーのメンバー一覧の読み取り、状態の報告、予約されたことの把握）は連携 API です。[パーティー](/learn/api/integration/parties)を参照してください。
+
+## 実装は 1 つ、入口は 2 つ
+
+**各ルートは、ウェブサイト自身のパーティーやフレンドの処理が呼ぶ関数を薄く包んだものです**。その処理のチェックとレート制限が、同じバケット名で適用されます。ブラウザのタブとゲームを行き来するメンバーが得るのは、それぞれ単独の場合と同じ量で、2 倍にはなりません。
+
+拒否がこの形式になるのも同じ理由です。
+
+<Params>
+  <Param name="code はサイト自身の翻訳キー">
+    `party.join.deny.full` や `friends.request.deny.cooldown` は、ウェブサイトが投げ、そのページが翻訳するキーそのものです。`message` はその英語の文です。分岐には `code` を使ってください。gs-party と gs-friends はこれを `GSError.detail` に入れます。
+  </Param>
+  <Param name="固有のキーを持たない拒否">
+    種類に応じた汎用コードになります。`not_found`、`forbidden`、`conflict`、`invalid`、`rate_limited` です。
+  </Param>
+  <Param name="パイプライン自身の拒否は変わらない">
+    `unauthorized`、`token_expired`、`wrong_credential`、`bad_request`（本文が一致しない）、`retryAfter` 付きの `rate_limited`、`internal_error` です。[エンベロープ](/learn/api/app#エンベロープ)を参照してください。
+  </Param>
+</Params>
+
+<Callout type="info" title="ゲームの認証情報は自分のゲームにしかアクセスできません">
+パーティーを指定するすべてのルートは、別のアプリのパーティーを `party.deny.otherApp` で拒否します。`party/mine` と `party/invites` は自分のゲームのものだけを一覧にします。`party/create` はトークンからアプリを取得し、一致しない `appId` を拒否します。デバイスの認証情報はどのアプリにも紐づかず、制限されません。
+</Callout>
+
+## パーティー
+
+ID は 10 進数の**文字列**で、2^53 を超える場合があります。日付は ISO 形式の文字列です。ステージと役割の意味は[パーティーのライフサイクル](/learn/parties/lifecycle)を参照してください。
+
+| ルート | 本文 / クエリ | `data` | 5 分あたり |
+| --- | --- | --- | --: |
+| `GET party/mine` | — | パーティー、または `null` | 600 |
+| `GET party/{id}` | — | パーティー | 200 |
+| `POST party/create` | ウェブサイトの作成入力。ゲームトークンでは `appId` は任意 | パーティー | 5 |
+| `POST party/join` | `{ id, password?, token? }` | `{ partyId, role, leftPartyId }` | 30 |
+| `POST party/leave` | `{ id, silent? }` | `{ left, ended }` | 60 |
+| `POST party/heartbeat` | `{ id }` | `null` | 120 |
+| `POST party/kick` | `{ id, userId, ban? }` | `null` | 60 |
+| `POST party/role` | `{ id, userId, role }`（`CO_HOST` または `MEMBER`） | `null` | 60 |
+| `POST party/transfer` | `{ id, userId }` | `null` | 10 |
+| `POST party/invite` | `{ id, userIds[1..25], message? }` | 作成された招待 ID | 3 |
+| `GET party/invites` | — | `[{ id, partyId, partyName, inviterId, message }]` | 240 |
+| `POST party/invite/respond` | `{ inviteId, accept }` | `null`。承諾時は `join` と同じ | 60 |
+| `POST party/start` | `{ id, serverId? }` | 準備ビュー | 20 |
+| `GET party/{id}/ready` | — | 準備ビュー | 400 |
+| `POST party/ready` | `{ id, ready? }`（`ready` のデフォルトは `true`） | 準備ビュー | 60 |
+| `POST party/connected` | `{ id }` | `null` | 60 |
+| `POST party/force-start` | `{ id }` | `null` | 20 |
+| `POST party/cancel` | `{ id }` | `null` | 30 |
+| `POST party/end` | `{ id }` | `null` | 20 |
+| `GET party/{id}/reserve/offer?serverId=` | — | 予約の提案 | 240 |
+| `POST party/reserve` | `{ partyId, serverId, minutes, private?, note? }` | 予約 | 10 |
+| `POST party/reserve/cancel` | `{ reservationId }` | 予約 | 30 |
+
+各制限はメンバー単位で、下記のポーリング用の 2 つの読み取りを除き、ウェブサイトの同名バケットと共有されます。`serverId` を指定した `POST party/start` は、ウェブサイトのサーバー設定バケット（5 分あたり 30）も消費するため、ウェブサイトが許すより速くパーティーのサーバーを変更することはできません。`POST party/create` にはウェブサイトのチェックもあります。稼働中のパーティーをすでに持つホストは `409`（`conflict`）で拒否され、1 日のパーティー上限を超えるとメッセージに待ち時間を含む `429`（`rate_limited`）になります。ここではどちらも理由付きの拒否ですが、連携 API の作成は今も素の `500` を返します。制限に達すると `retryAfter` 付きの `429` です。
+
+### パーティーオブジェクト
+
+フラットな構造です。[連携 API のパーティー](/learn/api/integration/parties#パーティーの読み取り)の中に `stage` と `members` が入ります。
+
+```json
+{
+  "id": "4471", "name": "Scrim", "type": "PUBLIC", "techType": "NATIVE",
+  "maxUsers": 10, "users": 4, "stage": "LOBBY",
+  "startTime": "2026-09-23T20:00:00.000Z", "endTime": null,
+  "mapName": null, "gameMode": null, "hostId": "clx…", "appId": 3, "serverId": null,
+  "members": [
+    {
+      "userId": "clx…", "displayName": "Ashley", "gameName": null,
+      "role": "HOST", "state": "JOINED", "presence": "NONE",
+      "joinedAt": "…", "leftAt": null, "readyAt": null, "connectedAt": null,
+      "score": 0, "kills": 0, "deaths": 0, "assist": 0
+    }
+  ]
+}
+```
+
+パーティーページとまったく同じように制御されます。パーティー自体が見えるか、メンバー一覧が含まれるか、そして各メンバーは閲覧者自身の[プライバシー判定](/learn/account/privacy)を通ります。匿名のメンバー、一覧表示を拒否したメンバー、どちらかがブロックしたメンバーは、名前を出さず**省かれます**。閲覧者が名前を知ることができない相手がホストの場合、`hostId` は `null` です。
+
+<Callout type="warning" title="呼び出し元自身の行は常に含まれます">
+どの状態でも、パーティーが見えなくなった後でも含まれます。ゲームはこれをポーリングしてプレイヤーに何が起きたかを知ります。キック、BAN、退出は伝えるべき内容が異なります。`PRIVATE` パーティーからキックされたメンバーは通常のルールでは見られなくなるため、これがないとキックがパーティーの消滅に見えてしまいます。
+</Callout>
+
+### ウェブサイトとの違い
+
+<Params>
+  <Param name="heartbeat">
+    プレイヤーがもうパーティーにいない場合（キックされた、または長い無応答で除去された）は `party.heartbeat.deny.member` で拒否します。ウェブサイトの処理は `{ alive: false }` を返します。クライアントはこの拒否を「外れた」として扱います。
+  </Param>
+  <Param name="invite/respond">
+    承諾すると通常の参加処理を通じて**参加**もするため、定員と BAN は引き続き適用されます。招待後に満員になったパーティーは `party.join.deny.full` を返し、招待は引き続き使えます。
+  </Param>
+  <Param name="start">
+    サーバー上で準備確認を開始します。`serverId` があればそれ（パーティーのゲームである必要があります）、なければパーティーが持つサーバーを使い、どちらもなければ `party.search.err.noServer` です。ウェブサイトの条件指定[検索](/learn/parties/matchmaking)はここでは**提供されません**。サーバーを探したいゲームは自分で選びます。
+  </Param>
+  <Param name="{id}/ready">
+    ウェブサイトと同様に準備確認を**進行させる** `GET` です。読み取ることで、カウントダウンが終了した自動開始が実行されます。冪等なのでポーリングしても安全です。
+  </Param>
+  <Param name="create">
+    ウェブサイトのフォームの CAPTCHA は省きます。呼び出し元はサインイン済みメンバー向けに発行されたトークンを持っており、CAPTCHA はその代わりだからです。1 日のパーティー上限を含む他のチェックはすべて維持されます。
+  </Param>
+</Params>
+
+予約は `{ id, partyId, serverId, status, private, startsAt, endsAt, releasedAt, requestedById, note }` で、予約されたサーバーが [`GET /party/reservation`](/learn/api/integration/parties#サーバーの予約を知る) から読むのと同じ形式です。
+
+### ポーリングの上限
+
+2 つの読み取りには制限を借りるウェブサイトの処理がないため、アプリ専用のバケットがあります。
+
+| ルート | バケット |
+| --- | --- |
+| `GET party/mine` | `app:party-mine` |
+| `GET party/invites` | `app:party-read` |
+
+制限は上の表のとおりです（5 分あたり 600 と 240）。`party/mine` は **1 アカウントの 3 クライアント**が 1.5 秒ごとに準備確認をポーリングする想定です。以前は 2 つが 1 つのバケットを共有していましたが、タブでウェブプレイヤーを開き*かつ*デスクトップ版を実行していたプレイヤーが、途中で自ら 429 になったことがありました。
+
+## フレンド
+
+ウェブサイトのフレンド機能と同じルールです。
+
+- どちらが先に申請しても、**1 組につき 1 行**です。
+- **すでに自分に申請している相手に申請すると、承諾になります。**
+- 拒否された後、**7 日間待つのは拒否された送信者だけ**です。再申請は行を再利用し、新しい申請者の向きに入れ替えます。
+- 応答できるのは受信者だけです。削除すると行が消えます。
+
+| ルート | 本文 / クエリ | `data` | 制限 |
+| --- | --- | --- | --- |
+| `GET friends` | — | `[{ userId, displayName, avatarUrl, presence }]` | 1 分あたり 120 |
+| `GET friends/requests` | — | `{ incoming: [Request], outgoing: [Request] }` | 1 分あたり 120 |
+| `POST friends/request` | `{ userId }` | `{ id }` | 5 分あたり 20、永続 |
+| `POST friends/respond` | `{ requestId, accept }` | `null` | 5 分あたり 60、永続 |
+| `POST friends/cancel` | `{ requestId }`（`outgoing` の申請の `id`） | `null` | 5 分あたり 20、永続 |
+| `POST friends/remove` | `{ userId }` | `null` | 5 分あたり 30、永続 |
+
+`Request` は `{ id, userId, displayName, createdAt }` です。`id` は**整数**で `requestId` として返送します。`userId` は常に*相手*です。
+
+`GET friends` はウェブサイトのフレンド一覧と同じ相手を返します。どちら向きのブロックでも、ソーシャル一覧を拒否したメンバーでも省かれます。
+
+<Details title="拒否コード">
+
+| `code` | 発生条件 |
+| --- | --- |
+| `friends.request.deny.self` | 自分自身に申請した |
+| `friends.request.deny.notFound` | そのメンバーがいない、**またはブロックされている**（区別しません） |
+| `friends.request.deny.closed` | 相手がフレンド申請をオフにしている |
+| `friends.request.deny.already` | すでにフレンド |
+| `friends.request.deny.pending` | 申請済みで返答がまだない |
+| `friends.request.deny.cooldown` | 7 日以内に相手に拒否された |
+| `friends.respond.deny.notFound` | 自分宛ての保留中の申請ではない（ブロックされた申請者も同じ） |
+| `friends.cancel.deny.notFound` | 自分が送った保留中の申請ではない（回答済み、取り下げ済み、他人のもの） |
+| `friends.remove.deny.notFriends` | フレンドではない |
+
+</Details>
+
+<Callout type="info" title="「見つからない」と「ブロック」は意図的に同じ応答です">
+「ブロックされています」という別の応答があると、ブロックされた人にそれが知られてしまいます。
+</Callout>
+
+## プレゼンス
+
+フレンドが合流できるように、ゲームがプレイヤーの居場所を報告します。
+
+<Endpoint method="POST" path="/api/app/v1/presence" auth="Token">
+プレイヤーの居場所を報告します。`{ ttlSec }` を返します。1 分あたり 60 回まで。
+</Endpoint>
+
+```json
+{ "status": "in_game", "serverId": 4821, "partyId": "4471", "joinable": true, "detail": "Round 3" }
+```
+
+<Endpoint method="GET" path="/api/app/v1/presence?userIds=a,b" auth="Token">
+ユーザー ID をキーにしたフレンドのプレゼンスです。ID はカンマ区切りで最大 100 個。1 分あたり 120 回まで。
+</Endpoint>
+
+```json
+{
+  "status": "in_game",
+  "appId": 3, "appName": "Fatal Contact",
+  "serverId": 4821, "serverName": "EU #1",
+  "partyId": "4471",
+  "joinable": true,
+  "detail": "Round 3",
+  "updatedAt": "2026-09-23T20:00:10.000Z"
+}
+```
+
+`status` は `offline`、`online`、`in_game`、`away` のいずれかです。
+
+<Params>
+  <Param name="投稿は最後の送信から ttlSec の間有効">
+    それを過ぎるとオフラインと読み取られます。`offline` を送ると即座に消去されます。期間内に余裕をもってハートビートを送ってください。gs-friends は、2 回失われてもプレイヤーが一時的にオフラインにならない頻度で送信します。
+  </Param>
+  <Param name="投稿のたびにプレゼンス全体が置き換わる">
+    省いたフィールドは保持されず消去されます。
+  </Param>
+  <Param name="アプリはトークンのもので、投稿の内容では決まらない">
+    非表示または別のゲームの `serverId` と、プレイヤーが入っていない `partyId` は、拒否せず投稿から**取り除かれます**。`joinable` はどちらかがなければ意味がないため、一緒に取り除かれます。
+  </Param>
+  <Param name="プレイヤーの居場所を示せるのはゲームトークンだけ">
+    デバイストークンはどのゲームにも紐づかないため、`status` と `detail` は保持し、`serverId`、`partyId`、`joinable` は取り除きます。照合するゲームがないと、どのゲームのサーバーでも指定できてしまうためです。
+  </Param>
+  <Param name="ゲームからの新しい投稿がない場合">
+    フレンドはウェブサイト自身のプレゼンスを読みます。サイトで活動中は `online`、アイドルは `away`、それ以外はオフラインです。
+  </Param>
+</Params>
+
+**オフラインは空白です**。null にできるフィールドはすべて null、`joinable` は false、`updatedAt` は null です。期限切れの投稿、`offline` の送信、**[プライバシー設定](/learn/account/privacy)で活動を隠しているメンバー**への応答がこれです。そのメンバーはフレンドを含む全員にオフラインと表示されます。
+
+読み手に伝える内容は、サイトで見られる範囲と照合されます。`PRIVATE` パーティーや終了したパーティー、非表示のサーバーは名前を出しません。
+
+<Callout type="warning" title="フレンドのみ。他人には「オフライン」とも返しません">
+`GET presence` は、呼び出し元のフレンドでない相手をオフラインと返すのではなく**省きます**。「オフライン」でも、その ID が誰かのものだと確認できてしまうためです。
+</Callout>
+
+| 拒否 `code` | 発生条件 |
+| --- | --- |
+| `presence.deny.status` | `status` が 4 つのいずれでもない |
+| `presence.deny.detail` | `detail` が 128 文字を超える |
+| `presence.deny.batch` | ID が 100 個を超える |
+
+<Related>
+- [パーティーの概念](/learn/parties)
+- [パーティーに参加する](/learn/parties/joining)
+- [連携 API のパーティー](/learn/api/integration/parties) - サーバー側
+- [プライバシー](/learn/account/privacy)
+- [gs-party](/learn/godot/addons/gs-party) と [gs-friends](/learn/godot/addons/gs-friends)
+</Related>

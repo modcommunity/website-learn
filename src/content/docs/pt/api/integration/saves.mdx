@@ -1,0 +1,100 @@
+---
+title: "Gravações na nuvem"
+description: "Os dados de gravação de um jogador com sessão iniciada para a sua aplicação, guardados no site e escritos pelo seu servidor de jogo."
+navTitle: "Gravações na nuvem"
+order: 56
+keywords:
+  - "cloud save"
+  - "save data"
+  - "progress"
+  - "SAVES_READ"
+  - "SAVES_WRITE"
+  - "if_sha256"
+source:
+  - docs/api/cloud-saves.md
+---
+
+Uma gravação na nuvem é um pequeno documento de texto guardado para um jogador numa aplicação. O seu servidor de jogo lê-o quando o jogador entra e escreve-o à medida que joga, pelo que o progresso o acompanha na visita seguinte e noutro dos seus servidores.
+
+O servidor decide o que é guardado. O token do próprio jogador não pode ler nem alterar estas gravações, por isso pode confiar no que volta a ler.
+
+## A partir do Godot
+
+Num jogo construído sobre o [`gs-game`](/learn/godot/addons/gs-game), dê nome a um espaço no seu módulo de servidor:
+
+```gdscript
+func _cloud_save_slot() -> String:
+    return "main"
+
+func _cloud_save_loaded(session: GSClientSession, payload: Dictionary) -> void:
+    _gold[session.userid] = int(payload.get("gold", 0))    # {} on a first visit
+
+func _gold_changed(session: GSClientSession) -> void:
+    save_to_cloud(session, {"gold": _gold[session.userid]})
+```
+
+`save_to_cloud` devolve `false` quando nada foi guardado: o jogador é um convidado ou a sua gravação ainda não foi lida. Até `_cloud_save_loaded` correr, trate o progresso do jogador como desconhecido, não como zero.
+
+Sem o `gs-game`, use `GSSaveCloud` do addon `gs-save`:
+
+```gdscript
+var opened := await cloud.open(scoped_key)    # the key the site gave you for the player
+if opened.ok:
+    var slots: GSSaveSlots = opened.value
+    slots.save("main", {"gold": 120})
+await cloud.close(scoped_key)                 # they left
+```
+
+As escritas são agrupadas e enviadas a cada poucos segundos, quando o jogador sai e quando o servidor encerra. Um servidor que seja terminado à força pode perder os últimos segundos.
+
+## Por HTTP
+
+Use uma credencial de integração com `SAVES_READ` e `SAVES_WRITE`. Um servidor que se [registe](/learn/api/integration/enrolment) obtém ambos. `player` é a chave delimitada que o site deu a esta credencial quando o jogador entrou, como nos [perfis](/learn/api/integration/profiles).
+
+<Endpoint method="GET" path="/api/integration/v1/saves" auth="Integration" scope="SAVES_READ">
+`?player=` lista as gravações do jogador. Acrescente `&key=` para ler uma; `save` é `null` quando não existe.
+</Endpoint>
+
+<Endpoint method="POST" path="/api/integration/v1/saves" auth="Integration" scope="SAVES_WRITE">
+Guarda `{player, key, text, if_sha256?}`.
+</Endpoint>
+
+<Endpoint method="POST" path="/api/integration/v1/saves/delete" auth="Integration" scope="SAVES_WRITE">
+Elimina `{player, key}`.
+</Endpoint>
+
+```json
+{ "player": "<scoped key>", "key": "main", "text": "{\"gold\":120}", "if_sha256": "" }
+```
+
+`key` tem 1 a 128 caracteres de `A-Za-z0-9._/-`. `text` é qualquer texto; codifique dados binários em base64.
+
+<Callout type="info" title="Envie if_sha256 para que dois servidores não se sobreponham">
+Passe o `sha256` que leu por último. Se a gravação tiver mudado desde então, recebe um `409` `conflict` e nada é escrito. Uma cadeia vazia significa «apenas se ainda não houver gravação».
+</Callout>
+
+## Quem consegue chegar a uma gravação
+
+- A aplicação vem da credencial, nunca do pedido, pelo que ninguém consegue indicar as gravações de outra aplicação.
+- Uma credencial de aplicação usa as gravações da aplicação.
+- Uma credencial de servidor usa as gravações do próprio servidor. Só partilha as gravações da aplicação quando o dono da aplicação permite perfis partilhados e o servidor participa.
+- Um jogador desconhecido dá `404` `unknown_player`. Um convidado não tem chave delimitada, por isso não tem gravações.
+
+## Limites
+
+O administrador do site define todos os limites, e `0` significa ilimitado: o tamanho de uma gravação, o número de gravações, o tamanho total por jogador e as leituras e escritas por minuto por jogador.
+
+| Estado | `code` |
+| --- | --- |
+| `403` | `server_not_allowed` |
+| `404` | `unknown_player` |
+| `409` | `conflict`, `too_many_saves` |
+| `413` | `payload_too_large`, `quota_exceeded` |
+| `429` | `rate_limited`; aguarde `Retry-After` |
+
+Tente de novo após uma falha de rede, um `5xx` ou um `429`. Qualquer outra recusa volta a dar a mesma resposta.
+
+<Related>
+- [Perfis de jogador](/learn/api/integration/profiles)
+- [Pontos da aplicação](/learn/api/integration/points)
+</Related>

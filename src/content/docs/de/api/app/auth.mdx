@@ -1,0 +1,207 @@
+---
+title: App-Authentifizierung
+description: Der Device Flow (wie ein Client ohne Zugangsdaten ein Token erhält, indem er einen Menschen fragt) sowie PKCE, Rotation und Widerruf.
+order: 10
+source:
+  - src/app/api/app/v1/auth
+  - src/types/app-api/contract.ts
+---
+
+Die App meldet sich mit einem **Device Flow** an: Sie eröffnet einen Login, zeigt
+dem Benutzer einen Code und fragt so lange nach, bis er ihn in einem Browser
+bestätigt.
+
+## 1. Einen Login eröffnen
+
+<Endpoint method="POST" path="/api/app/v1/auth/device">
+Zwangsläufig ohne Authentifizierung: Die App hat an dieser Stelle noch keine Zugangsdaten.
+</Endpoint>
+
+```json
+{
+  "client": { "name": "GameSpice", "platform": "windows", "version": "1.4.0" },
+  "codeChallenge": "<PKCE S256 challenge, base64url>"
+}
+```
+
+```json
+{
+  "deviceCode": "…",
+  "userCode": "…",
+  "verificationUri": "https://moddingcommunity.com/login/device",
+  "verificationUriComplete": "https://moddingcommunity.com/login/device?code=…",
+  "expiresIn": 600,
+  "interval": 5
+}
+```
+
+Die Client-Angaben sind **selbst gemeldet und nicht vertrauenswürdig**: Sie sind eine Beschriftung für den Bestätigungsbildschirm, mehr nicht. `codeChallenge` hat 43 bis 128 Zeichen. `expiresIn` ist in Sekunden angegeben, und `interval` ist der Abstand zwischen den Abfragen, den die App einhalten soll.
+
+`verificationUriComplete` ist das, was die App tatsächlich öffnet;
+`verificationUri` ist die Adresse, die der Benutzer aufruft, wenn der Code
+eingetippt werden muss.
+
+Begrenzt wird dieser Endpunkt durch sein Rate Limit (10 pro Minute, **dauerhaft**
+gezählt, weil dies die Haustür ist) und durch die eigene Lebensdauer des Grants
+von 10 Minuten: Eine Flut von Starts erzeugt eine Flut von Zeilen, die von selbst
+ablaufen und die niemand bestätigen kann.
+
+## 2. Abfragen
+
+<Endpoint method="POST" path="/api/app/v1/auth/token">
+Gibt das Zugangsdatenpaar genau einmal zurück, beim ersten Aufruf nach der Bestätigung.
+</Endpoint>
+
+```json
+{ "deviceCode": "…", "codeVerifier": "<PKCE verifier>" }
+```
+
+Jedes andere Ergebnis ist ein Fehler-Envelope, nach dessen `code` die App verzweigt:
+
+| `code` | Status | Bedeutung |
+| --- | :-: | --- |
+| `authorization_pending` | **202** | Wartet auf den Menschen. Kein Fehlschlag |
+| `slow_down` | **202** | Zu schnelle Abfragen |
+| `access_denied` | 400 | Das Gerät wurde nicht bestätigt |
+| `expired_token` | 400 | Der Versuch ist abgelaufen. Von vorn beginnen |
+
+`expired_token` ist absichtlich die Antwort auf **mehrere** verschiedene Dinge: einen unbekannten oder abgelaufenen Device-Code, einen bereits eingelösten Grant, zu viele Abfragen gegen einen Grant und einen falschen PKCE-Verifier. Ein falscher Verifier ist nie ein Benutzerfehler (der Verifier verlässt die App, die ihn erzeugt hat, nie). Er bedeutet also, dass jemand anderes den Device-Code besitzt, und der Grant wird gelöscht, statt ihn zum Erraten stehen zu lassen. `deviceCode` hat 8 bis 128 Zeichen und `codeVerifier` 43 bis 128. Eine Abfrage, die das Rennen um das Einlösen eines Grants verliert, erhält `slow_down`.
+
+<Callout type="info" title="Pending und Slow-down sind 202, nicht 4xx">
+Auf einen Menschen zu warten ist kein Client-Fehler. Weil sie als Codes benannt
+sind, muss die App nicht anhand eines Statuscodes raten.
+</Callout>
+
+Bei Erfolg:
+
+```json
+{
+  "accessToken": "…",
+  "refreshToken": "…",
+  "expiresIn": 3600,
+  "user": { "id": "…", "name": "…", "username": "…", "avatar": "…", "role": "…" }
+}
+```
+
+### Zwei Regeln, die das Abfragen sicher machen
+
+<Params>
+  <Param name="Der Grant wird atomar verbraucht">
+    Das Einlösen ist ein bedingtes Update von *approved* auf *claimed*; nur das
+    Update, das tatsächlich eine Zeile geändert hat, stellt ein Token aus. Zwei
+    gleichzeitige Abfragen können daher nicht beide Erfolg haben. Das ist kein
+    theoretisches Rennen, denn die App fragt per Timer **und** beim Aufwecken
+    durch einen Deep Link ab.
+  </Param>
+  <Param name="PKCE wird geprüft, bevor irgendetwas ausgestellt wird">
+    Ein Device-Code allein ist wirkungslos, ein vom Bildschirm abgelesener oder
+    aus einem Log gefischter Code bringt also nichts.
+  </Param>
+</Params>
+
+## 3. Erneuern
+
+<Endpoint method="POST" path="/api/app/v1/auth/refresh">
+Das Zugangsdatenpaar rotieren.
+</Endpoint>
+
+Ohne Authentifizierung im Bearer-Sinn: **Das Refresh-Token ist die Zugangsberechtigung**, und zusätzlich ein gültiges Access-Token zu verlangen, würde das Erneuern genau in der einen Situation unmöglich machen, für die es da ist. Das Limit ist 30 pro Minute, dauerhaft.
+
+```json
+{ "refreshToken": "…" }
+```
+
+Die Antwort hat dieselbe Form wie eine erfolgreiche Abfrage: `accessToken`, `refreshToken`, `expiresIn` und `user`. Das alte Refresh-Token wird durch die Rotation außer Dienst gestellt. Fehlschläge sind `401`: `invalid_grant` für ein unbekanntes, abgelaufenes oder widerrufenes Token (und für ein Konto, das nicht mehr existiert) und `token_reuse`, wenn ein außer Dienst gestelltes zurückkommt. Die Route akzeptiert Cross-Origin-Aufrufe, weil eine Spielsitzung ihr eigenes Paar von ihrem eigenen Origin aus rotiert.
+
+<Callout type="warning" title="Wiederverwendung meldet jedes Gerät ab">
+Ein zurückkommendes, außer Dienst gestelltes Refresh-Token wird mit einem eigenen
+Code gemeldet, weil es etwas Bestimmtes bedeutet: Die gesamte Abstammungslinie
+wird widerrufen und jedes Gerät abgemeldet. Die App zeigt das als
+Sicherheitshinweis an statt als allgemeines „bitte melde dich an“.
+</Callout>
+
+## 4. Widerrufen
+
+<Endpoint method="POST" path="/api/app/v1/auth/revoke" auth="Token">
+Dieses Gerät abmelden.
+</Endpoint>
+
+Widerruft die **gesamte Abstammungslinie** und nicht nur das vorgelegte Paar, sodass eine Abmeldung endgültig ist: Ein Refresh-Token, das die App noch in ihrem Schlüsselbund hält, kann die Sitzung nicht wiederbeleben, nachdem der Benutzer ihr Ende verlangt hat. Der Body wird ignoriert (sende `{}`), die Antwort ist `{ "revoked": true }`, und das Limit ist 20 pro Minute.
+
+Auch eine Spielsitzung darf sie aufrufen: Die Abstammungslinie ist die, die der Aufrufer vorgelegt hat. Ein Loader, der hinter sich aufräumt, beendet also seine eigene Sitzung und meldet das Mitglied nie auf seinen Geräten ab.
+
+## Die Übergabe an den Webplayer
+
+<Endpoint method="POST" path="/api/app/v1/auth/handoff">
+Einen Übergabecode des Webplayers in eine Spielsitzung umwandeln. Ohne
+Authentifizierung im Bearer-Sinn: **Der Code ist die Zugangsberechtigung.**
+</Endpoint>
+
+Das ist der Endpunkt, der das „noch einmal anmelden, innerhalb des Canvas“
+beendet. Ein bereits auf der Website angemeldetes Mitglied drückt auf Play, der
+Boot-Deskriptor enthält einen Einmalcode, und der Loader des Spiels sendet ihn
+hierher, um Zugangsdaten für den Spieler zu erhalten, den er gleich platziert.
+
+```json
+{ "code": "…", "client": { "name": "…", "platform": "web", "version": "1" } }
+```
+
+`client` ist optional und nicht vertrauenswürdig, eine Beschriftung für die Geräteliste des Mitglieds; Standard ist "Web game player" auf der Plattform `web`. Die Antwort hat die Erfolgsform der Abfrage, plus `appId` und `serverId`, die zurückgespiegelt werden, damit ein Loader, der mehrere Spiele aus einem Bundle bedient, prüfen kann, dass er das Angeforderte bekommen hat. Ein Code, der unbekannt, abgelaufen oder bereits verbraucht ist oder dessen Konto nicht mehr existiert, ergibt jeweils dasselbe `400 invalid_grant`, sodass sich mit der Route nicht prüfen lässt, ob ein Code jemals echt war. Die Route akzeptiert Cross-Origin-Aufrufe, da das Spiel auf seinem eigenen Origin läuft.
+
+Begrenzt wird sie durch das, was der Code *ist*: eine Verwendung, sechzig
+Sekunden, ein Mitglied, eine App. Dazu kommt ein dauerhaftes Rate Limit, weil sie
+Zugangsdaten ausstellt und ein Cache-Ausfall sie nicht zu einer unbegrenzten
+machen darf.
+
+<Callout type="warning" title="Was sie ausstellt, ist absichtlich kein Geräte-Token">
+Eingelöst wird der Code von einem Loader, den der Betreiber der App hochgeladen
+hat und der auf unserem Origin läuft: Code, den wir nicht geprüft haben. Das hier
+zurückgegebene Paar ist daher ein **Spiel**-Zugang, gebunden an die App, für die
+der Code ausgestellt wurde, und **jede Route lehnt ihn ab, sofern sie nicht
+ausdrücklich zugestimmt hat**.
+
+Installationen, Abos, Bewertungen und Profil eines Mitglieds liegen alle auf der
+anderen Seite dieser Linie. Ein Spiel-Token kann erfahren, wer spielt, den
+eigenen Avatar dieses Spielers lesen (veröffentlichen kann es keinen) und dessen
+[Statistiken](/learn/api/integration/stats#selbst-gemeldete-werte) einreichen.
+</Callout>
+
+Eine Spielsitzung ist an eine App gebunden. Eine `app` im Body, mit der sie nicht
+übereinstimmt, wird daher **abgelehnt statt befolgt**.
+
+## Identität
+
+<Endpoint method="GET" path="/api/app/v1/me" auth="Token">
+Identität plus die synchronisierten Einstellungen. Eine Spielsitzung darf diesen Endpunkt aufrufen; so erfährt ein Loader, wer spielt.
+</Endpoint>
+
+```json
+{ "user": { "id": "…", "name": "…", "username": "…", "avatar": "…", "role": "…" }, "settings": { }, "serverTime": 1790000000 }
+```
+
+`serverTime` ist die Uhr des Servers in ganzen Sekunden, damit die App ein stark falsch gehendes Gerät bemerken kann. Das Limit ist 120 pro Minute.
+
+<Endpoint method="PATCH" path="/api/app/v1/me" auth="Token">
+Die synchronisierten Einstellungen schreiben.
+</Endpoint>
+
+Der Body ist ein Teilobjekt von `settings`, sodass zwei Geräte, die verschiedene Schalter ändern, einander nicht überschreiben. Die Antwort ist das vollständige Einstellungsobjekt. Eine Spielsitzung wird abgelehnt. Das Limit ist 30 pro Minute, dauerhaft.
+
+`settings` enthält `timezone` und `locale` (kurze Zeichenketten), `emailNotifications` und `pushNotifications` sowie je einen Boolean pro Benachrichtigungsthema: `notifySystem`, `notifyComments`, `notifyReviews`, `notifyReleases`, `notifyMentions`, `notifyModeration`, `notifyCredits`, `notifyFriends`, `notifyFollowers`, `notifyMessages`, `notifyStatus`, `notifyParties` und `notifyGroups`.
+
+Die App ruft dies bei jedem Start auf. So wird auch ein **veraltetes
+Access-Token entdeckt**: Ein `token_expired` an dieser Stelle löst genau einmal
+Erneuern und Wiederholen aus, bevor dem Benutzer ein abgemeldeter Zustand
+angezeigt wird.
+
+Die enthaltenen Einstellungen sind bewusst eine Teilmenge deiner
+Kontoeinstellungen. Solche, die nur in einem Browser etwas bedeuten oder für die
+die App keine Oberfläche hat, würden zu toten Feldern, für deren korrektes
+Zurückschreiben die App trotzdem verantwortlich wäre. Alles darin ist ein
+einfacher Boolean oder eine kurze Zeichenkette, ein Update ist also ein
+Teilobjekt genau dieser Form.
+
+<Related>
+- [Schlüssel und Integrationen](/learn/account/credentials)
+- [Sicherheit und Sitzungen](/learn/account/security)
+</Related>

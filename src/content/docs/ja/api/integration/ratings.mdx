@@ -1,0 +1,164 @@
+---
+title: "スキルレーティング"
+description: "ゲームのキューを宣言し、終了した試合を登録し、マッチメーカー向けにレーティングを読み出します。チーム拡張付きの Glicko-2 で、サイトが算出します。"
+navTitle: "スキルレーティング"
+order: 45
+badge: new
+keywords:
+  - "rating"
+  - "elo"
+  - "glicko"
+  - "glicko-2"
+  - "mmr"
+  - "skill"
+  - "ranked"
+  - "matchmaking"
+  - "playlist"
+  - "queue"
+  - "gs-matchmaking"
+source:
+  - docs/api/integration-api.md
+  - src/app/api/integration/v1/rating
+  - src/types/rating/glicko2.ts
+  - src/types/integration/rating.ts
+---
+
+ゲームの**マッチメーカー**（ロビーサーバーで動く [gs-matchmaking](/learn/godot/addons/gs-matchmaking) の `GSMatchmaker`）が、誰と誰を対戦させるかを決めます。サイトはその判断材料となるレーティングを保持します。
+
+<Callout type="info" title="パーティーマッチメイキングとは別物です">
+サイトの[パーティーマッチメイキング](/learn/parties/matchmaking)は、パーティーがプレイする**サーバー**を探します。レーティングは**誰が誰と対戦するか**を決めます。両者が互いを参照することはありません。
+</Callout>
+
+3 つのルートは[統計](/learn/api/integration/stats)のルートと同じ形で、同じ 2 つのルールがあります。
+
+- **所有者は認証情報で決まり**、ペイロードでは決まりません。アプリまたはそのサーバー以外にスコープされた認証情報は拒否されます。
+- **`player` は認証情報のスコープごとの仮名**、つまり[プレイヤーキー](/learn/api/integration/avatars#プレイヤーキー)であり、サイトのユーザー ID ではありません。
+
+## サイトが採点し、あなたは報告します
+
+結果には、誰がどの側で戦ったか、各自が試合のどれだけに参加したか、誰が離脱したか、各側の順位が含まれます。**レーティングは含まれません。** サーバーが新しい値を計算して返します。
+
+ルールは公開されている **Glicko-2**（Glickman 2012、ボラティリティは Illinois 法の反復）で、τ はプレイリストが独自に設定しない限り 0.5、試合ごとに採点し、下記のチーム拡張を加えます。
+
+<Callout type="warning" title="ルールは 2 か所で動きます">
+ウェブサイトがないときはゲーム内で、そしてここでも動きます。両方とも同じ基準値（サイトの `glicko2` テストとアドオンの `matchmaking_selftest.gd`）で検証されています。片方でルールを変えたらもう片方にも同じ変更が必要で、そうしないとゲームのオフラインとオンラインのレーティングが気付かないうちに食い違います。
+</Callout>
+
+<Details title="基準値">
+
+- 1500 ±200（σ 0.06）が 1400 ±30 に勝ち、1550 ±100 と 1700 ±300 に負けると、**1464.0507 ±151.5165、σ 0.059996** になります。これは Glickman 自身の計算例です。
+- 1000 の味方 2 人と同じ側の 2000 が、予想どおり 1500 の 3 人に負けると、変動は約 **6** ポイントです。素朴なチーム拡張では約 20 動きます。
+
+</Details>
+
+### チーム
+
+各プレイヤーは相手の各側を **1 人の相手**として採点されます。そのレーティングは相手側の平均を、**プレイヤーと自分の側の平均との差だけずらした**値で、偏差は相手側の偏差の二乗平均平方根です。
+
+そのため同じ側の全員が、両側の平均から予測される期待値を持ちます（弱い味方に足を引っ張られた強いプレイヤーは、誰もが予想した敗北で罰せられません）。一方、どれだけ動くかは自分の偏差によります。新人は大きく、ベテランは小さく動きます。
+
+フリーフォーオールは 1 人ずつの側からなります。
+
+### 参加率と離脱者
+
+<Params>
+  <Param name="participation">
+    0 から 1（既定値 1）で、プレイヤーの結果に重みを付けます。**0.25**（プレイリストの `minParticipation` の既定値）未満のプレイヤーはまったく採点されず、試合数にも数えられません。最後の 1 分で参加しただけでは、プレイした試合にすべきではないからです。
+  </Param>
+  <Param name="leaver">
+    **自分の側が最下位になったものとして完全な重みで**採点し、その計算からは離脱者の行だけを採用します。離脱はただではなく、残った味方を道連れにもしません。
+  </Param>
+  <Param name="不在期間">
+    レーティングの偏差は、使用する前に非活動期間に応じて広がります。既定では 14 日プレイしないごとに 1 レーティング期間です（プレイリストの `ratingPeriodDays`）。1 年ぶりに戻った人は再び不確かになり、それに応じて動きます。
+  </Param>
+</Params>
+
+## キューの宣言
+
+<Endpoint method="POST" path="/api/integration/v1/rating/define" auth="Integration" scope="RATING_WRITE">
+このアプリまたはサーバーが運用するキューです。冪等なので、起動時に一覧全体を送ってください。
+</Endpoint>
+
+```json
+{
+  "playlists": [
+    { "id": "ranked5", "name": "Ranked 5v5", "game": "fatal-contact", "teams": 2, "teamSize": 5, "ranked": true, "placementGames": 10 }
+  ],
+  "ts": 1790000000,
+  "nonce": "…"
+}
+```
+
+```json
+{ "ok": true, "created": 1, "updated": 0 }
+```
+
+1 リクエストで最大 25 件、所有者あたり最大 50 件です。所有者の上限を超えると、`refused[]` に受け付けなかったものが並びます。プレイリストごとに、`id` は 64 文字以内の識別子、`name` は 1 から 120、`game` は 64 以内、`teams` は 1 から 64（既定値 2）、`teamSize` は 1 から 64（既定値 1）、`ranked` は既定で `true`、`placementGames` は 0（最大 1,000）です。任意の調整項目が 4 つあり、省略すると保存済みの値を保ちます。`tau`（0 より大きく 3 まで。0.5）、`ratingPeriodDays`（0 より大きく 3,650 まで。14）、`minParticipation`（0 から 1。0.25）、`leaverTakesLoss`（既定値 `true`）です。`define` と `submit` は `POST` と `PUT` を受け付け、読み取りは `GET` のみです。アプリにもそのサーバーにも紐づかない認証情報は `400` です。
+
+**ランク対象外**のキューは認識されますが採点されません。結果は受け付けられ、何も変わりません。これによりマッチメーカーはすべての試合を同じように登録し、判断をプレイリストに任せられます。応答は `ratings: {}` です。
+
+## 試合の登録
+
+<Endpoint method="POST" path="/api/integration/v1/rating/submit" auth="Integration" scope="RATING_WRITE">
+終了した試合 1 件です。
+</Endpoint>
+
+```json
+{
+  "playlist": "ranked5",
+  "matchId": "3f9c2a…",
+  "sides": [
+    [ { "player": "k7Qx…", "participation": 1.0, "leaver": false } ],
+    [ { "player": "Zp2m…", "participation": 0.6, "leaver": true } ]
+  ],
+  "placements": [1, 2],
+  "ts": 1790000000,
+  "nonce": "…"
+}
+```
+
+```json
+{ "ok": true, "ratings": { "k7Qx…": { "rating": 1662.3, "deviation": 290.3, "volatility": 0.06, "games": 1, "last_played": 1790000000 } } }
+```
+
+`ratings` にはその試合で採点された全員が含まれます。参加率の下限未満のプレイヤーは含まれません。キーは `GSMmRating.to_dict` のもので、Unix 秒の `last_played` も含むため、アドオンは応答をそのまま保存します。
+
+`placements` には側ごとに 1 件が入ります。小さいほど上位で、同じ値は引き分けです。側は 2 以上 64 以下、1 側あたり最大 64 人、合計最大 128 人で、同じプレイヤーは 1 回だけ登場できます。`matchId` は英字、数字、ドット、アンダースコア、コロン、ハイフンからなる 128 文字以内です。
+
+<Callout type="warning" title="matchId による冪等性">
+同じ試合を 2 回登録しても採点は **1 回**です。2 回目の応答には現在のレーティングが `"duplicate": true` とともに返ります。応答を受け取れなかったマッチメーカーは再送します。試合を二重に採点すると、何も失敗しないまま全員が 2 回動いてしまいます。試合 ID は 90 日間記憶されるので、それより長く一意になるようにしてください。
+</Callout>
+
+| 拒否 | 条件 |
+| --- | --- |
+| `404` | プレイリストが定義されていない |
+| `400` | 試合がプレイリストに合わない。側が `teams` より多い、側が `teamSize` より大きい（メッセージに該当が示されます）、`placements` が側ごとに 1 件でない、または `player` が 2 回登録されている |
+| `400` | gs-auth の**アカウント** uid の形（`backbone:…`）をした `player`。アドオンはサーバーから出る前に拒否します。理由は [gs-stats](/learn/godot/addons/gs-stats) と同じで、ここでアカウント ID を使うと、どのゲームもプラットフォーム全体でプレイヤーを突き合わせられてしまうからです |
+
+## レーティングの読み取り
+
+<Endpoint method="GET" path="/api/integration/v1/rating/players" auth="Integration" scope="RATING_READ">
+これからキューに入れるプレイヤーの現在のレーティングです。`playlist` と `players` はどちらも必須で、プレイヤーはカンマ区切りで最大 100 人です。未知のプレイリストは `404` です。
+</Endpoint>
+
+```
+GET /api/integration/v1/rating/players?playlist=ranked5&players=k7Qx…,Zp2m…
+```
+
+```json
+{ "ok": true, "ratings": { "k7Qx…": { "rating": 1662.3, "deviation": 290.3, "volatility": 0.06, "games": 1, "last_played": 1790000000 } } }
+```
+
+試合を組む前にマッチメーカー自身のストアを最新に保ちます。
+
+- **保存されたままで、経年処理はしません。** `last_played` は各レーティングと一緒に送られ、マッチメーカーは自分のストアと同じく読み取り時に経年処理を行います。これにより拡大は 1 か所で 1 回だけ適用されます。
+- **プレイリストにレーティングがないプレイヤーは含まれません**。マッチメーカーはこれを「新規」と解釈します。
+
+読み取りが書き込みと別のスコープである理由は[他のすべての組と同じ](/learn/api/integration#スコープ)です。プレイヤーをキューに入れるだけのロビーが結果を登録できるべきではありません。
+
+<Related>
+- [gs-matchmaking](/learn/godot/addons/gs-matchmaking)
+- [統計](/learn/api/integration/stats)
+- [リーダーボード](/learn/api/integration/leaderboards)
+- [パーティーマッチメイキング](/learn/parties/matchmaking)：対戦相手ではなくサーバーを探す
+</Related>

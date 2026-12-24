@@ -1,0 +1,98 @@
+---
+title: gs-user
+description: "Perfiles de jugador que siguen a una persona de un servidor a otro sin que esos servidores puedan deducir que es la misma persona: un id seudónimo por ámbito, validación de nombres visibles y almacenamiento intercambiable."
+navTitle: gs-user
+order: 100
+keywords:
+  - "profile"
+  - "display name"
+  - "username"
+  - "pseudonymous"
+  - "HMAC"
+  - "scoped id"
+  - "privacy"
+  - "correlation"
+source:
+  - dev02:godot/gs-user/README.md
+  - dev02:godot/gs-user/CLAUDE.md
+  - dev02:godot/gs-user/docs/design.md
+---
+
+Nombre visible, referencia del avatar, preferencias. Se resuelven una vez al entrar, se guardan en caché y nunca se vuelven a leer en la ruta crítica.
+
+Requiere `gs-core`.
+
+```gdscript
+var manager := GSUserManager.new()
+manager.server_id = "eu-west-1"
+add_child(manager)
+
+# identity is anything with uid, display_name and is_guest.
+var resolved := await manager.resolve(identity)
+```
+
+No importa nada y no es un autoload. `GSUserManager` se registra como `gs_user_manager`, y así es como lo encuentran `gs-server` y `gs-user-avatar`.
+
+## El problema de la identidad y su solución
+
+La clave natural de un perfil es el id de la cuenta. Si se entrega a cada servidor de la comunidad, dos operadores cualesquiera pueden comparar registros y reconstruir por dónde ha pasado una persona. Nadie tiene que ser malintencionado; es una propiedad del identificador.
+
+Por eso un servidor nunca ve el id de la cuenta. Ve un **id de ámbito**:
+
+```
+scoped_id = base64url(HMAC-SHA256(key, scope + U+001F + account_id))[:22]
+```
+
+Estable para ese jugador en ese servidor, así que los baneos y los perfiles funcionan. Distinto en cada otro ámbito, así que los operadores no pueden correlacionar. No reversible, porque la clave nunca sale de quien emite las identidades.
+
+Un jugador que *quiera* ser reconocido en un conjunto de servidores se une a un ámbito compartido. Un servidor independiente sin emisor genera su propia clave en el primer arranque y obtiene el mismo aislamiento sin coste.
+
+**Cuando el sitio ya ha emitido una, esa es la clave.** Una clave derivada del secreto propio de un servidor es un buen seudónimo que el sitio web nunca podrá resolver, así que sus rutas de avatar, perfil y estadísticas no conocerían al jugador. La introspección por ámbito de [gs-auth](/learn/godot/addons/gs-auth) lleva la clave por servidor del sitio en el claim `scoped_key` de la identidad, y `key_for` la comprueba con la forma de clave del backbone y la usa tal cual; solo una identidad sin ella recibe una clave derivada localmente.
+
+<Callout type="warning" title="Tres propiedades, y si falta una todo es teatro">
+La clave nunca sale del emisor. La derivación es un **MAC con clave**, no un hash: un hash sin clave de un id numérico se revierte por enumeración en segundos. Y unirse a un ámbito compartido es **por ámbito**, no global: «reconóceme en los servidores de esta comunidad» no debe significar «reconóceme en todas partes».
+</Callout>
+
+## Nombres visibles
+
+Un nombre visible es la cadena más hostil que acepta una plataforma: se muestra a todos los demás jugadores y la elige la persona por la que se muestra. `GSUserName` elimina las anulaciones bidireccionales, los caracteres de ancho cero, las marcas combinables apiladas y los caracteres de control, colapsa los espacios y rechaza los nombres vacíos, demasiado largos o formados solo por puntuación.
+
+No dice nada sobre si un nombre es *ofensivo*. Esa es una cuestión de política con una respuesta distinta en cada comunidad.
+
+De forma predeterminada, un jugador autenticado no puede cambiarse el nombre: su nombre viene de su cuenta, y un jugador que pueda sustituirlo puede aparecer como otra persona. Los invitados no tienen nombre de cuenta, así que pueden elegir uno.
+
+## Dónde se conecta un juego
+
+<Params>
+  <Param name="Subclase de GSUserStore">
+    `_fetch`, `_store`, `_remove`, `_open`, `_close`, `_writable`, `_store_name`. Se incluyen `Memory`, `Local` (archivos JSON) y `Backbone` (HTTP).
+
+    **La ausencia no es un error.** Un jugador nuevo es el caso habitual, y un almacén que fallara con él convertiría a cada jugador nuevo en una incidencia de soporte. Un fallo significa que el almacén no pudo *responder*, y el gestor lo trata de otra forma.
+
+    `Backbone` está en uso: `GSPlatformIdentity` de [gs-platform](/learn/godot/addons/gs-platform) lo construye sobre la credencial de integración del servidor y solo enruta las claves que el sitio le emitió (el claim `scoped_key`). Una clave derivada localmente es una a la que el backbone responde 404, así que se queda en el almacén local. `GSUserStore.open()` ejecuta un intento cada vez y un segundo llamante espera su resultado, así que tanto el `_ready` de un gestor como el `setup()` de su anfitrión pueden abrirlo.
+  </Param>
+  <Param name="GSUserManager.name_filter" type="Callable">
+    El gancho de política sobre lo que puede ser un nombre, además del saneado estructural.
+  </Param>
+  <Param name="GSUserScope">
+    La derivación anterior, más la verificación y la persistencia de la clave. Apúntalo a la clave de tu propio emisor.
+  </Param>
+  <Param name="GSUserConfig">
+    Por capas: valores exportados por defecto < JSON < `GS_USER_*` < `--user-*`. Incluye `resolve_timeout_sec`: un almacén que nunca responde dejaría al jugador en la fase de perfil para siempre.
+  </Param>
+  <Param name="Señales">
+    `profile_resolved`, `profile_saved`, `name_changed`, `resolve_degraded`.
+  </Param>
+</Params>
+
+## Dos reglas de almacenamiento, aprendidas por las malas
+
+**Las cargas pueden ser lentas; las consultas en la ruta de entrada no.** Un perfil resuelto permanece en caché después de que el jugador se vaya, para que un cambio de mapa no vuelva a leer el de todos a la vez.
+
+**Una lectura fallida nunca destruye un perfil.** Si el almacén no puede responder, el jugador recibe un perfil *solo de sesión*, marcado por `created_at == 0`, que `save()` se niega a persistir. Escribir uno nuevo sobrescribiría el perfil real al desconectarse y convertiría un corte de red en pérdida de datos al *salir* en vez de al entrar.
+
+<Related>
+- [`gs-platform`](/learn/godot/addons/gs-platform): donde se deriva la clave de ámbito
+- [`gs-user-avatar`](/learn/godot/addons/gs-user-avatar)
+- [Ajustes de la cuenta en el sitio](/learn/account/profile)
+</Related>

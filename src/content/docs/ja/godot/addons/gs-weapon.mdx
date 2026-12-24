@@ -1,0 +1,175 @@
+---
+title: gs-weapon
+description: "プレイヤーが手にして使うもの。挙動スクリプトをパスで指定するドキュメントのカタログ、5 つの射撃モード、共有される弾薬、プレイヤー・ロードアウト・バッグへの duck-typed なブリッジを備えます。"
+navTitle: gs-weapon
+order: 240
+badge: new
+keywords:
+  - "weapon"
+  - "weapons"
+  - "arsenal"
+  - "fire mode"
+  - "ammo"
+  - "ammunition"
+  - "reload"
+  - "hitscan"
+  - "projectile"
+  - "melee"
+  - "beam"
+source:
+  - dev02:godot/gs-weapon/README.md
+---
+
+`gs-weapon` は武器庫です。プレイヤーが何を持っているか、どれを構えているか、使用に何が
+かかり、いつ使用が起きるかを扱います。使用が何を*する*かは、ゲーム側が書く挙動
+スクリプトです。
+
+`gs-core` が必要です。gs-player、gs-loadout、gs-inventory へのブリッジは duck-typed で、
+ソース内でそのいずれも名指ししていません。
+
+## 武器を追加するのに、アドオンを編集する必要は決してない
+
+かつて武器は、あらゆる武器が欲しがりそうなフィールドをすべて持つ 1 つのリソースでした。
+ペレット数、拡散の広がり、弾体の重力、爆風半径などです。これは 9 種類の銃を表現できますが、
+弓は表現できません。弓のダメージはどれだけ引き絞ったかで決まり、それを入れるフィールドが
+ないからです。
+
+そのため定義はステートマシンに必要なものだけを持ち、挙動をパスで指定します。
+
+```gdscript
+extends "res://addons/gs_weapon/behaviour/gs_weapon_behaviour.gd"
+
+func _use(ctx: GSWeaponContext) -> GSWeaponOutcome:
+    var out := GSWeaponOutcome.of(GSWeaponOutcome.KIND_SPAWN)
+    var arrow := GSWeaponSpawn.make(&"arrow", ctx.origin, ctx.direction * lerpf(
+        25.0, 90.0, ctx.charge
+    ), ctx.entity)
+    arrow.damage = lerpf(14.0, 70.0, ctx.charge)
+    out.add_spawn(arrow)
+    return out
+```
+
+定義は射撃モードが `CHARGE` であると示し、武器庫が引き絞りを蓄積します。挙動は
+`ctx.charge` を読みます。弓のクラスはなく、弓の存在を知る分岐も武器庫にはありません。
+
+<Callout type="warning" title="スクリプトはパスであり、`class_name` ではない">
+[gs-cloud](/learn/godot/addons/gs-cloud) パックとして配信されたゲームは実行時にマウント
+され、マウントされたパックの `class_name` グローバルはホスト側に登録されません。クラス名で
+指定した武器は、ビルドに含めて出荷する以外に方法がありません。
+</Callout>
+
+## 射撃モード
+
+5 つあり、使用が何をするかではなく、*いつ*起きるかに関するものです。
+
+| | |
+| --- | --- |
+| `SEMI` | 押した瞬間に発射します。 |
+| `AUTO` | 押している間繰り返します。 |
+| `BURST` | 1 回の押下で決まった数を発射します。 |
+| `CHARGE` | 押している間溜め、離すと発射します。 |
+| `HOLD` | ボタンが押されているすべての tick で実行します。 |
+
+ビームと物理ガンはどちらも `HOLD` です。両者がまったく別のことをするのは、挙動側の
+担当です。
+
+## 使い方
+
+```gdscript
+var arsenal := GSWeaponArsenal.new()
+arsenal.catalogue = my_catalogue
+arsenal.authority = is_server
+add_child(arsenal)
+arsenal.setup()
+
+arsenal.give(&"rifle")
+```
+
+<Details title="例: tick ごとのループ">
+
+```gdscript
+# once a tick
+var ctx := GSWeaponContext.make(player_id, tick, eye_position, aim_direction)
+ctx.speed = state.horizontal_speed()
+ctx.airborne = not state.is_grounded()
+
+var outcome := arsenal.simulate_tick(command, ctx, previous_command)
+
+for shot in outcome.shots:
+    combat.resolve_shot(shot)
+
+for spawn in outcome.spawns:
+    my_projectiles.launch(spawn)
+```
+
+`GSWeaponPlayerBridge` を使うと、コンテキストは 4 回ではなく 1 回の呼び出しになります。
+
+```gdscript
+var ctx := GSWeaponPlayerBridge.context_for(player, tick, index)
+var outcome := arsenal.simulate_tick(command, ctx, previous_command)
+```
+
+</Details>
+
+## 使用が起きたことは決めるが、何に当たったかは決めない
+
+挙動は結果を返すだけで、何も適用しません。
+[gs-combat](/learn/godot/addons/gs-combat) が、トリガーを引いた tick まで巻き戻した世界に
+対して射撃を解決し、生成物はゲームが生成します。この分担があるので、所有者のクライアントは
+使用を予測でき、サーバーは同じ入力から権威を持って解決できます。
+
+## すべてはコンテキストの純粋関数
+
+挙動に渡されるのはカメラではなく原点と方向、時計ではなく tick、ノードではなくエンティティ
+ID です。だから同じ武器が、予測するクライアント、解決するサーバー、リコンシリエーションの
+再実行、ビューポートのないボット、headless スイートのいずれでも動きます。
+
+<Callout type="warning" title="ばらつきは乱数列ではなくハッシュから生まれる">
+予測された使用は少なくとも 2 回シミュレートされ、補正後は再実行のたびにもう 1 回
+シミュレートされます。そのため乱数列から値を引くものは毎回違うパターンになります。
+クライアントではペレットがある方向へ飛び、サーバーは別の方向として解決し、エラーは何も
+出ず、「当たり判定の感触が悪い」という報告だけが届きます。
+
+ばらつきは、射手、tick、使用インデックス、ペレットインデックスのハッシュです。
+</Callout>
+
+## ゲームとの接続点
+
+<Params>
+  <Param name="挙動スクリプト">
+    ヒットスキャン、弾体、近接、ビーム、投擲が同梱されています。6 つ目はスクリプト 1 つと
+    パス 1 つ、そして表の 1 行です。
+  </Param>
+  <Param name="GSWeaponPlayerBridge">
+    プレイヤーからコンテキストを組み立てます。原点は体ではなく**目**です。カプセルの原点
+    から撃つとプレイヤーの膝から弾が出ます。方向は体の向きではなく**視点**が指す方向
+    です。どちらも当たり判定の不良として現れるバグです。
+  </Param>
+  <Param name="GSWeaponLoadoutBridge">
+    [gs-loadout](/learn/godot/addons/gs-loadout) が解決した内容から武器庫を満たします。
+  </Param>
+  <Param name="GSWeaponInventoryBridge">
+    予備弾薬を [gs-inventory](/learn/godot/addons/gs-inventory) と一致させます。バッグが
+    正であり、武器庫はそれを映すものです。逆方向にすると弾薬が増えます。マガジンを落とし、
+    リロードして拾い直したプレイヤーが、最初より多くの弾を持つことになるからです。
+  </Param>
+</Params>
+
+## マウントしたパックの武器
+
+`GSWeaponCatalogue.follow_content()` は `GSContentIndex`（既定では [gs-core](/learn/godot/addons/gs-core) の共有インスタンス）から武器のエントリを読み取るため、実行時にマウントされた武器パックは、ゲームが名指ししなくても現れます。対象は現在のセッション（ソロまたはオンライン）のパックだけなので、サーバーを離れるとそのサーバーが配信したものは忘れられます。コードで書いた武器は残り、**ID が衝突した場合はコードが優先されます**。`listings()`、`listing()`、`categories()` はメニュー用の `GSWeaponListing` 行を返し、`weapon_added` と `listings_changed` が表の変化を通知します。`unfollow_content()` で追従を止めます。順序は問いません。最初のマウント前に作ったカタログも後に作ったカタログも、同じ表を参照します。
+
+## tick 数は実行中のレートに従う
+
+定義の tick 数（使用間隔、リロード、チャージ）は、何らかの tick レートを前提に書かれています。`GSWeaponDef.authored_tick_rate` にそのレートを設定すると、武器庫がゲームの実行レートに合わせて換算します（`ticks_at`、`per_tick_at`）。既定値の 0 は、その行が実行中のレート向けに書かれていて何も変えないことを意味します。0 より大きい数が 0 に切り捨てられることはありません。0 は「毎 tick」や「即時」を意味し、書かれた内容と異なるためです。自分で tick を数える挙動は `scaled_ticks` と `running_tick_rate` を参照します。
+
+## 弾薬は名前で共有される
+
+同じ弾薬タイプを宣言した 2 つの武器は、1 つの予備から消費します。そのためピストルとカービンは弾薬箱を共有し、1 つの矢筒が 2 張の弓をまかないます。専用の予備が欲しい武器は、他の誰も使わないタイプを宣言します。ピックアップは実際に入った弾数を返します。全部入ったと決めつける呼び出し側は、弾薬を増やしてしまうからです。
+
+<Related>
+- [gs-combat](/learn/godot/addons/gs-combat)：射撃を解決するもの
+- [gs-loadout](/learn/godot/addons/gs-loadout) · [gs-inventory](/learn/godot/addons/gs-inventory)
+- [gs-player-class](/learn/godot/addons/gs-player-class)：クラスがどの武器庫を指定するか
+- [gs-effects](/learn/godot/addons/gs-effects)：命中が残せるもの
+</Related>

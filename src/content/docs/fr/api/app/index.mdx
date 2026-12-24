@@ -1,0 +1,194 @@
+---
+title: API de l'application
+description: La vision complète que le client de bureau a du site, une surface versionnée et délibérément étroite, séparée de tout ce qu'utilise le navigateur.
+navTitle: App API
+order: 60
+source:
+  - src/types/app-api/contract.ts
+  - src/app/api/app/v1
+---
+
+**URL de base :** `https://api.moddingcommunity.com/api/app/v1`. Tout est en JSON.
+L'adresse racine est relayée par proxy vers le même service et fonctionne
+toujours ; voir [l'index des API](/learn/api#les-api-sont-sur-leur-propre-origine).
+
+C'est la surface avec laquelle dialogue l'application de bureau officielle GameSpice (gamespice.net/app). Elle est documentée ici parce que c'est une véritable API HTTP stable, mais notez qu'elle est conçue pour un client propriétaire et que les points de terminaison le supposent.
+
+<Cards>
+  <Card title="Authentification" href="/learn/api/app/auth">
+    Le flux d'appareil : comment une application sans identifiants obtient un
+    jeton en le demandant à un humain, et comment la paire est renouvelée.
+  </Card>
+  <Card title="Exploration" href="/learn/api/app/browse">
+    Une seule forme de ligne pour chaque type de contenu, pagination par curseur
+    et facettes.
+  </Card>
+  <Card title="Bibliothèque" href="/learn/api/app/library">
+    Abonnements, installations et instantanés de téléchargement.
+  </Card>
+  <Card title="Jeu et avatars" href="/learn/api/app/play">
+    Le catalogue de l'application, la résolution d'un lancement, la clé de joueur
+    à portée limitée et l'avatar du joueur.
+  </Card>
+  <Card title="Parties, amis et présence" href="/learn/api/app/social">
+    Rejoindre et diriger une party depuis un jeu, les demandes d'ami et indiquer
+    aux amis où se trouve un joueur.
+  </Card>
+  <Card title="Versions et mises à jour" href="/learn/api/app/releases">
+    Comment l'application apprend qu'il existe une version plus récente d'elle-même,
+    résout un build pour la machine où elle se trouve et comment la CI publie une
+    version.
+  </Card>
+  <Card title="Publier des packs" href="/learn/api/app/publishing">
+    Réserver une version, téléverser, et les règles d'espace de noms et de quota
+    contre lesquelles une publication est vérifiée.
+  </Card>
+</Cards>
+
+## Pourquoi une API distincte existe
+
+La couche de données du site lui-même renvoie des charges utiles dont la forme
+suit **ce qu'affiche une page**, et elles changent dès qu'une page change. Une
+application installée n'est pas redéployée avec le serveur, son format d'échange
+doit donc être **versionné et délibérément étroit** : `/v1` signifie ici quelque
+chose qu'il ne signifie pas pour ce que le navigateur recharge à chaque
+déploiement.
+
+Deux autres raisons, toutes deux concrètes :
+
+- **Chaque type de contenu a une forme différente.** Les assets, mods, serveurs et
+  maps ont chacun leur navigateur, avec leurs filtres et leurs lignes. L'application
+  affiche **une seule grille**, elle veut donc un seul type de ligne, et la
+  normalisation côté serveur est le seul endroit où le faire une fois pour toutes.
+- **La couche native de l'application l'appelle aussi.** La mesure de latence a
+  besoin de l'adresse d'un serveur sans passer par la couche d'interface.
+
+## L'enveloppe
+
+Succès :
+
+```json
+{ "ok": true, "data": { } }
+```
+
+Échec :
+
+```json
+{ "ok": false, "code": "token_expired", "message": "…", "retryAfter": 30 }
+```
+
+`code` est l'élément stable sur lequel les clients s'aiguillent ; `message` s'adresse aux humains et peut être reformulé à tout moment. `retryAfter` apparaît sur les `429` et sur le slow-down de l'interrogation d'appareil.
+
+Les refus que la chaîne de traitement prononce elle-même, avant qu'aucune route ne s'exécute :
+
+| `code` | Statut | Signification |
+| --- | :-: | --- |
+| `unauthorized` | 401 | Un jeton est requis et aucun n'a été envoyé |
+| `token_expired` | 401 | Le jeton d'accès a expiré ou a été révoqué. Renouvelez une fois et réessayez |
+| `wrong_credential` | 403 | Un jeton de publication sur une route qui le refuse, ou une session de jeu sur une route qui ne l'a pas accepté |
+| `rate_limited` | 429 | Budget épuisé, avec `retryAfter` |
+| `unidentified` | 429 | L'adresse source de la requête n'a pas pu être déterminée |
+| `bad_body` | 400 | Le corps est absent ou n'est pas du JSON |
+| `bad_request` | 400 | Le corps ou la requête n'a pas passé la validation ; `message` est le premier problème |
+
+<Callout type="info" title="Le contrat est reproduit à l'identique dans l'application">
+L'application analyse chaque réponse avec les mêmes schémas que ceux avec lesquels
+le serveur valide. Un écart entre les deux se manifeste par une erreur de
+validation bruyante dès la toute première requête, et non par un `undefined` trois
+écrans plus loin.
+</Callout>
+
+## Types de contenu
+
+Un seul vocabulaire sur toute la surface :
+
+`asset` · `mod` · `server` · `serverMap` · `article` · `community` ·
+`collection` · `user`
+
+## Deux sortes d'identifiants
+
+Un jeton d'**appareil** est ce que le [flux d'appareil](/learn/api/app/auth) émet pour un client installé, et il atteint toute la surface que son propriétaire atteint.
+
+Un jeton de **jeu** est ce qu'échange le chargeur d'un lecteur web, et il n'en atteint presque rien : c'est du code tiers exécuté sur notre origine, une route doit donc l'accepter explicitement avant d'en admettre un. Voir [le relais](/learn/api/app/auth#le-relais-vers-le-lecteur-web).
+
+## Interroger des serveurs depuis l'application
+
+L'application interroge **elle-même** les serveurs de jeu : le joueur voit ainsi
+une latence et un nombre de joueurs mesurés depuis *sa* connexion et non depuis
+celle de notre scanner. C'est toute la raison pour laquelle l'application peut
+faire ce qu'un onglet de navigateur ne peut pas.
+
+Le résumé de chaque serveur porte donc une **configuration d'interrogation**, le bloc `query` : les protocoles que parlent ses serveurs et les règles de ports. Ce sont les réglages du scanner du site lui-même, exposés plutôt que réimplémentés, car se tromper de port d'interrogation est de loin la cause la plus fréquente qui fait passer un serveur en ligne pour mort, et le site a déjà trouvé la bonne réponse pour chaque jeu.
+
+<Callout type="warning" title="Un protocole est délibérément retenu">
+`PALWORLD_REST` n'est jamais proposé à l'application. C'est le seul protocole qui
+exige un identifiant (le mot de passe administrateur du serveur) : l'application
+n'en a pas et ne doit jamais en recevoir. Une application configurée avec les deux
+reçoit simplement `A2S`.
+</Callout>
+
+## Vérification de version et mise à jour
+
+<Endpoint method="GET" path="/api/app/v1/version">
+La plus récente application de bureau existante. Aucun jeton nécessaire ; 60 par minute.
+</Endpoint>
+
+Celle-ci sert à un **bandeau** : une chaîne de version et une page de
+téléchargement, sans URL d'artefact, ni signature, ni somme de contrôle.
+L'application compare sa propre version à `latest` pour décider d'en afficher un.
+
+L'application **se met aussi à jour elle-même**, ce qui est une route distincte à
+la forme distincte : `/api/app/v1/update/{target}/{arch}/{current}` sert un
+manifeste signé pour `tauri-plugin-updater`, et la clé qui signe un artefact n'est
+pas dans cette base de données. Les deux ne sont pas interchangeables et la
+séparation est voulue ; voir
+[Versions et mises à jour](/learn/api/app/releases).
+
+## Signaler depuis l'application
+
+<Endpoint method="POST" path="/api/app/v1/report" auth="Token">
+Signaler un élément.
+</Endpoint>
+
+Elle écrit une vraie ligne de signalement, et c'est tout l'intérêt : un
+signalement déposé dans l'application doit arriver dans la même file de modération
+qu'un signalement déposé sur le site, sinon l'application serait un endroit où
+signaler quelque chose ne fait rien, sans le dire.
+
+Elle fait aussi deux choses que le schéma ne peut pas faire : elle **vérifie que
+l'élément existe** (un signalement visant un id inexistant est une ligne qu'un
+modérateur doit ouvrir pour découvrir qu'elle n'a aucun sens) et elle **refuse un
+doublon de la même personne**.
+
+Un nouveau signalement répond `201` avec `{ "reported": true }`. Un `kind` inconnu donne un `400` (`unsupported_kind`) et un élément manquant un `404` (`not_found`). La limite est de 10 par heure, durable.
+
+## Avis
+
+<Endpoint method="GET" path="/api/app/v1/reviews">
+Ce que les gens ont dit d'un élément, plus la répartition des notes.
+L'authentification est **facultative** : les avis sur un mod sont publics sur le
+site, et exiger un jeton ferait qu'une application déconnectée affiche une page
+vide là où le navigateur en affiche cinquante.
+</Endpoint>
+
+La répartition est calculée côté serveur. C'est un `groupBy` sur une colonne
+indexée, et le faire dans l'application reviendrait à récupérer tous les avis pour
+dessiner cinq barres.
+
+<Endpoint method="POST" path="/api/app/v1/reviews/write" auth="Token">
+Laisser ou modifier un avis.
+</Endpoint>
+
+L'écriture est limitée à 10 par minute, durable. `DELETE` sur le même chemin supprime votre propre avis (20 par tranche de 5 minutes) et `PUT` vote sur celui d'un autre (60 par minute). Un `kind` inconnu donne `400 unsupported_kind`, une cible absente ou masquée `404 not_found`, et voter sur son propre avis `400 own_review`.
+
+Chaque invariant ici est celui du site lui-même, **appelé plutôt que copié** : la
+vérification des sanctions, celle de l'engagement, les limites de texte
+configurées par l'opérateur, les notifications de mention, le journal d'activité.
+Une seconde implémentation de « cette personne peut-elle donner un avis sur cette
+chose » est une implémentation qui dérive, et la moitié qui dérive est toujours
+celle que personne ne regarde.
+
+<Related>
+- [Authentification](/learn/api/app/auth)
+- [Abonnements et application](/learn/account/subscriptions)
+</Related>

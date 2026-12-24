@@ -1,0 +1,93 @@
+---
+title: "gs-procedural-generation"
+description: "Des niveaux générés sous forme d'une suite ordonnée d'étapes déterministes sur un document : salles, grottes, couloirs avec des boucles voulues, marqueurs et un validateur qui refuse une carte que personne ne pourrait terminer."
+navTitle: "gs-procedural-generation"
+order: 470
+badge: new
+keywords:
+  - "procedural"
+  - "generation"
+  - "levels"
+  - "rooms"
+  - "caves"
+  - "corridors"
+  - "seed"
+  - "validator"
+  - "flood fill"
+source:
+  - dev02:godot/gs-procedural-generation/README.md
+---
+
+`gs-procedural-generation` génère un niveau sous forme de **document** (une grille, une liste de salles, une liste de liaisons et une liste de marqueurs) et laisse la construction au jeu.
+
+Nécessite `gs-core`.
+
+## Pourquoi un document plutôt qu'un arbre de scène
+
+Un générateur qui instancie des nœuds au fil de l'eau ne peut pas être comparé entre deux machines, vérifié par une suite, partagé entre un jeu 2D et un jeu 3D, ni interrompu à mi-chemin. Travailler sur `GSProcGenDoc` apporte en échange quatre choses, par ordre d'importance :
+
+- **Deux pairs se mettent d'accord en comparant un hachage.** Une graine et un `fingerprint()`, pas une carte.
+- **« Peut-on le terminer ? » est une question que l'on peut poser.** C'est un remplissage par diffusion sur une grille.
+- **Un générateur, deux dimensions.** Un jeu vu de dessus lit la grille comme des tuiles ; un jeu à la première personne l'extrude.
+- **Il peut être généré sur plusieurs images** sans que personne n'entre dans un monde à moitié construit.
+
+## Utilisation
+
+```gdscript
+var p := GSProcGenPipeline.new()
+p.width = 64
+p.height = 64
+p.add(rooms).add(corridors).add(spawns).add(validate)
+p.seed_source = rng                       # optional; takes the session's seed
+
+var res := p.generate(seed)
+if res.ok:
+    build(res.value as GSProcGenDoc)
+```
+
+Ou découpé sur plusieurs images, une étape à la fois sur le fil principal, car un modèle web sans threads est le cas le plus courant. L'exécution découpée et l'exécution bloquante produisent exactement la même carte, ce qui fait du découpage un détail d'implémentation.
+
+<Details title="Exemple : l'exécution découpée">
+
+```gdscript
+runner.pipeline = p
+runner.finished.connect(_build)
+runner.begin(seed)
+```
+
+</Details>
+
+## Le validateur
+
+Générer est facile. Le problème, c'est de générer sans pouvoir produire une manche injouable. Une grotte par automate cellulaire a des poches scellées *par construction* ; un placeur de salles peut murer un départ qu'il a creusé plus tôt ; un objectif dispersé atterrit dans une chambre sans porte environ une graine sur trente. Chacun de ces cas est invisible à toute autre sorte de vérification : la carte est bien formée, les comptes sont justes, les salles ont la bonne taille, et un joueur entre et ne peut pas finir.
+
+```gdscript
+var check := GSProcGenValidate.new()
+check.from_kind = &"spawn"
+check.min_connected_fraction = 0.6     # connected AND not mostly wasted
+check.fill_unreachable = true          # usually better than failing
+```
+
+<Callout type="info" title="Un échec réessaie avec une graine mélangée, pas la suivante">
+`seed + 1` est le monde de quelqu'un d'autre : un échec sur la graine 41 donnerait discrètement à un joueur la carte que la graine 42 aurait dû produire.
+</Callout>
+
+## Chaque étape puise dans son propre flux
+
+Avec un générateur partagé, insérer une étape décale tous les nombres aléatoires suivants, si bien qu'ajouter une passe « disperser des gravats » change la disposition des salles. `GSProcGenRandom` dérive un flux enfant en hachant un nom, et deux enfants ne se perturbent jamais.
+
+`GSProcGenRandom`, ce sont les noms de ce module (`stream(name)`, `at(index)`) au-dessus du `GSRandomStream` de [gs-core](/learn/godot/addons/gs-core#aléatoire-reproductible), qui tire chaque nombre ; `core()` donne accès au flux sous-jacent. Il portait autrefois sa propre copie du mélangeur. La comparaison des deux sur plusieurs graines a montré qu'ils étaient identiques : aucune carte n'a changé quand il est devenu une enveloppe, et il ne doit pas se doter à nouveau d'un mélangeur propre. Ce que fournit l'appelant, c'est la **graine**, via une `seed_source` en duck typing avec une méthode `seed_for(name)`.
+
+## Un arbre couvrant fait un mauvais niveau
+
+`GSProcGenConnect` construit un arbre couvrant minimal (les couloirs les moins chers qui garantissent un seul morceau) puis en ajoute `extra_loops` de plus. Un arbre n'offre qu'un seul chemin entre deux salles : chaque combat est un couloir, chaque retraite est le chemin par lequel vous êtes venu, et la carte se lit comme une séquence plutôt que comme un lieu.
+
+<Callout type="info" title="`to_ascii()` vaut plus qu'il n'y paraît">
+Tous les bugs de générateur de ce genre de code se voient en dix lignes de texte et sont invisibles dans toute assertion qui n'en affiche pas une. Affichez la carte quand une vérification échoue.
+</Callout>
+
+<Related>
+- [gs-core](/learn/godot/addons/gs-core#aléatoire-reproductible) — les flux à graine de la collection, et l'une des choses que `seed_source` peut être
+- [gs-map](/learn/godot/addons/gs-map) — les cartes comme contenu, la moitié faite à la main
+- [gs-npc](/learn/godot/addons/gs-npc) — navigation sur une carte construite par le code
+</Related>

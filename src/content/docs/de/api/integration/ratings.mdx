@@ -1,0 +1,164 @@
+---
+title: "Skill-Bewertungen"
+description: "Die Warteschlangen eines Spiels deklarieren, beendete Matches melden und Bewertungen für einen Matchmaker zurücklesen – Glicko-2 mit Team-Erweiterung, von der Website berechnet."
+navTitle: "Skill-Bewertungen"
+order: 45
+badge: new
+keywords:
+  - "rating"
+  - "elo"
+  - "glicko"
+  - "glicko-2"
+  - "mmr"
+  - "skill"
+  - "ranked"
+  - "matchmaking"
+  - "playlist"
+  - "queue"
+  - "gs-matchmaking"
+source:
+  - docs/api/integration-api.md
+  - src/app/api/integration/v1/rating
+  - src/types/rating/glicko2.ts
+  - src/types/integration/rating.ts
+---
+
+Der **Matchmaker** eines Spiels – [gs-matchmaking](/learn/godot/addons/gs-matchmaking)s `GSMatchmaker`, der in einem Lobby-Server läuft – entscheidet, wer gegen wen spielt. Die Website führt die Bewertungen, nach denen er entscheidet.
+
+<Callout type="info" title="Nicht dasselbe wie Party-Matchmaking">
+Das [Party-Matchmaking](/learn/parties/matchmaking) der Website findet einer Party einen **Server** zum Spielen. Bewertungen entscheiden, **wer gegen wen** spielt. Die beiden fragen sich nicht gegenseitig.
+</Callout>
+
+Die drei Routen sind den [Statistik](/learn/api/integration/stats)-Routen nachgebildet, mit denselben zwei Regeln:
+
+- **Die Zugehörigkeit kommt aus den Zugangsdaten**, nie aus dem Payload. Zugangsdaten, deren Geltungsbereich etwas anderes als eine App oder einer ihrer Server ist, werden abgelehnt.
+- **`player` ist das bereichsspezifische Pseudonym der Zugangsdaten** – [der Spielerschlüssel](/learn/api/integration/avatars#der-spielerschlüssel) – nie eine Nutzer-ID der Website.
+
+## Die Website bewertet, du meldest
+
+Ein Ergebnis enthält, wer auf welcher Seite gespielt hat, wie viel vom Match jeder dabei war, wer ausgestiegen ist und welchen Platz jede Seite belegt hat. **Es enthält keine Bewertung.** Der Server berechnet die neuen und gibt sie zurück.
+
+Die Regel ist **Glicko-2** wie veröffentlicht (Glickman 2012, mit der Illinois-Iteration für die Volatilität), τ 0,5, sofern eine Playlist keinen eigenen Wert setzt, pro Match bewertet, plus die unten beschriebene Team-Erweiterung.
+
+<Callout type="warning" title="Die Regel läuft an zwei Orten">
+Im Spiel, wenn es keine Website gibt, und hier. Beide werden gegen dieselben Referenzwerte geprüft – die `glicko2`-Tests der Website und `matchmaking_selftest.gd` des Addons. Eine Änderung der Regel auf einer Seite braucht dieselbe Änderung auf der anderen, sonst weichen die Offline- und Online-Bewertungen eines Spiels unbemerkt voneinander ab.
+</Callout>
+
+<Details title="Die Referenzwerte">
+
+- 1500 ±200 (σ 0,06), Sieg gegen 1400 ±30 und Niederlagen gegen 1550 ±100 und 1700 ±300, ergibt **1464,0507 ±151,5165, σ 0,059996** – Glickmans eigenes Rechenbeispiel.
+- Ein 2000er auf einer Seite mit zwei 1000ern, der wie erwartet gegen drei 1500er verliert, bewegt sich um etwa **6** Punkte. Die naive Team-Erweiterung bewegt ihn um etwa 20.
+
+</Details>
+
+### Teams
+
+Jeder Spieler wird gegen jede andere Seite als **ein Gegner** bewertet, dessen Bewertung der Mittelwert dieser Seite ist, **verschoben um den Abstand zwischen dem Spieler und dem Mittelwert seiner eigenen Seite**, mit dem quadratischen Mittel der Abweichungen dieser Seite.
+
+So sieht jeder Spieler einer Seite die Erwartung, die sich aus den Mittelwerten der beiden Seiten ergibt – ein starker Spieler, der von schwachen Mitspielern getragen wird, wird nicht für eine Niederlage bestraft, die alle erwartet haben –, während die Größe seiner Änderung weiterhin von seiner eigenen Abweichung abhängt: Ein Neuling bewegt sich stark, ein Veteran wenig.
+
+Ein Free-for-all sind Seiten aus je einem Spieler.
+
+### Teilnahme und Aussteiger
+
+<Params>
+  <Param name="participation">
+    0 bis 1 (Standard 1); gewichtet das Ergebnis des Spielers. Unter **0,25** (Standardwert von `minParticipation` einer Playlist) wird der Spieler gar nicht bewertet und bekommt kein Spiel gutgeschrieben – in der letzten Minute beizutreten soll nicht als gespieltes Match zählen.
+  </Param>
+  <Param name="leaver">
+    Mit **vollem Gewicht bewertet, wobei die eigene Seite auf dem letzten Platz steht** – und aus diesem Durchlauf wird nur die Zeile des Aussteigers übernommen. Aussteigen ist nicht kostenlos und zieht die Mitspieler, die geblieben sind, nicht mit herunter.
+  </Param>
+  <Param name="Abwesenheit">
+    Die Abweichung einer Bewertung wächst bei Inaktivität – standardmäßig eine Bewertungsperiode je 14 Tage ohne Spiel (`ratingPeriodDays` einer Playlist) – bevor sie verwendet wird. Wer nach einem Jahr zurückkommt, ist wieder unsicher und bewegt sich entsprechend.
+  </Param>
+</Params>
+
+## Die Warteschlangen deklarieren
+
+<Endpoint method="POST" path="/api/integration/v1/rating/define" auth="Integration" scope="RATING_WRITE">
+Die Warteschlangen, die diese App oder dieser Server betreibt. Idempotent – sende beim Start die ganze Liste.
+</Endpoint>
+
+```json
+{
+  "playlists": [
+    { "id": "ranked5", "name": "Ranked 5v5", "game": "fatal-contact", "teams": 2, "teamSize": 5, "ranked": true, "placementGames": 10 }
+  ],
+  "ts": 1790000000,
+  "nonce": "…"
+}
+```
+
+```json
+{ "ok": true, "created": 1, "updated": 0 }
+```
+
+Bis zu 25 pro Anfrage und 50 pro Besitzer; jenseits der Obergrenze des Besitzers nennt `refused[]` die nicht übernommenen. Pro Playlist ist `id` ein Bezeichner von höchstens 64 Zeichen, `name` 1 bis 120, `game` höchstens 64, `teams` 1 bis 64 (Standard 2), `teamSize` 1 bis 64 (Standard 1), `ranked` standardmäßig `true` und `placementGames` 0 (höchstens 1.000). Vier optionale Feineinstellungsfelder, die den gespeicherten Wert unverändert lassen, wenn sie fehlen: `tau` (über 0, bis 3; 0,5), `ratingPeriodDays` (über 0, bis 3.650; 14), `minParticipation` (0 bis 1; 0,25) und `leaverTakesLoss` (Standard `true`). `define` und `submit` akzeptieren `POST` und `PUT`; der Lesezugriff nur `GET`. Zugangsdaten, die weder an eine App noch an einen ihrer Server gebunden sind, ergeben `400`.
+
+Eine **ungewertete** Warteschlange ist bekannt und wird nie bewertet: Ihre Ergebnisse werden angenommen und ändern nichts. So kann ein Matchmaker jedes Match auf dieselbe Weise melden und die Entscheidung der Playlist überlassen; die Antwort ist `ratings: {}`.
+
+## Ein Match melden
+
+<Endpoint method="POST" path="/api/integration/v1/rating/submit" auth="Integration" scope="RATING_WRITE">
+Ein beendetes Match.
+</Endpoint>
+
+```json
+{
+  "playlist": "ranked5",
+  "matchId": "3f9c2a…",
+  "sides": [
+    [ { "player": "k7Qx…", "participation": 1.0, "leaver": false } ],
+    [ { "player": "Zp2m…", "participation": 0.6, "leaver": true } ]
+  ],
+  "placements": [1, 2],
+  "ts": 1790000000,
+  "nonce": "…"
+}
+```
+
+```json
+{ "ok": true, "ratings": { "k7Qx…": { "rating": 1662.3, "deviation": 290.3, "volatility": 0.06, "games": 1, "last_played": 1790000000 } } }
+```
+
+`ratings` enthält alle, die das Match bewertet hat – ein Spieler unter der Teilnahmeschwelle fehlt. Die Schlüssel sind die von `GSMmRating.to_dict`, einschließlich `last_played` in Unix-Sekunden, sodass das Addon die Antwort unverändert speichert.
+
+`placements` hat einen Eintrag pro Seite; niedriger ist besser, und Gleichstand ist ein Unentschieden. Mindestens zwei und höchstens 64 Seiten, höchstens 64 Spieler pro Seite und 128 insgesamt, und ein Spieler darf nur einmal vorkommen. `matchId` hat höchstens 128 Zeichen aus Buchstaben, Ziffern, Punkt, Unterstrich, Doppelpunkt und Bindestrich.
+
+<Callout type="warning" title="Idempotent nach matchId">
+Dasselbe Match zweimal gemeldet wird **einmal** bewertet: Die zweite Antwort enthält die Bewertungen der Spieler im aktuellen Stand, mit `"duplicate": true`. Ein Matchmaker, der nie eine Antwort bekam, sendet erneut – und ein Match zweimal zu bewerten würde alle Beteiligten zweimal bewegen, ohne dass etwas fehlschlägt. Match-IDs werden 90 Tage gemerkt, also sorge dafür, dass sie länger eindeutig sind.
+</Callout>
+
+| Ablehnung | Wann |
+| --- | --- |
+| `404` | Die Playlist wurde nie definiert |
+| `400` | Das Match passt nicht zur Playlist: mehr Seiten als ihre `teams` oder eine Seite größer als ihre `teamSize` (die Meldung sagt, welche), `placements` nicht eines pro Seite, oder ein `player` doppelt gemeldet |
+| `400` | Ein `player`, der wie eine gs-auth-**Konto**-uid aussieht (`backbone:…`). Das Addon lehnt ihn ab, bevor er den Server verlässt, aus demselben Grund wie [gs-stats](/learn/godot/addons/gs-stats): Eine Konto-ID würde hier jedem Spiel erlauben, einen Spieler plattformweit zuzuordnen |
+
+## Bewertungen lesen
+
+<Endpoint method="GET" path="/api/integration/v1/rating/players" auth="Integration" scope="RATING_READ">
+Aktuelle Bewertungen der Spieler, die gleich in die Warteschlange kommen. `playlist` und `players` sind beide erforderlich; bis zu 100 Spieler, durch Kommas getrennt. Eine unbekannte Playlist ergibt `404`.
+</Endpoint>
+
+```
+GET /api/integration/v1/rating/players?playlist=ranked5&players=k7Qx…,Zp2m…
+```
+
+```json
+{ "ok": true, "ratings": { "k7Qx…": { "rating": 1662.3, "deviation": 290.3, "volatility": 0.06, "games": 1, "last_played": 1790000000 } } }
+```
+
+Damit bleibt der eigene Speicher des Matchmakers aktuell, bevor er ein Match bildet.
+
+- **Wie gespeichert, nicht gealtert.** `last_played` wird mit jeder Bewertung mitgeliefert, und der Matchmaker altert beim Lesen, wie bei seinem eigenen Speicher – so wird die Aufweitung einmal angewendet, an einer Stelle.
+- **Ein Spieler ohne Bewertung in der Playlist fehlt**, was ein Matchmaker als „neu“ liest.
+
+Lesen ist ein eigener Scope, getrennt vom Schreiben, aus demselben Grund [wie bei jedem Paar](/learn/api/integration#scopes): Eine Lobby, die Spieler nur einreiht, sollte keine Ergebnisse melden können.
+
+<Related>
+- [gs-matchmaking](/learn/godot/addons/gs-matchmaking)
+- [Statistiken](/learn/api/integration/stats)
+- [Bestenlisten](/learn/api/integration/leaderboards)
+- [Party-Matchmaking](/learn/parties/matchmaking) – einen Server finden, keinen Gegner
+</Related>

@@ -1,0 +1,83 @@
+---
+title: "gs-sql"
+description: "Une couche de base de données pour Godot, qui n'en a pas : SQLite en direct, PostgreSQL et MySQL via une petite passerelle HTTP, des tables décrites comme des données et des migrations versionnées. Aucun autre module n'en dépend."
+navTitle: "gs-sql"
+order: 472
+badge: new
+keywords:
+  - "sql"
+  - "sqlite"
+  - "postgresql"
+  - "postgres"
+  - "mysql"
+  - "database"
+  - "migration"
+  - "gateway"
+source:
+  - dev02:godot/gs-sql/README.md
+  - dev02:godot/gs-sql/CLAUDE.md
+---
+
+**Ce que c'est.** Godot n'a pas de client de base de données : aucune classe SQLite, PostgreSQL ou MySQL dans le moteur. `gs-sql` est l'unique couche par laquelle le reste de la collection en obtient un.
+
+**Quand l'utiliser.** Un serveur doit conserver quelque chose d'un redémarrage à l'autre (records de temps, bannissements, classements, succès, statistiques), ou plusieurs serveurs doivent partager une base de données. Si un fichier JSON dans `user://` suffit, vous n'en avez pas besoin.
+
+Nécessite `gs-core` et rien d'autre.
+
+## Exemple minimal
+
+```gdscript
+# One SQLite file on this server:
+var made := GSSql.from_config({"driver": "sqlite", "path": "user://game.db"}, self)
+
+# Or a shared MySQL or PostgreSQL database through the gateway:
+var made := GSSql.from_config({
+    "driver": "gateway", "dialect": "mysql",
+    "url": "http://10.0.0.5:8780", "token": "from your config file",
+}, self)
+
+var store := GSTimerStoreSql.new(made.value)   # any addon's SQL store takes the driver
+await store.open()                               # creates or migrates its tables
+timers.store = store
+```
+
+`from_config` renvoie un `GSResult`, vérifiez donc d'abord `made.ok`. Gardez le jeton dans le fichier de configuration : les variables d'environnement et les arguments de ligne de commande sont lisibles par tous les processus de la machine.
+
+## Les éléments
+
+| Élément | Ce que c'est |
+| --- | --- |
+| `GSSqlDriverSqlite` | SQLite via la GDExtension godot-sqlite. Un serveur, un fichier. |
+| `GSSqlDriverGateway` | PostgreSQL, MySQL/MariaDB ou SQLite via une petite passerelle HTTP qui tourne à côté de la base de données. Plusieurs serveurs, une base de données. |
+| `tools/sql_gateway.py` | Une passerelle de référence, environ deux cents lignes de Python. |
+| `GSSqlDialect` | Tous les points où les bases de données diffèrent : types de colonnes, upserts, paramètres de requête, mots réservés. |
+| `GSSqlSchema` | Des tables décrites comme de simples données et traduites dans le bon SQL pour chaque base. |
+| `GSSqlMigrator` | Des changements de schéma versionnés, un compteur par asset, pour qu'une table ancienne reçoive les colonnes dont une version plus récente a besoin. |
+
+## Rien n'en dépend
+
+[gs-timer](/learn/godot/addons/gs-timer), [gs-moderation](/learn/godot/addons/gs-moderation), [gs-leaderboard](/learn/godot/addons/gs-leaderboard), [gs-achievements](/learn/godot/addons/gs-achievements) et [gs-stats](/learn/godot/addons/gs-stats) ont chacun un stockage SQL, et aucun d'eux ne nomme une classe de ce module. Ils gardent le pilote dans une variable non typée et appellent cinq méthodes dessus (`query`, `execute`, `batch`, `upsert_sql`, `migrate`), si bien qu'ils se chargent aussi dans un projet sans `gs-sql`. SQL s'ajoute quand vous le voulez.
+
+## Pourquoi PostgreSQL et MySQL passent par HTTP
+
+Parler l'un ou l'autre de ces protocoles réseau depuis GDScript suppose d'implémenter une poignée de main d'authentification, un format binaire et un pool de connexions, et une version à moitié finie de tout cela est un problème de sécurité. Une passerelle est aussi l'installation la plus sûre : le mot de passe de la base reste sur la machine de la passerelle au lieu d'être sur chaque serveur de jeu, et la passerelle se connecte avec un utilisateur de base de données qui ne peut toucher que les tables du jeu. Elle exige un jeton bearer à chaque requête, gardez-la donc sur une adresse privée ou placez TLS devant.
+
+```bash
+pip install "psycopg[binary]" pymysql      # only the one you need
+echo "a long random token" > gateway.token
+python3 tools/sql_gateway.py --dialect mysql --dsn mysql://user:pass@127.0.0.1:3306/game --token-file gateway.token
+```
+
+<Callout type="warning" title="Deux limites">
+Le pilote SQLite a besoin de la GDExtension godot-sqlite, que ce module ne fournit pas : `tools/fetch_sqlite.sh <your project>` installe une version figée et vérifiée par somme de contrôle. La passerelle de référence traite une requête à la fois, ce qui convient à quelques serveurs ; elle est faite pour être copiée, pas pour passer à l'échelle.
+</Callout>
+
+## Tests
+
+`examples/sql_selftest.tscn` n'a besoin d'aucune base de données (dialectes, paramètres de requête, descriptions de tables, upserts, migrations, configuration). `tools/test_live.sh` exécute de vraies tables, des upserts et des transactions sur SQLite, ainsi que sur PostgreSQL et MySQL quand `GS_SQL_PG_DSN` et `GS_SQL_MYSQL_DSN` sont définies.
+
+<Related>
+- [gs-timer](/learn/godot/addons/gs-timer) — des records conservés dans un stockage
+- [gs-moderation](/learn/godot/addons/gs-moderation) — des bannissements conservés dans un stockage
+- [gs-log](/learn/godot/addons/gs-log) — une sortie de journal qui écrit dans une table SQL
+</Related>

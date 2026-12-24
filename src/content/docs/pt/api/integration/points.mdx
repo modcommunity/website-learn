@@ -1,0 +1,106 @@
+---
+title: "Pontos da aplicação"
+description: "A moeda própria de um jogo: ganha com eventos assinados comunicados pelos seus servidores dedicados e gasta apenas na loja desse jogo."
+navTitle: "Pontos da aplicação"
+order: 61
+keywords:
+  - "app points"
+  - "points"
+  - "currency"
+  - "POINTS_WRITE"
+  - "signed events"
+source:
+  - docs/app-points.md
+---
+
+`APP_POINTS` é uma moeda que pertence a uma aplicação. Os jogadores ganham-na com eventos comunicados pelos servidores dedicados da aplicação, gastam-na apenas na [loja](/learn/api/integration/store) dessa aplicação e nunca se converte noutra coisa. A loja própria de um servidor não a pode cobrar.
+
+O servidor diz **o que aconteceu**; o site decide quanto vale. Não existe campo de montante.
+
+## Configuração
+
+1. Um administrador do site ativa os pontos, e as regras de ganho da aplicação listam cada chave de evento e o respetivo montante. Uma chave não listada não rende nada.
+2. Cada servidor recebe uma credencial com `POINTS_WRITE`; um servidor inscrito tem-na.
+3. Cada servidor regista uma chave pública, para que os seus lotes possam ser verificados. O dono da aplicação gere as chaves em **Dashboard → Aplicações → Points**, ou com `/api/app/v1/apps/<id>/points/keys`. Uma chave nova revoga a anterior do servidor.
+
+<Callout type="warning" title="A inscrição não regista uma chave">
+A credencial que um servidor obtém ao [inscrever-se](/learn/api/integration/enrolment) tem `POINTS_WRITE`, mas nenhuma chave pública. Registe-a manualmente. Por predefinição, o servidor tem também de estar aprovado para o jogo.
+</Callout>
+
+## Comunicar eventos
+
+<Endpoint method="POST" path="/api/integration/v1/points/events" auth="Integration" scope="POINTS_WRITE">
+Um lote assinado de um servidor dedicado.
+</Endpoint>
+
+O corpo é `{batch, sig, ts?, nonce?}`. `batch` é uma **cadeia** com este JSON, e `sig` é a assinatura em base64 (Ed25519, ou RSA-SHA256 com pelo menos 2048 bits) sobre exatamente esses bytes:
+
+```json
+{
+  "v": 1,
+  "app": 3,
+  "server": 4821,
+  "events": [
+    {
+      "eventId": "r42-kill-7",
+      "eventKey": "kill",
+      "player": "<scoped key>",
+      "at": 1766400000,
+      "count": 1,
+      "meta": { "humans": 6, "vsBot": false }
+    }
+  ]
+}
+```
+
+`eventKey` tem 1 a 64 caracteres de `a-z0-9._:-`. `count` é 1 por predefinição. Assine a cadeia que envia; voltar a serializá-la altera os bytes.
+
+A resposta é `{ok: true, accepted, duplicate, refused, results}`, um resultado por evento:
+
+```json
+{ "eventId": "r42-kill-7", "status": "accepted", "amount": 10, "ledgerId": "…" }
+```
+
+Um evento recusado tem `status: "refused"`, um `code` e um `detail`. Os códigos incluem `unknown_event`, `rule_disabled`, `too_old`, `in_future`, `bot_match`, `player_unknown`, `player_excluded`, `overflow` e a família `cap_*`.
+
+<Callout type="info" title="Enviar um lote duas vezes é seguro">
+Os eventos são únicos por aplicação, servidor e `eventId`. Uma repetição regressa como `duplicate` e não paga nada.
+</Callout>
+
+### Lotes recusados
+
+Todo o pedido falha com `{ok: false, error, detail}`:
+
+| Estado | `error` |
+| --- | --- |
+| `400` | `bad_batch` |
+| `401` | `bad_signature` |
+| `403` | `server_only`, `points_disabled`, `wrong_target`, `no_key`, `not_dedicated`, `excluded`, `pending`, `not_approved` |
+| `404` | `not_found` |
+| `413` | `batch_too_large` |
+| `429` | `rate_limited` |
+
+Repita apenas após uma falha de rede, um `5xx` ou um `429`, com os mesmos bytes.
+
+## Limites
+
+Por predefinição, os eventos são recusados ao fim de um dia. Os tetos por evento, por jogador por dia, por jogador no total e por servidor por hora são definições do site, ilimitados quando `0`. Por predefinição, um evento com `meta.vsBot` definido, ou com um ou nenhum humano, não rende nada.
+
+## A partir do Godot
+
+O `GSPointsReporter`, em `gs-achievements`, agrupa, assina e repete por si. A assinatura precisa do [`gs-cloud`](/learn/godot/addons/gs-cloud).
+
+```gdscript
+var reporter := GSPointsReporter.new()
+add_child(reporter)
+# set `reporter.client` to your GSBackboneClient, then:
+reporter.configure(config)        # GSPointsReporterConfig; test-signs at boot
+reporter.report(player_key, "kill", 1, {"humans": 6, "vsBot": false})
+```
+
+Lê `app_id`, `server_id` e um de `private_key_path` ou `private_key_pem` (um PEM é recusado a partir do ambiente ou da linha de comandos), de um ficheiro JSON, `GS_POINTS_*` ou `--points-<key>=`. Os eventos por enviar são registados em disco, uma fila por processo de servidor. Um lote recusado com qualquer outro `4xx` é descartado, registado como erro e anunciado por `batch_dropped`.
+
+<Related>
+- [API da loja](/learn/api/integration/store)
+- [Inscrição de servidores](/learn/api/integration/enrolment)
+</Related>

@@ -1,0 +1,112 @@
+---
+title: "リレーション"
+description: "タグ、メディア、リリース、リンク、ソース、コレクション内アイテムをサブリソースとして管理する方法と、サーバーが書き込み前に確認する内容。"
+order: 30
+source:
+  - docs/api/public-content-api.md
+---
+
+リレーションはアイテム本文にインラインで設定することも、専用のサブリソースで管理することも**できます**。通常はサブリソースが適切です。インラインの配列は常に*完全な*集合であり、インラインで「1 つ追加する」と指定する方法がないためです。
+
+## エンドポイント
+
+```
+GET    /api/content/{type}/{id}/{relation}    read the current set
+PUT    /api/content/{type}/{id}/{relation}    replace the set with the body
+POST   /api/content/{type}/{id}/{relation}    add or merge a batch, keep the rest
+DELETE /api/content/{type}/{id}/{relation}    remove listed members (or all)
+```
+
+本文は JSON 配列か `{ "data": [ … ] }` です。1 リクエストあたり最大 **200 メンバー**。応答は常にリレーションの新しい状態なので、読み直す必要はありません。
+
+## 対応状況
+
+| リレーション | asset | mod | server | community | article | collection | group |
+| --- | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
+| `tags` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `media` | ✓ | ✓ | ✓ | ✓ | ✓ | | |
+| `releases` | ✓ | ✓ | ✓ | | | | |
+| `links` | | ✓ | ✓ | ✓ | | | |
+| `sources` | ✓ | ✓ | | | | | |
+| `items` | | | | | | ✓ | |
+
+その型にないリレーションを要求すると `404` が返り、**持っているリレーションが列挙されます**。
+
+## メンバーの形式
+
+| リレーション | メンバー |
+| --- | --- |
+| `tags` | 単純な文字列。名前は大文字小文字を区別せず一意で、正規化されます。無効なものは破棄されます |
+| `media` | `{ id?, type?: "IMAGE" \| "VIDEO", fileId?, externalUrl?, title?, description? }` |
+| `releases` | `{ id?, version, title?, description?, content?, hidden?, files?: string[] }`。`files` はファイル ID です（最大 200） |
+| `links` | `{ id?, type?, url }` |
+| `sources` | `{ id?, sourceId, path, externalId?, externalFileId?, externalAdditional? }` |
+| `items` | `{ id?, title?, description?, externalUrl?, bannerId?, assetId?, articleId?, modId?, serverId? }` |
+
+`sources` の `path` は、そのソースのサイト上でのアイテムのパスです。絶対 URL はサーバー側でパスに縮められます。外部の値はソースのインストールテンプレート（`[id]`、`[file_id]`、`[additional]`）を埋めるもので、ソースがテンプレートを定義している場合にのみ意味を持ちます。
+
+## 更新か作成かは `id` で決まります
+
+`id` の**ある**メンバーは既存の行を更新し、**ない**メンバーは新しい行を作成します。
+
+| メソッド | 動作 |
+| --- | --- |
+| `PUT` | 列挙しなかった既存の行はすべて**削除**されます |
+| `POST` | メンバーは識別子（`id`、ソースは `sourceId`、タグは正規化した名前）でマージされ、その他はそのまま残ります |
+| `DELETE` | 本文で削除するメンバーを指定します。**本文がないとリレーションは空になります** |
+
+```
+DELETE /api/content/asset/10/media    { "ids": [11, 12] }
+DELETE /api/content/asset/10/tags     ["tooling"]
+DELETE /api/content/asset/10/tags     (no body → clears the relation)
+```
+
+## 例
+
+```bash
+# Add two screenshots without disturbing the existing gallery.
+curl -X POST https://api.moddingcommunity.com/api/content/mod/5/media \
+  -H "Authorization: Bearer $TMC_TOKEN" -H "Content-Type: application/json" \
+  -d '[{ "externalUrl": "https://example.com/a.png", "title": "A" },
+       { "externalUrl": "https://example.com/b.png", "title": "B" }]'
+
+# Declare the gallery to be exactly these two, deleting anything else.
+curl -X PUT https://api.moddingcommunity.com/api/content/mod/5/media \
+  -H "Authorization: Bearer $TMC_TOKEN" -H "Content-Type: application/json" \
+  -d '[{ "id": 8, "title": "Renamed" }, { "externalUrl": "https://example.com/c.png" }]'
+
+# Cut a release with two uploaded files attached.
+curl -X PUT https://api.moddingcommunity.com/api/content/mod/5/releases \
+  -H "Authorization: Bearer $TMC_TOKEN" -H "Content-Type: application/json" \
+  -d '[{ "version": "1.2.0", "title": "Bug fixes", "files": ["<file-id>", "<file-id>"] }]'
+```
+
+## サーバーが確認すること
+
+リレーションのペイロードは、書き込みの前に検査されます:
+
+<Params>
+  <Param name="メンバーの id はすでにこのアイテムに属していなければならない">
+    整数を推測して、別のアイテムの行を取り込むこと（置換処理でこっそり削除することも）はできません。
+  </Param>
+  <Param name="作成時の id は即座に拒否される">
+    まだ親がないため、他人の行を指すしかありません。
+  </Param>
+  <Param name="ファイル id はすべて自分が所有するファイルでなければならない">
+    `fileId`、`files[]`、すべての画像 ID に適用されます。
+  </Param>
+  <Param name="コレクションのアイテムは存在し、自分に見えるものでなければならない">
+    他人の下書きでコレクションを作って、その中身を探ることはできません。
+  </Param>
+  <Param name="ソースはこのアイテムの種類を扱っていなければならない">
+    `sources[].sourceId` は、mod（または asset）を扱うと宣言している公開ソースでなければなりません。mod 専用サイトは asset を拒否します。
+  </Param>
+</Params>
+
+独立したエンドポイント `/api/content/media` と `/api/content/release` は、同じルールを逆方向から適用します。行を所有しているだけでは足りず、その行が指すコンテンツアイテムへの書き込み権限も必要です。
+
+<Related>
+- [アイテム](/learn/api/content/items)
+- [ファイル](/learn/api/content/files)
+- [リレーションの概念](/learn/content/relations)
+</Related>

@@ -1,0 +1,204 @@
+---
+title: gs-server-query
+description: "Le côté serveur d'une requête de serveur : DQP, avec défi, par sections, interrogeable sous condition et accessible depuis un navigateur, ainsi que tout A2S, les deux servis à partir d'un même instantané sur un ou deux sockets."
+navTitle: gs-server-query
+order: 152
+badge: new
+keywords:
+  - "query"
+  - "A2S"
+  - "DQP"
+  - "server browser"
+  - "challenge"
+  - "amplification"
+  - "tracker"
+  - "WebSocket"
+source:
+  - dev02:godot/gs-server-query/README.md
+---
+
+Un serveur répond à « qui est chez toi, qu'est-ce que tu fais tourner et vaut-il la peine de te rejoindre » via un protocole que les traqueurs parlent déjà, et via un autre qui peut réellement dire ce qu'un jeu sait.
+
+Nécessite `gs-core` et [`gs-server`](/learn/godot/addons/gs-server).
+[`gs-stats`](/learn/godot/addons/gs-stats) est facultatif et n'est jamais nommé dans le code source ; le pont vers lui repose sur le duck typing.
+
+## Cinq minutes
+
+```gdscript
+var host := GSQueryHost.new()
+host.app_url = "your-app-url"   # the app's URL segment on the website
+server.add_child(host)          # finds the server and plugs itself in
+```
+
+C'est toute l'intégration. gs-server a un point d'accroche,
+`attach_query_host`, et ceci le remplit. Un serveur sans hôte attaché ne
+répond simplement rien sur le port de requête, et **gs-server ne nomme rien de cet
+addon**, ce qui permet à un déploiement de s'en passer.
+
+## Deux protocoles, une réponse
+
+Les deux lisent le même instantané : ils ne peuvent donc jamais diverger sur le nombre de
+personnes sur le serveur.
+
+| | **DQP** (le protocole de requête GS) | **A2S** |
+| --- | --- | --- |
+| Par défaut | activé | désactivé |
+| Transport | UDP, et WebSocket si activé | UDP uniquement |
+| Corps | JSON | octets compactés, positionnels |
+| Extensible | ajouter un champ | casser tous les analyseurs |
+| Défi | toujours, lié à l'adresse | depuis 2020 |
+| État du jeu | une section entière | sous-chaînes dans `keywords` |
+| Interrogation conditionnelle | oui (`if_rev`) | non |
+| Accessible depuis un navigateur | oui | jamais |
+| Outils existants | aucun | vingt ans d'outils |
+
+Cette dernière ligne est la seule raison de la présence d'A2S, et elle suffit.
+Tous les sites de listes de serveurs, bots de chat et moniteurs de disponibilité parlent A2S et rien
+d'autre ; **tout A2S est donc là**, chaque requête et chaque champ de données supplémentaires,
+pas un sous-ensemble.
+
+## Un socket ou deux
+
+Les deux protocoles se distinguent à leurs quatre premiers octets (`FF FF FF FF` c'est
+A2S, `DQP1` non), si bien que les deux peuvent répondre sur **un seul** port UDP. C'est important,
+car le port du jeu est le seul port qu'un traqueur essaiera.
+
+```gdscript
+config.query_enabled = true
+config.a2s_enabled = true
+config.query_port = 0      # 0 -> the A2S port, so one socket serves both
+config.a2s_port = 0        # 0 -> the game port
+```
+
+Donnez-leur des ports différents et ils se lient séparément. Donnez-leur le même et
+DQP le lie et transmet à A2S les datagrammes qui sont ceux d'A2S. Aucune des deux dispositions
+ne change un octet de l'un ou l'autre protocole.
+
+<Callout type="warning" title="Un transport UDP qui ne partage pas le port du jeu le garde">
+Derrière le transport par défaut de gs-server (`GSTransportDual`), les deux protocoles partagent le socket UDP du transport : `share_udp_port` les enregistre sur son démultiplexeur et rien ne lie un second socket. Seul un transport UDP sans démultiplexeur (ENet simple), ou un autre processus, garde encore le port : la liaison échoue et le journal le dit. Mettez `query_port` sur un port libre, en sachant que la plupart des traqueurs n'iront pas y regarder.
+</Callout>
+
+Le champ de version A2S porte la version du jeu en cours (`game_version`) quand elle est connue et retombe sinon sur la `version` du framework. Il répondait auparavant la constante du framework quelle que soit la version du serveur.
+
+## Pourquoi chaque requête est soumise à un défi
+
+Les adresses source UDP se falsifient trivialement, et une requête est une petite demande
+produisant une grosse réponse : la forme même d'un amplificateur. Envoyez un paquet de 30
+octets avec l'adresse d'une victime dans le champ source, et un serveur non protégé
+envoie un kilo-octet à la victime.
+
+Une requête sans défi reçoit donc un cookie et rien d'autre, et cette
+réponse est **plus petite que la requête qui l'a provoquée**. Le cookie est
+`HMAC(secret, address|port|bucket|width)`, lié à l'adresse et au port auxquels il a été
+envoyé : un falsificateur n'en reçoit jamais et ne peut donc jamais en présenter.
+
+**Rien n'est stocké.** Une table de défis est elle-même une cible d'épuisement mémoire :
+demandez un million de défis depuis un million d'adresses falsifiées et le serveur
+les garde tous. Ceci garde un seul secret de 32 octets quoi qu'il arrive, selon le même raisonnement
+qu'un SYN cookie.
+
+Le même raisonnement vaut pour la limitation de débit placée devant le défi, qui ne peut indexer qu'une adresse que personne n'a prouvée. `GSQueryLimiter` abandonne un seau une fois rempli et, au-delà de `max_tracked` adresses, place chaque inconnue dans un unique seau de débordement partagé : une inondation usurpée depuis un million d'adresses ne peut donc pas faire grossir sa table sans limite, ce que permettait un simple token bucket par adresse.
+
+## Ce qu'une requête peut demander
+
+Des sections, par nom, à la carte :
+
+| | |
+| --- | --- |
+| `info` | identité, effectifs, adresses : ce à partir de quoi un navigateur de serveurs fait sa liste |
+| `players` | une ligne par joueur, régie par `query_player_detail` |
+| `rules` | les variables serveur qu'un demandeur a le droit de voir |
+| `game` | ce que le jeu apporte via un `GSQueryProvider` |
+| `teams` | les camps et leurs tailles, quand une liste d'équipes existe |
+| `rotation` | ce qui se joue, ce qui suit, ce que ce serveur fait tourner d'autre |
+| `perf` | tick, temps d'image, mémoire, durée de fonctionnement |
+| `build` | versions du moteur, du serveur et de la plateforme |
+| `stats` | statistiques déclarées, leur schéma et les totaux du serveur |
+| `player_stats` | statistiques par joueur, désactivées tant qu'un opérateur ne les configure pas |
+
+`info.connecting` est le champ pour lequel A2S n'a pas de place, et c'est la différence
+entre « serveur vide » et « serveur que personne n'arrive à rejoindre jusqu'au bout ».
+
+## Interroger est presque gratuit
+
+Chaque réponse porte une révision qui **ne change que lorsque quelque chose de significatif
+a changé**. Un traqueur envoie la révision qu'il détient et reçoit quarante octets quand
+rien n'a bougé.
+
+```json
+{"sections": ["info", "players"], "if_rev": 41}
+```
+
+La durée de fonctionnement et toute la section `perf` sont exclues du hachage dont la révision
+est dérivée. Elles changent à chaque reconstruction, et les hacher signifierait que la
+révision n'économiserait jamais un seul octet.
+
+## Un navigateur peut l'utiliser
+
+Avec `query_websocket` activé, le même protocole est servi sous forme de trames texte
+JSON simples :
+
+```js
+const ws = new WebSocket("ws://example.com:27018");
+ws.onopen = () => ws.send(JSON.stringify({ sections: ["info", "players"] }));
+ws.onmessage = e => console.log(JSON.parse(e.data));
+```
+
+Une page web ne peut pas ouvrir de socket UDP : elle ne pourra donc jamais parler A2S, à aucun prix,
+et « cliquer un lien et jouer » exige une liste de serveurs d'où vienne le lien.
+
+## Apporter l'état de votre jeu
+
+A2S pose quatre questions figées. Tout ce qui n'y rentre pas (un numéro de manche,
+des scores par équipe, la carte suivante, le nombre de joueurs prêts d'un salon) a historiquement été
+glissé dans la chaîne des keywords sous la forme `r3,t1:8,t2:5`, en espérant. Ici, c'est une
+section à part entière.
+
+```gdscript
+class FcQuery extends GSQueryProvider:
+    func _provider_name() -> String:
+        return "fc"
+
+    func _contribute(snapshot: GSQuerySnapshot) -> void:
+        snapshot.info["bots"] = match_state.bot_count()
+        snapshot.contribute_game({
+            "phase": match_state.phase_name(),
+            "round": match_state.round_number,
+            "time_left": match_state.seconds_remaining(),
+        })
+
+GSRegistry.get_service(&"gs_query_source").add_provider(FcQuery.new())
+```
+
+**Le nombre de bots est celui qui le prouve.** Rien dans un framework de serveur
+ne peut le connaître (un bot est un concept de jeu et le serveur n'en voit jamais un se
+connecter), il n'atteint donc l'octet des bots d'A2S, `info.bots` de DQP et le rapport de stats au
+backbone que par un fournisseur.
+
+**La carte, c'est aussi au jeu de la dire.** `info.map` et le champ carte d'A2S sont `GSGameManager.reported_map()` de gs-server : la carte que le jeu en cours a signalée avec `set_current_map`, ou le nom d'affichage du jeu s'il n'en a signalé aucune. Signaler une carte appelle `invalidate()` sur la source de requête, ce qui abandonne l'instantané en cache pour que la réponse suivante soit reconstruite avec la nouvelle carte.
+
+## Des statistiques, en option
+
+`GSQueryStats` fait le pont avec [gs-stats](/learn/godot/addons/gs-stats) sans
+le nommer. Trois sortes de questions : ce que cette machine a fait depuis son démarrage, les
+statistiques publiées totalisées sur tous ceux qui y sont, et une ligne par joueur.
+
+Les deux premières sont activées par défaut et n'identifient personne. **La troisième est désactivée, et un
+booléen ne suffit pas à l'activer** : un jeu choisit sa propre clé pour un joueur de
+statistiques et rien n'enregistre laquelle ; publier des lignes exige donc aussi `player_key_format`
+(ou un résolveur). La clé elle-même n'est jamais publiée : les lignes portent le
+nom affiché et le userid que la liste des joueurs porte déjà.
+
+## La spécification du protocole
+
+`addons/gs_server_query/PROTOCOL.md` suffit pour écrire un client dans n'importe quel
+langage, et se termine par un client d'une trentaine de lignes de Python.
+[gs-browser](/learn/godot/addons/gs-browser) est la moitié cliente pour un projet
+Godot.
+
+<Related>
+- [gs-server](/learn/godot/addons/gs-server) : ce à quoi il se rattache
+- [gs-browser](/learn/godot/addons/gs-browser) : la moitié qui demande
+- [gs-server-security](/learn/godot/addons/gs-server-security) : l'autre chose dont un port exposé a besoin
+- [Être référencé](/learn/servers/listing) : le navigateur du site et sa façon d'interroger
+</Related>

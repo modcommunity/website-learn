@@ -1,0 +1,187 @@
+---
+title: gs-weapon
+description: "Was ein Spieler hält und benutzt — ein Katalog von Dokumenten, die ein Verhaltensskript per Pfad benennen, fünf Feuermodi, gepoolte Munition und duck-typed Brücken zum Spieler, zum Loadout und zur Tasche."
+navTitle: gs-weapon
+order: 240
+badge: new
+keywords:
+  - "weapon"
+  - "weapons"
+  - "arsenal"
+  - "fire mode"
+  - "ammo"
+  - "ammunition"
+  - "reload"
+  - "hitscan"
+  - "projectile"
+  - "melee"
+  - "beam"
+source:
+  - dev02:godot/gs-weapon/README.md
+---
+
+`gs-weapon` ist das Arsenal: was ein Spieler bei sich trägt, was davon gezogen ist,
+was eine Benutzung kostet und wann eine stattfindet. Was eine Benutzung *bewirkt*,
+ist ein Verhaltensskript, das das Spiel schreibt.
+
+Benötigt `gs-core`. Die Brücken zu gs-player, gs-loadout und gs-inventory sind
+duck-typed, und keines davon wird im Quellcode namentlich genannt.
+
+## Eine Waffe hinzuzufügen heißt nie, das Addon zu ändern
+
+Früher war eine Waffe eine einzige Ressource mit jedem Feld, das irgendeine Waffe
+brauchen könnte: Pellets, Streuungszuwachs, Projektilgravitation, Splash-Radius.
+Das beschreibt neun Arten von Schusswaffen und kann keinen Bogen beschreiben, weil
+sich der Schaden eines Bogens daraus ergibt, wie lange er gespannt wurde, und dafür
+gibt es kein Feld.
+
+Eine Definition enthält deshalb nur, was der Zustandsautomat braucht, und benennt
+ein Verhalten per Pfad:
+
+```gdscript
+extends "res://addons/gs_weapon/behaviour/gs_weapon_behaviour.gd"
+
+func _use(ctx: GSWeaponContext) -> GSWeaponOutcome:
+    var out := GSWeaponOutcome.of(GSWeaponOutcome.KIND_SPAWN)
+    var arrow := GSWeaponSpawn.make(&"arrow", ctx.origin, ctx.direction * lerpf(
+        25.0, 90.0, ctx.charge
+    ), ctx.entity)
+    arrow.damage = lerpf(14.0, 70.0, ctx.charge)
+    out.add_spawn(arrow)
+    return out
+```
+
+Die Definition sagt, dass der Feuermodus `CHARGE` ist, und das Arsenal akkumuliert
+das Spannen; das Verhalten liest `ctx.charge`. Es gibt keine Bogenklasse und keinen
+Zweig im Arsenal, der weiß, dass es Bögen gibt.
+
+<Callout type="warning" title="Das Skript ist ein Pfad, nie ein `class_name`">
+Ein als [gs-cloud](/learn/godot/addons/gs-cloud)-Pack ausgeliefertes Spiel wird zur
+Laufzeit gemountet, und die `class_name`-Globals eines gemounteten Packs werden im
+Host nicht registriert. Eine per Klasse benannte Waffe könnte nur innerhalb des
+Builds ausgeliefert werden.
+</Callout>
+
+## Feuermodi
+
+Fünf, und es geht darum, *wann* eine Benutzung stattfindet, nicht was sie bewirkt.
+
+| | |
+| --- | --- |
+| `SEMI` | Feuert beim Drücken. |
+| `AUTO` | Wiederholt sich, solange gehalten wird. |
+| `BURST` | Feuert eine feste Anzahl pro Druck. |
+| `CHARGE` | Baut sich beim Halten auf, feuert beim Loslassen. |
+| `HOLD` | Läuft jeden Tick, in dem die Taste unten ist. |
+
+Ein Strahl und eine Physics Gun sind beide `HOLD`; dass sie völlig verschiedene
+Dinge tun, ist der Teil des Verhaltens.
+
+## Verwendung
+
+```gdscript
+var arsenal := GSWeaponArsenal.new()
+arsenal.catalogue = my_catalogue
+arsenal.authority = is_server
+add_child(arsenal)
+arsenal.setup()
+
+arsenal.give(&"rifle")
+```
+
+<Details title="Beispiel: die Schleife pro Tick">
+
+```gdscript
+# once a tick
+var ctx := GSWeaponContext.make(player_id, tick, eye_position, aim_direction)
+ctx.speed = state.horizontal_speed()
+ctx.airborne = not state.is_grounded()
+
+var outcome := arsenal.simulate_tick(command, ctx, previous_command)
+
+for shot in outcome.shots:
+    combat.resolve_shot(shot)
+
+for spawn in outcome.spawns:
+    my_projectiles.launch(spawn)
+```
+
+Mit `GSWeaponPlayerBridge` ist der Kontext ein Aufruf statt vier:
+
+```gdscript
+var ctx := GSWeaponPlayerBridge.context_for(player, tick, index)
+var outcome := arsenal.simulate_tick(command, ctx, previous_command)
+```
+
+</Details>
+
+## Es entscheidet, dass eine Benutzung stattfand, nie, was sie getroffen hat
+
+Ein Verhalten gibt ein Ergebnis zurück und wendet nichts an.
+[gs-combat](/learn/godot/addons/gs-combat) löst die Schüsse gegen eine Welt auf, die
+auf den Tick zurückgespult wurde, in dem abgedrückt wurde, und das Spiel erzeugt die
+Spawns. Durch diese Trennung kann der besitzende Client eine Benutzung vorhersagen
+und der Server sie aus denselben Eingaben autoritativ auflösen.
+
+## Alles ist eine reine Funktion des Kontexts
+
+Ein Verhalten bekommt einen Ursprung und eine Richtung, keine Kamera; einen Tick,
+keine Uhr; eine Entity-ID, keinen Node. Dieselbe Waffe läuft dann auf einem
+vorhersagenden Client, auf einem auflösenden Server, in einem
+Reconciliation-Replay, für einen Bot ohne Viewport und in einer Headless-Suite.
+
+<Callout type="warning" title="Die Streuung kommt aus einem Hash, nicht aus einem Zufallsstrom">
+Eine vorhergesagte Benutzung wird mindestens zweimal simuliert, und nach einer
+Korrektur einmal mehr pro Replay. Alles, was aus einem Zufallsstrom zieht, erzeugt
+daher jedes Mal ein anderes Muster: Der Client sieht die Pellets in eine Richtung
+fliegen, der Server löst sie in eine andere auf, nichts meldet einen Fehler, und der
+Bericht lautet, die Trefferregistrierung „fühle sich schlecht an“.
+
+Die Streuung ist ein Hash aus Schütze, Tick, Benutzungsindex und Pellet-Index.
+</Callout>
+
+## Wo ein Spiel andockt
+
+<Params>
+  <Param name="Verhaltensskripte">
+    Hitscan, Projektil, Nahkampf, Strahl und Wurf werden mitgeliefert. Ein
+    sechstes ist ein Skript, ein Pfad und eine Zeile in einer Tabelle.
+  </Param>
+  <Param name="GSWeaponPlayerBridge">
+    Baut aus einem Spieler einen Kontext. Der Ursprung ist das **Auge**, nicht der
+    Körper — ein Schuss vom Ursprung einer Kapsel kommt aus den Knien des
+    Spielers — und die Richtung ist die, in die die **Ansicht** zeigt, nicht die,
+    in die der Körper blickt. Beides sind Bugs, die sich als schlechte
+    Trefferregistrierung zeigen.
+  </Param>
+  <Param name="GSWeaponLoadoutBridge">
+    Füllt ein Arsenal aus dem, was [gs-loadout](/learn/godot/addons/gs-loadout)
+    aufgelöst hat.
+  </Param>
+  <Param name="GSWeaponInventoryBridge">
+    Hält die Reservemunition in Übereinstimmung mit
+    [gs-inventory](/learn/godot/addons/gs-inventory). Die Tasche ist die Wahrheit
+    und das Arsenal eine Sicht darauf; die umgekehrte Richtung erzeugt Munition,
+    weil ein Spieler, der ein Magazin fallen lässt, nachlädt und es wieder
+    aufhebt, mehr Patronen hat als zu Beginn.
+  </Param>
+</Params>
+
+## Waffen aus gemounteten Packs
+
+`GSWeaponCatalogue.follow_content()` liest Waffeneinträge aus einem `GSContentIndex` (standardmäßig dem gemeinsamen, aus [gs-core](/learn/godot/addons/gs-core)), sodass ein zur Laufzeit gemountetes Waffen-Pack erscheint, ohne dass das Spiel es benennt. Nur die Packs der aktuellen Sitzung zählen (Solo oder online), beim Verlassen eines Servers wird also vergessen, was er geliefert hat; im Code geschriebene Waffen bleiben, und **bei einem ID-Konflikt gewinnt der Code**. `listings()`, `listing()` und `categories()` liefern `GSWeaponListing`-Zeilen für ein Menü, und `weapon_added` und `listings_changed` melden, wann sich die Tabelle geändert hat. `unfollow_content()` beendet das Folgen. Die Reihenfolge spielt keine Rolle: Ein vor dem ersten Mount gebauter Katalog und ein danach gebauter sehen dieselbe Tabelle.
+
+## Tick-Zahlen folgen der laufenden Rate
+
+Die Tick-Zahlen einer Definition (Benutzungsintervall, Nachladen, Aufladen) sind gegen irgendeine Tickrate geschrieben. Setze `GSWeaponDef.authored_tick_rate` auf diese Rate, und das Arsenal skaliert sie auf die Rate um, mit der das Spiel läuft (`ticks_at`, `per_tick_at`); null, die Voreinstellung, bedeutet, dass die Zeile für die laufende Rate geschrieben wurde und sich nichts ändert. Eine Zahl über null wird nie auf null abgerundet, weil null „jeden Tick“ oder „sofort“ bedeutet, was nicht geschrieben wurde. Ein Verhalten, das selbst Ticks zählt, fragt `scaled_ticks` und `running_tick_rate` ab.
+
+## Munition wird nach Namen gepoolt
+
+Zwei Waffen, die denselben Munitionstyp deklarieren, ziehen aus einer Reserve, sodass sich eine Pistole und ein Karabiner eine Schachtel Patronen teilen und ein Köcher zwei Bögen dient. Eine Waffe, die eine private Reserve will, deklariert einen Typ, den sonst niemand verwendet. Ein Pickup gibt zurück, wie viele Patronen tatsächlich hineingepasst haben, weil ein Aufrufer, der annimmt, alles sei hineingegangen, Munition erzeugt.
+
+<Related>
+- [gs-combat](/learn/godot/addons/gs-combat): was einen Schuss auflöst
+- [gs-loadout](/learn/godot/addons/gs-loadout) · [gs-inventory](/learn/godot/addons/gs-inventory)
+- [gs-player-class](/learn/godot/addons/gs-player-class): welches Arsenal eine Klasse benennt
+- [gs-effects](/learn/godot/addons/gs-effects): was ein Treffer hinterlassen kann
+</Related>

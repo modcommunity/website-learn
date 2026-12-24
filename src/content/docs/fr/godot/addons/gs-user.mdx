@@ -1,0 +1,98 @@
+---
+title: gs-user
+description: "Des profils de joueur qui suivent une personne d'un serveur à l'autre sans que ces serveurs puissent deviner que c'est la même personne : un identifiant pseudonyme par portée, la validation des noms affichés et un stockage interchangeable."
+navTitle: gs-user
+order: 100
+keywords:
+  - "profile"
+  - "display name"
+  - "username"
+  - "pseudonymous"
+  - "HMAC"
+  - "scoped id"
+  - "privacy"
+  - "correlation"
+source:
+  - dev02:godot/gs-user/README.md
+  - dev02:godot/gs-user/CLAUDE.md
+  - dev02:godot/gs-user/docs/design.md
+---
+
+Nom affiché, référence d'avatar, préférences. Résolus une fois à la connexion, mis en cache et jamais relus sur le chemin critique.
+
+Nécessite `gs-core`.
+
+```gdscript
+var manager := GSUserManager.new()
+manager.server_id = "eu-west-1"
+add_child(manager)
+
+# identity is anything with uid, display_name and is_guest.
+var resolved := await manager.resolve(identity)
+```
+
+Il n'importe rien et n'est pas un autoload. `GSUserManager` s'enregistre sous le nom `gs_user_manager`, c'est ainsi que `gs-server` et `gs-user-avatar` le trouvent.
+
+## Le problème d'identité et sa réponse
+
+La clé naturelle d'un profil est l'identifiant de compte. Si on le donne à chaque serveur tenu par la communauté, deux opérateurs quelconques peuvent comparer leurs journaux et reconstituer les endroits où une personne est passée. Personne n'a besoin d'être malveillant ; c'est une propriété de l'identifiant.
+
+Un serveur ne voit donc jamais l'identifiant de compte. Il voit un **identifiant de portée** :
+
+```
+scoped_id = base64url(HMAC-SHA256(key, scope + U+001F + account_id))[:22]
+```
+
+Stable pour ce joueur sur ce serveur, donc les bannissements et les profils fonctionnent. Différent sur chaque autre portée, donc les opérateurs ne peuvent rien recouper. Non réversible, parce que la clé ne quitte jamais celui qui émet les identités.
+
+Un joueur qui *veut* être reconnu sur un ensemble de serveurs rejoint une portée partagée. Un serveur autonome sans émetteur génère sa propre clé au premier lancement et obtient la même isolation sans effort.
+
+**Quand le site en a déjà émis une, c'est la clé.** Une clé dérivée du secret propre d'un serveur est un bon pseudonyme que le site web ne pourra jamais résoudre, et ses routes d'avatar, de profil et de statistiques ne connaîtraient pas le joueur. L'introspection par portée de [gs-auth](/learn/godot/addons/gs-auth) transporte la clé par serveur du site dans le claim `scoped_key` de l'identité, et `key_for` la vérifie par rapport à la forme de clé du backbone et l'utilise telle quelle ; seule une identité qui n'en a pas reçoit une clé dérivée localement.
+
+<Callout type="warning" title="Trois propriétés, et en retirer une seule en fait du théâtre">
+La clé ne quitte jamais l'émetteur. La dérivation est un **MAC à clé**, pas un hachage : un hachage sans clé d'un identifiant numérique se renverse par énumération en quelques secondes. Et rejoindre une portée partagée se fait **par portée**, pas globalement : « reconnaissez-moi sur les serveurs de cette communauté » ne doit pas signifier « reconnaissez-moi partout ».
+</Callout>
+
+## Noms affichés
+
+Un nom affiché est la chaîne la plus hostile qu'une plateforme accepte : elle est montrée à tous les autres joueurs et choisie par la personne pour qui elle est montrée. `GSUserName` retire les forçages bidirectionnels, les caractères de largeur nulle, les signes combinants empilés et les caractères de contrôle, réduit les espaces et refuse les noms vides, trop longs ou composés uniquement de ponctuation.
+
+Il ne dit rien sur le caractère *offensant* d'un nom. C'est une question de politique, à laquelle chaque communauté répond différemment.
+
+Par défaut, un joueur authentifié ne peut pas se renommer : son nom vient de son compte, et un joueur qui peut le remplacer peut se faire passer pour quelqu'un d'autre. Les invités n'ont pas de nom de compte, ils peuvent donc en choisir un.
+
+## Où un jeu se branche
+
+<Params>
+  <Param name="Sous-classe de GSUserStore">
+    `_fetch`, `_store`, `_remove`, `_open`, `_close`, `_writable`, `_store_name`. `Memory`, `Local` (fichiers JSON) et `Backbone` (HTTP) sont fournis.
+
+    **Une absence n'est pas une erreur.** Un joueur qui vient pour la première fois est le cas courant, et un stockage qui échouerait pour lui ferait de chaque nouveau joueur un ticket d'assistance. Un échec signifie que le stockage n'a pas pu *répondre*, ce que le gestionnaire traite différemment.
+
+    `Backbone` est utilisé : `GSPlatformIdentity` de [gs-platform](/learn/godot/addons/gs-platform) le construit sur les identifiants d'intégration du serveur et ne route que les clés que le site lui a émises (le claim `scoped_key`). Une clé dérivée localement est une clé à laquelle le backbone répond 404, elle reste donc dans le stockage local. `GSUserStore.open()` n'exécute qu'une tentative à la fois et un second appelant attend son résultat, si bien que le `_ready` d'un gestionnaire et le `setup()` de son hôte peuvent tous deux l'ouvrir.
+  </Param>
+  <Param name="GSUserManager.name_filter" type="Callable">
+    Le point d'accroche de politique sur ce qu'un nom peut être, en plus de l'assainissement structurel.
+  </Param>
+  <Param name="GSUserScope">
+    La dérivation ci-dessus, plus la vérification et la persistance de la clé. Pointez-le vers la clé de votre propre émetteur.
+  </Param>
+  <Param name="GSUserConfig">
+    En couches : valeurs exportées par défaut < JSON < `GS_USER_*` < `--user-*`. Comprend `resolve_timeout_sec` : un stockage qui ne répond jamais bloquerait sinon le joueur à l'étape du profil pour toujours.
+  </Param>
+  <Param name="Signaux">
+    `profile_resolved`, `profile_saved`, `name_changed`, `resolve_degraded`.
+  </Param>
+</Params>
+
+## Deux règles de stockage, apprises à la dure
+
+**Les chargements peuvent être lents ; les recherches sur le chemin de connexion, non.** Un profil résolu reste en cache après le départ du joueur, pour qu'un changement de carte ne relise pas tout le monde d'un coup.
+
+**Une lecture échouée ne détruit jamais un profil.** Si le stockage ne peut pas répondre, le joueur reçoit un profil *limité à la session*, marqué par `created_at == 0`, que `save()` refuse de persister. En écrire un neuf écraserait le vrai profil à la déconnexion et transformerait un incident réseau en perte de données à la *sortie* plutôt qu'à l'entrée.
+
+<Related>
+- [`gs-platform`](/learn/godot/addons/gs-platform) : là où la clé de portée est dérivée
+- [`gs-user-avatar`](/learn/godot/addons/gs-user-avatar)
+- [Paramètres du compte sur le site](/learn/account/profile)
+</Related>

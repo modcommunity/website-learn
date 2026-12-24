@@ -1,0 +1,104 @@
+---
+title: gs-settings
+description: "Les réglages vus comme un document borné : des entrées déclarées avec types et plages, trois portées (dont les quelques réglages qu'un serveur peut brider mais jamais lire), des écritures atomiques temporisées, des migrations et des clés inconnues conservées pour un retour en arrière."
+navTitle: gs-settings
+order: 430
+badge: new
+keywords:
+  - "settings"
+  - "options"
+  - "preferences"
+  - "schema"
+  - "scopes"
+  - "fingerprint"
+  - "migration"
+  - "clamp"
+source:
+  - dev02:godot/gs-settings/README.md
+---
+
+`gs-settings` déclare une seule fois les réglages d'un jeu, avec types, plages et portées, et les enregistre via un magasin interchangeable. L'alternative, un dictionnaire de ce que quelqu'un a bien voulu sauvegarder, ne peut être ni énumérée ni validée, et une clé mal orthographiée ne se distingue pas d'un réglage que personne n'a encore choisi.
+
+Nécessite `gs-core`.
+
+## Utilisation
+
+```gdscript
+schema.add(GSSettingsDef.number(&"master_volume", 0.8, 0.0, 1.0, &"audio"))
+schema.add(GSSettingsDef.integer(&"fov", 90, 70, 120, &"video")
+    .with_scope(GSSettingsDef.Scope.SERVER_CLAMPED))
+
+var settings := GSSettingsManager.new()
+settings.schema = my_schema
+settings.local_store = GSSettingsStoreFile.new()
+settings.app_namespace = &"my_game"
+settings.shared_namespace = &"tmc_account"      # optional
+add_child(settings)
+settings.setup()
+
+settings.get_float(&"master_volume")
+settings.set_value(&"master_volume", 0.4)       # saved, debounced, atomically
+```
+
+Un écran énumère le schéma, une console complète à partir de lui, un magasin valide contre lui et une migration réécrit contre lui : un nouveau réglage apparaît donc dans les quatre sans modifier quatre fichiers.
+
+`to_config()` renvoie un `GSConfig` dont les propriétés sont les clés du schéma, et [gs-ui](/learn/godot/addons/gs-ui) génère un panneau à partir de n'importe quel `GSConfig` : l'écran des réglages est donc gratuit, et rien dans cet addon ne nomme un `Control`. `from_config` fait l'inverse et déduit un schéma d'un `GSConfig` que le projet possède déjà.
+
+## Trois portées
+
+| | |
+| --- | --- |
+| `DEVICE` | Résolution, périphérique audio, nombre de threads. **Jamais** synchronisé : une résolution synchronisée se casse à chaque changement de machine. |
+| `ACCOUNT` | Sensibilité, réticule, sous-titres, langue. Stocké sous `shared_namespace` : deux jeux qui choisissent le même nom partagent une même sensibilité. |
+| `SERVER_CLAMPED` | Champ de vision, modèles d'arme, troisième personne. Un serveur peut les brider. |
+
+**Le choix le plus récent d'un réglage de compte l'emporte, clé par clé.** Le document du jeu comme le document partagé contiennent chaque clé de compte, et chacun note quand une valeur a été choisie pour la dernière fois (`stamps` à côté de `values`, `_stamps` à côté des valeurs à plat dans le document partagé). Au chargement, la valeur partagée est prise si son horodatage est au moins aussi récent, et une sauvegarde relit d'abord le document partagé et fait de même : un jeu resté ouvert une heure ne réécrit donc pas une sensibilité modifiée par un autre jeu et ne continue pas d'afficher l'ancienne. « Le document partagé gagne toujours » ne ferait que reporter la modification perdue à la sauvegarde suivante, et « la copie locale gagne » signifierait qu'un changement n'atteint jamais un jeu ayant déjà sauvegardé. Une réinitialisation est horodatée comme tout autre choix. Les fichiers antérieurs aux horodatages comptent comme jamais choisis : la valeur partagée l'emporte une fois. Les horodatages utilisent l'heure système, donc deux machines aux horloges divergentes tranchent entre elles.
+
+## Une valeur que personne n'a choisie suit sa valeur par défaut
+
+Un document stocke chaque valeur, si bien qu'une valeur égale à sa valeur par défaut ressemble à un choix. Le document enregistre donc la valeur par défaut sous laquelle chaque valeur a été sauvegardée (une section `defaults` à côté de `values`) : une valeur restée sur la valeur par défaut de l'époque passe à la nouvelle quand une version la modifie, une seule fois, et une valeur différente de la valeur notée est conservée. Un document sauvegardé avant cet enregistrement n'a pas de valeurs par défaut : un réglage déclare alors ce qu'il était avec `with_previous_defaults([...])` (`previous_defaults` sur le `GSSettingsDef`), et une valeur stockée égale à l'une d'elles est déplacée une fois. Un joueur qui avait réellement choisi l'ancienne valeur par défaut perd ce seul choix : c'est le prix pour ne pas laisser tous les autres sur l'ancienne valeur à jamais. Ne supprimez jamais la section `defaults` : ce n'est ni un réglage ni une clé inconnue, et elle est réécrite à chaque sauvegarde.
+
+## Un serveur peut brider, mais jamais lire
+
+Plafonner le champ de vision est une règle de compétition légitime. Demander à un client de déclarer ses raccourcis, son périphérique audio ou sa résolution d'écran, c'est une **empreinte** : un identifiant stable composé à partir des réglages, qui survit à un nouveau compte et à tous les bannissements d'un modérateur. Il n'existe aucune direction de lecture dans cet addon.
+
+Un bridage est une borne, pas une valeur :
+
+```gdscript
+settings.apply_server_clamps({"fov": 90})
+settings.get_value(&"fov")      # 90 for a player who wanted 110
+settings.chosen_value(&"fov")   # 110, what the screen shows
+```
+
+Ce qui est sauvegardé, c'est le choix, jamais le plafond. Les jeux qui se trompent là-dessus se trompent dans le même sens, et le symptôme est un réglage qui semble se réinitialiser à chaque connexion.
+
+## Écritures
+
+Temporisées de quelques centaines de millisecondes, pour que faire glisser un curseur ne produise qu'une écriture, et effectuées de façon atomique via un fichier temporaire et un renommage : un jeu qui sauvegarde en quittant perd les réglages à chaque plantage, et c'est à la fermeture qu'il est le plus probable. Sur le web, `user://` est un miroir IndexedDB, donc chaque chemin d'écriture le vide sur disque.
+
+## Synchronisation du compte
+
+Quand [gs-auth](/learn/godot/addons/gs-auth) a un joueur connecté, un gestionnaire qui sauvegarde dans un fichier en conserve aussi une copie sur son compte : ses choix le suivent sur une autre machine. Il n'y a rien à appeler. Mettez `cloud_sync = false` sur le gestionnaire avant `setup()` pour désactiver cela.
+
+- Le fichier reste la référence. Les changements sont envoyés quelques secondes après le dernier. Déconnecté ou hors ligne, les réglages sont uniquement locaux.
+- Les réglages `ACCOUNT` sont partagés par tous les jeux du joueur. Les `SERVER_CLAMPED` sont conservés par jeu, tels que le joueur les a choisis et jamais tels qu'un serveur les a bridés. Les réglages `DEVICE` et `private` ne quittent jamais la machine.
+- Le choix le plus récent de chaque réglage l'emporte.
+
+Un autre addon peut synchroniser sa propre section via le service `gs_account_sync` : `provide(section, read, adopt)`.
+
+<Callout type="info" title="Les clés inconnues sont conservées, et c'est le chemin du retour en arrière">
+Sans cela, un joueur qui utilise une version plus récente, modifie un réglage
+qu'elle a ajouté puis revient en arrière le perdrait en silence, et le perdrait à
+chaque fois. La moitié inconnue est stockée à côté de la moitié connue et
+réécrite telle quelle.
+
+Un fichier modifié à la main perd une ligne, pas toutes : une valeur hors plage
+est corrigée, une valeur illisible revient à la valeur par défaut, et les deux
+cas sont signalés séparément parce qu'on ne dit pas la même chose à un joueur.
+</Callout>
+
+<Related>
+- [gs-ui](/learn/godot/addons/gs-ui) : qui dessine le panneau
+- [gs-console](/learn/godot/addons/gs-console) : qui complète à partir du schéma
+- [Conventions](/learn/godot/conventions#la-configuration-est-en-couches-partout-pareil) : la règle des couches
+</Related>

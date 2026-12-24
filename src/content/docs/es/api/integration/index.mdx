@@ -1,0 +1,362 @@
+---
+title: API de integración
+description: Cómo un plugin de servidor de juego o un mod nos informa de su estado, qué puede hacer, qué no puede a propósito y cómo autenticarlo.
+order: 50
+source:
+  - docs/api/integration-api.md
+---
+
+La API de integración es la vía por la que un **plugin de servidor de juego o un
+mod** nos informa de su estado: quién está en una party, qué mapa se está jugando,
+qué puntuó cada uno y qué se dijo en el chat del juego.
+
+A propósito no es lo mismo que la [API pública de contenido](/learn/api/content).
+Esa permite que una *persona* automatice lo que podría hacer en el navegador. Esta
+permite que un *programa*, ejecutándose en una máquina que su propietario no
+necesariamente controla en solitario, informe de hechos sobre **un único elemento
+de contenido concreto**, y nada más.
+
+**URL base:** `https://api.moddingcommunity.com/api/integration/v1`. Todo es JSON.
+La dirección raíz se redirige por proxy al mismo servicio y sigue funcionando;
+consulta [el índice de la API](/learn/api#las-api-viven-en-su-propio-origen).
+
+Gestiona tus credenciales en **Dashboard → Integrations**.
+
+![El formulario New integration con Name, Acts for, Item, Authentication y Permissions](/learn/img/api/integrations.webp)
+
+| Campo | Qué introducir |
+| --- | --- |
+| **Name** | Una etiqueta para ti, por ejemplo el servidor en el que se ejecuta |
+| **Acts for** | El tipo de elemento: app, servidor, mod, asset, artículo, comunidad, colección, grupo o mapa de servidor |
+| **Item** | Busca por nombre. Solo se pueden elegir elementos que son tuyos o a los que tienes acceso completo |
+| **Authentication** | **Bearer token** o **Signed assertion (Ed25519)** |
+| **Permissions** | Los [scopes](#scopes) que tiene. Dale solo lo que necesite |
+
+<Cards>
+  <Card title="Parties" href="/learn/api/integration/parties">
+    Estado, sesiones, partidas, crear y finalizar, y leer la lista de miembros de
+    una party.
+  </Card>
+  <Card title="Servidores" href="/learn/servers/reporting">
+    Informar de tus propias estadísticas y lista de jugadores. Estas dos viven
+    fuera de `/v1`, y conviene saber por qué.
+  </Card>
+  <Card title="Chat" href="/learn/api/integration/chat">
+    Retransmitir el chat del juego hacia el sitio e inyectar el chat del sitio de
+    vuelta en el juego.
+  </Card>
+  <Card title="Clasificaciones" href="/learn/api/integration/leaderboards">
+    Declarar las tablas propias del juego, registrar entradas y leer una página de
+    ellas para un HUD en el cliente.
+  </Card>
+  <Card title="Estadísticas" href="/learn/api/integration/stats">
+    Cifras por jugador que guarda el juego (contadores, indicadores y récords) y
+    cómo una lectura se combina con el valor ya guardado.
+  </Card>
+  <Card title="Puntuaciones de habilidad" href="/learn/api/integration/ratings">
+    Declarar las colas del juego, registrar partidas terminadas y leer las
+    puntuaciones para un emparejador.
+  </Card>
+  <Card title="Logros" href="/learn/api/integration/achievements">
+    El catálogo de logros propio de un juego, los desbloqueos que consiguen sus
+    jugadores y la lectura de los de un jugador.
+  </Card>
+  <Card title="Avatares" href="/learn/api/integration/avatars">
+    Leer y publicar el avatar de un jugador mediante su clave limitada, para que
+    le siga a tu servidor.
+  </Card>
+  <Card title="Perfiles de jugador" href="/learn/api/integration/profiles">
+    El perfil de juego de un jugador por ámbito y la mitad pública que lee un
+    marcador.
+  </Card>
+  <Card title="Partidas en la nube" href="/learn/api/integration/saves">
+    Los datos guardados de un jugador para tu app, leídos y escritos por el
+    servidor de juego.
+  </Card>
+  <Card title="Baneos y silencios" href="/learn/api/integration/moderation">
+    Los baneos y silencios de un juego, compartidos por todos sus servidores, con
+    las sanciones activas de todo el sitio.
+  </Card>
+  <Card title="Tienda" href="/learn/api/integration/store">
+    Qué está a la venta y qué posee un jugador, firmado para que un servidor pueda
+    comprobarlo.
+  </Card>
+  <Card title="Puntos de app" href="/learn/api/integration/points">
+    Eventos firmados de los servidores de un juego que generan su propia moneda.
+  </Card>
+  <Card title="Alta de servidores" href="/learn/api/integration/enrolment">
+    Cómo obtiene un servidor su token en el primer arranque.
+  </Card>
+</Cards>
+
+## Por qué existe
+
+El sistema de parties tiene tres niveles de integración, y deciden cuánto podemos
+creer:
+
+| Nivel | Qué significa |
+| --- | --- |
+| `NATIVE` | Integrado por completo. Jugable en el navegador mediante el cargador web de la app, y el estado es autoritativo |
+| `THIRD_PARTY_SUPPORTED` | No integrado de forma nativa, pero un mod informa a través de **esta API**, así que la lista y las puntuaciones son autoritativas |
+| `THIRD_PARTY` | Nada integrado. Deducimos quién está en el juego comparando nombres visibles con la lista de jugadores del servidor de consulta |
+
+**Usar esta API es lo que hace pasar un juego de la tercera fila a la segunda.** El
+sitio marca la lista de una party `THIRD_PARTY` como una suposición en todos los
+sitios donde la muestra; una compatible se presenta como un hecho. Consulta
+[Niveles técnicos](/learn/parties/tech-levels).
+
+## Autenticación
+
+```
+Authorization: Bearer tmci_xxxxxxxxxxxxxxxxxxxxxxxx
+```
+
+También se acepta una cabecera `X-TMC-Integration: <token>` sin más, para clientes
+HTTP que no pueden definir `Authorization`.
+
+Los tokens de integración llevan el prefijo `tmci_`, un **espacio de nombres
+distinto** del `tmc_` de la API de contenido, a propósito, para que una credencial
+nunca pueda presentarse ante la superficie equivocada.
+
+Las [aserciones Ed25519 firmadas](/learn/api/authentication#aserciones-firmadas-ed25519)
+son la opción más robusta y también están disponibles aquí.
+
+No importa en qué cabecera llegó el token: la forma del token decide el camino. `tmci_` seguido de 64 caracteres hexadecimales es un secreto bearer, tres segmentos separados por gs son una aserción firmada y cualquier otra cosa se rechaza antes de tocar la base de datos.
+
+El cuerpo de una petición es JSON de 512 KB como máximo. Una ruta sin cuerpo (todo `GET`) lee su entrada de la cadena de consulta, donde solo `ts`, `offset` y `limit` se convierten en números.
+
+### Rechazos
+
+Todo fallo de autenticación envía el mismo cuerpo, `{ "error": "Unauthorized." }`, sea cual sea la causa, y la causa queda en el registro de peticiones del propietario:
+
+| Estado | Causa |
+| --- | --- |
+| `401` | Sin token, token mal formado, desconocido o una firma que no se verifica |
+| `403` | La credencial está revocada o inactiva, ha caducado, llama desde una dirección fuera de su lista de permitidas o le falta un scope que la ruta necesita (se requieren **todos** los scopes de la ruta) |
+| `429` | Se ha superado el presupuesto de peticiones por credencial o por dirección; el cuerpo sigue diciendo `Unauthorized.` |
+| `400` | Un `ts` que difiere en más de cinco minutos de nuestro reloj, o un nonce o `jti` ya visto |
+
+Una carga que no supera la validación es la única excepción: `400` con `{ "error": "Invalid payload.", "detail": "…" }`. Un fallo interno es un `500` con `{ "error": "Internal error." }` y nada más. Ninguna respuesta se puede almacenar en caché.
+
+## Scopes
+
+Cada integración está vinculada a **exactamente un elemento de contenido** (en la
+práctica, una app o un servidor) y a un conjunto de scopes:
+
+| Scope | Concede |
+| --- | --- |
+| `PARTY_READ` | Leer una party, su lista de miembros y sus rondas |
+| `PARTY_WRITE` | Crear y finalizar parties |
+| `PARTY_STATE` | Informar del mapa, el modo y la lista de jugadores en directo |
+| `PARTY_SESSION` | Informar de las horas exactas de entrada y salida |
+| `PARTY_STATS` | Informar de puntuaciones por jugador y por ronda |
+| `CHAT_READ` | Leer el chat de la party o del servidor |
+| `CHAT_WRITE` | Retransmitir el chat del juego al sitio |
+| `USER_LOOKUP` | Resolver un nombre del juego a un miembro, **solo dentro de sus propias parties** |
+| `ITEM_READ` | Leer los metadatos públicos del propio elemento |
+| `SERVER_STATS` | Informar de las estadísticas en directo del propio servidor |
+| `SERVER_USERS` | Informar de la lista actual de jugadores del servidor |
+| `LEADERBOARD_READ` | Leer las clasificaciones del propio elemento |
+| `LEADERBOARD_WRITE` | Declarar clasificaciones y registrar entradas en ellas |
+| `STATS_READ` | Leer las estadísticas por jugador del propio elemento |
+| `STATS_WRITE` | Declarar estadísticas y registrar lecturas en ellas |
+| `AVATAR_READ` | Leer el avatar de un jugador mediante la clave limitada que se dio a esta credencial |
+| `AVATAR_WRITE` | Publicar o borrar el avatar de un jugador en su nombre |
+| `RATING_READ` | Leer las puntuaciones de habilidad en las colas del propio elemento |
+| `RATING_WRITE` | Declarar colas y registrar partidas terminadas para puntuar |
+| `ACHIEVEMENTS_READ` | Leer los desbloqueos de un jugador en el catálogo del propio elemento |
+| `ACHIEVEMENTS_WRITE` | Declarar el catálogo y registrar desbloqueos |
+| `PROFILE_READ` | Leer el perfil de juego de un jugador mediante la clave limitada que se dio a esta credencial |
+| `PROFILE_WRITE` | Escribir ese perfil |
+| `SAVES_READ` | Leer las partidas en la nube de un jugador para esta app mediante la clave limitada que se dio a esta credencial |
+| `SAVES_WRITE` | Escribir y borrar esas partidas |
+| `STORE_READ` | Leer artículos de la tienda, los derechos de un jugador y el feed de cambios |
+| `POINTS_WRITE` | Registrar eventos firmados de puntos de app, desde un servidor dedicado |
+| `MODERATION_READ` | Leer los baneos y silencios del juego y del servidor, y las sanciones activas de todo el sitio sobre jugadores para los que tiene una clave |
+| `MODERATION_WRITE` | Aplicar y levantar los baneos y silencios del propio elemento |
+| `MAP_DATA_READ` | Leer los paquetes de datos de mapas del juego |
+| `MAP_DATA_WRITE` | Publicar paquetes de datos de mapas |
+| `LISTING_WRITE` | Importar la ficha del juego, desde una credencial de juego |
+
+Una credencial con ámbito de servidor solo puede tocar parties **de ese
+servidor**. Una con ámbito de app solo puede tocar parties **de esa app**.
+Cualquier otra cosa (por ejemplo, una credencial con ámbito de mod que intente
+informar del estado de una party) se rechaza.
+
+Los scopes son aditivos y deliberadamente detallados: un informador de rotación de
+mapas necesita `PARTY_STATE` y nada más, y no debería poder leer la lista de
+miembros ni publicar en el chat.
+
+**Lectura y escritura están separadas en cada par**, siempre por la misma razón: un
+HUD que muestra los diez primeros nunca debe poder registrar, y un informador que
+solo registra no debería poder enumerar a todos los jugadores que alguna vez han
+puntuado.
+
+<Callout type="info" title="SERVER_USERS está separado de SERVER_STATS a propósito">
+Una lista de jugadores son datos personales de terceros. Un plugin que informa de
+un *número* de jugadores no debería poder nombrarlos como efecto secundario.
+</Callout>
+
+## Las dos reglas estrictas
+
+Conviene leerlas antes de escribir código, porque son las dos cosas que más pueden
+sorprenderte.
+
+### 1. No puedes hacer que alguien sea miembro de una party
+
+Un informador envía lo que sabe: un nombre visible y un id de plataforma si lo
+tiene. Lo comparamos con miembros que **ya se han unido ellos mismos a la party en
+el sitio**. Un jugador que no podemos emparejar se convierte en una entrada del
+marcador sin vincular, nunca en miembro.
+
+Permitir que un servidor de juego afirmara "el jugador X es el usuario Y" le daría
+la capacidad de meter cualquier cuenta en cualquier party y atribuirle tiempo de
+juego.
+
+El emparejamiento se hace por orden de fiabilidad:
+
+1. **Id de Steam**, resuelto mediante el propio registro del jugador en el
+   servidor de la party. La única pista que es un identificador y no una etiqueta.
+2. **El nombre en el juego recordado** de un emparejamiento anterior correcto.
+3. **El nombre visible o nombre de usuario del sitio**, sin distinguir mayúsculas.
+
+Un nombre que coincide con más de un miembro no se asigna a **nadie**. Adivinar
+entre dos candidatos atribuiría la puntuación de uno a otro, y una respuesta
+errónea es peor que ninguna.
+
+### 2. El estado es absoluto, no incremental
+
+Envía la lista de jugadores **completa** en cada tick. Nosotros conciliamos: los
+jugadores del informe se marcan como presentes y los ausentes como no presentes.
+
+Un protocolo incremental exigiría que garantizaras la entrega de cada entrada y
+salida, y un solo paquete perdido dejaría a alguien "en" una party para siempre.
+
+Estar *en la party* (una sala en nuestro sitio) y estar *conectado al juego* son
+cosas distintas, y esta API solo informa de la segunda. Un jugador ausente de un
+informe de estado se marca como fuera del juego; **no** se le expulsa de la party.
+
+## `GET /me`
+
+<Endpoint method="GET" path="/api/integration/v1/me" auth="Integration">
+Comprobación de identidad y capacidades. **No necesita ningún scope**, por lo que
+es la primera llamada adecuada al conectar un plugin.
+</Endpoint>
+
+```json
+{
+  "ok": true,
+  "integrationId": "12",
+  "ownerId": "clx…",
+  "scopes": ["PARTY_READ", "PARTY_STATE"],
+  "target": { "kind": "server", "id": 4821 },
+  "rateLimit": 600,
+  "serverTime": 1753822800
+}
+```
+
+`serverTime` está ahí para que puedas comprobar tu reloj contra el nuestro **antes** de empezar a enviar marcas de tiempo.
+
+## Otras rutas
+
+Las rutas cuelgan de la URL base anterior.
+
+### Ajustes
+
+`GET /settings` necesita una credencial válida y ningún scope. Responde `appId` y
+los ajustes públicos de cada sección con su versión. Envía un `ETag`; devuélvelo
+como `If-None-Match` para obtener un `304`.
+
+### Comprobación del inicio de sesión del jugador
+
+`POST /player/introspect` con `{ "access_token" }` (de 8 a 512 caracteres)
+necesita `USER_LOOKUP`. Acepta un token de unión o un token de acceso de juego y
+responde `{ "user": { "key", "name", "username" } }`. Un token caducado es un `401`
+con `code: "token_expired"`; un token para otra audiencia u otra app es un `403`.
+
+### Reservas de party
+
+`GET /party/reservation` (`PARTY_READ`) responde `{ ok, reservation }`, donde
+`reservation` puede ser `null`. `POST /party/reservation/release` con
+`{ "reservationId" }` (`PARTY_WRITE`) responde `{ ok, released }`; `404` significa
+que no existe esa reserva y `409` que aún no está activa. Ambas necesitan una
+credencial de servidor.
+
+### Datos de mapas
+
+| Ruta | Scope | Entrada |
+| --- | --- | --- |
+| `GET /map-data` | `MAP_DATA_READ` | `game`, `map`, `offset`, `limit` (50 por defecto) |
+| `GET /map-data/bundle` | `MAP_DATA_READ` | `game`, `map`, `version` |
+| `PUT /map-data/bundle` | `MAP_DATA_WRITE` | `format`, `schema`, `game`, `map: {id, version, digest}`, `sections`, `meta` |
+
+Un paquete ocupa 4 MiB como máximo. Publicar uno nuevo responde `201`; en otro caso, `200`.
+
+### Importaciones
+
+`POST` o `PUT` con `{ "doc", "apply" }`, donde `apply` es `true` por defecto. La
+respuesta es `{ ok, applied, plan }`, y `apply: false` muestra el plan sin cambiar
+nada. Las tres necesitan una credencial de juego, no de servidor.
+
+| Ruta | Scope |
+| --- | --- |
+| `/listing/import` | `LISTING_WRITE` |
+| `/achievements/defs-import` | `ACHIEVEMENTS_WRITE` |
+| `/leaderboard/defs-import` | `LEADERBOARD_WRITE` |
+
+`GET /stats/defs-export` (`STATS_READ`) devuelve las definiciones de estadísticas.
+
+### Lotes de estadísticas
+
+`POST /stats/v2/submit` (`STATS_WRITE`) admite `v: 2`, un UUID `batch` opcional,
+`sessions`, `kills` y una lista `players` obligatoria. Una petición contiene como
+máximo 50 jugadores, 200 sesiones y 200 bajas. Un `409` significa que el mismo
+lote aún se está aplicando, así que reinténtalo en breve.
+
+### Autorregistro de servidores
+
+No requieren credencial y están limitadas por dirección de origen. Dan de alta un
+servidor que no se ha añadido a mano.
+
+| Ruta | Cuerpo | Respuesta |
+| --- | --- | --- |
+| `POST /server/register` | `protocol: 1`, `app`, `port`, opcionalmente `query_port`, `enet_port`, `version`, `name`, `map`, `players`, `bots`, `max_players`, `password` | `201` con `registration`, `challenge`, `query_address`, `expires_in` (600 segundos) |
+| `POST /server/register/complete` | `registration` | `200` con `server_id`, `token`, `port`, `heartbeat_sec`; `202` significa que vuelvas a preguntar |
+| `POST /server/register/heartbeat` | `token`, `name`, `map`, `players`, `bots`, `max_players`, `password` | `200` con `heartbeat_sec` (60) |
+| `POST /server/register/remove` | `token` | `200` |
+
+Entre las dos primeras llamadas, publica `challenge` en las reglas A2S que se
+responden en el puerto de consulta. La ficha permanece activa 180 segundos tras un
+latido, y el token solo funciona desde la dirección que se registró.
+
+## No hay endpoints de Discord
+
+Había cuatro, bajo un scope `DISCORD_BOT`. Se han eliminado, igual que el scope. El
+bot ya no habla HTTP con el sitio en absoluto: se conecta directamente al worker
+por el mismo transporte privado que usa el escáner de servidores.
+
+Merece la pena conocer el motivo si estás diseñando tu propio informador: el bot
+era aquí la única credencial cuya carga **nombraba su propio objetivo**. Todas las
+demás de esta API están ligadas a un solo elemento, de modo que un id en el cuerpo
+estaría a un fallo de validación de permitir que un token filtrado reescribiera la
+tabla entera. El bot nunca podría haber funcionado así: un solo bot sirve a todos
+los gremios que lo instalan, los gremios los añaden y quitan personas de las que
+nunca sabemos nada y no tiene dónde guardar un secreto por gremio.
+
+Listar un servidor de Discord como *usuario* es el selector de gremio de la página
+de añadir servidor, y eso no ha cambiado.
+
+## Revocación
+
+**Dashboard → Integrations → Revoke** anula la credencial de forma inmediata y
+permanente. Revocar rota el hash almacenado a un valor que nada puede producir, así
+que el token está muerto como propiedad de la credencial y no como un estado que
+alguien tenga que acordarse de comprobar: volver a cambiar la fila no lo resucita.
+
+Revocar conserva el registro de peticiones. **Delete** elimina ambos.
+
+<Related>
+- [Integrar un juego](/learn/parties/integration) — el recorrido conceptual
+- [Autenticación](/learn/api/authentication)
+- [Límites de peticiones](/learn/api/rate-limits#integraciones)
+</Related>

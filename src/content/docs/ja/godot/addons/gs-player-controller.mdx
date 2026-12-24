@@ -1,0 +1,266 @@
+---
+title: gs-player-controller
+description: "プレイヤーを動かすすべて。どのコントローラーも共有する意図と視点の契約、予測と照合を前提に作られた一人称の移動モデル、三人称のオービットリグ、そして一方から他方へ制御を渡す切り替えです。"
+navTitle: gs-player-controller
+order: 30
+badge: new
+keywords:
+  - "movement"
+  - "controller"
+  - "first person"
+  - "third person"
+  - "FPS"
+  - "strafe"
+  - "bhop"
+  - "bunny hop"
+  - "surf"
+  - "air control"
+  - "stair step"
+  - "crouch"
+  - "camera"
+  - "orbit"
+  - "spring arm"
+  - "touch controls"
+  - "gs-fps-controller"
+source:
+  - dev02:godot/gs-player-controller/README.md
+  - dev02:godot/gs-player-controller/CLAUDE.md
+  - dev02:godot/gs-player-controller/docs/extending.md
+  - dev02:godot/gs-player-controller/docs/motor.md
+  - dev02:godot/gs-player-controller/docs/design.md
+  - dev02:godot/gs-player-controller/docs/networking.md
+---
+
+**これは何か。** プレイヤーの入力と体の間の層です。「前進、ジャンプ、左を向く」を移動に変換します。予測するクライアントでも、検証するサーバーでも同じ方法で行います。
+
+**いつ使うか。** マルチプレイに対応し、移動の手触りをファイルから調整できる一人称または三人称のキャラクターが欲しいときです。見下ろし型や推力で動くゲームには [gs-2d](/learn/godot/addons/gs-2d) を使ってください。
+
+**最小構成。** コライダーを持つ `CharacterBody3D`、カメラを持つ頭部、そして 2 つの子ノードです。手で配線するものはありません。view はカメラを型で見つけ、コントローラーはコライダーと view を同じ方法で見つけます。
+
+```
+Player (CharacterBody3D)
+ ├── Collision   (CollisionShape3D)
+ ├── Head        (Node3D)
+ │    └── Camera (Camera3D)
+ ├── View        (GSFpsView)
+ └── Controller  (GSFpsController)
+```
+
+詳しく言うと、`gs-player-controller` には抽象基底クラス、予測と照合を前提に書かれた一人称の移動モデル、三人称のオービットリグ、そして一方から他方へ制御を渡す切り替えが含まれます。
+
+```
+addons/gs_player_controller/
+  core/  nodes/    the contract: intent, look, the abstract base, the switch
+  fp/              first-person movement
+  tp/              third-person movement, and the camera rig
+```
+
+`gs-core` と `gs-player` が必要です。`gs-net` は任意で、import されることはありません。片方だけが欲しいゲームは、もう一方のフォルダを削除できます。プラグインはスクリプトがないノード型を飛ばします。
+
+<Callout type="info" title="`fp/` はかつての addon `gs-fps-controller` です">
+`GSFpsController`、`GSFpsMotor`、`GSFpsTunables` など、すべての `class_name` は変わっていません。Godot の `class_name` はグローバルなので、名前を変えると導入済みのすべてのプロジェクトが壊れます。それに `GSFps` は今も中身を表しています。
+</Callout>
+
+## すべてのコントローラーが共有する契約
+
+### 意図
+
+意図（intent）はプレイヤーが求めたことであり、押されたキーでも、その結果起こることでもありません。サンプラーが作り、コントローラーが消費し、リプレイは同じものを返し、サーバーはキーボードを一度も見ることなく通信経由で受け取ります。
+
+```gdscript
+var intent := GSPlayerIntent.make(Vector2(0, 1), GSPlayerIntent.Btn.JUMP, tick)
+intent.view_yaw = look.yaw
+controller.simulate(intent, delta)
+```
+
+`diff_from(previous_buttons)` は `pressed` と `released` を埋めます。ジャンプはエッジ、スプリントはレベルだからです。エッジを自分で計算するコントローラーは直前のコマンドが必要になりますが、状態を持たないリプレイにはそれがありません。
+
+<Callout type="warning" title="視点の差分は通信に載りません">
+クライアントの差分を積算するサーバーは、クライアントがすでに知っている角度を再構築することになり、パケットを 1 つ失えば永遠に食い違います。クライアントは自分が向いている方向を送り、サーバーは範囲に収めて受け入れます。
+</Callout>
+
+### 視点
+
+`GSPlayerLook` は視点の角度と感度のルールを持ちます。
+
+```gdscript
+look.apply(mouse_delta)          # sensitivity, inversion, zoom
+camera.basis = look.basis()      # yaw then pitch
+body.basis   = look.body_basis() # yaw only
+velocity     = look.move_direction(intent.move) * speed
+```
+
+犯しやすく気づきにくい 3 つの間違いを防ぐために存在します。
+
+- **pitch は制限し、yaw は循環させます。** yaw を制限するとプレイヤーは振り向けなくなり、pitch を循環させると自分の足の向こうが見えてしまいます。
+- **循環は範囲内に収めます。** 積算し続ける yaw は長いセッションで浮動小数点の精度を失い、サーバーの稼働が長いほどマウスが不正確になる症状が出ます。
+- **感度は角度ではなく差分に掛けます。** 角度に掛けると、設定を変えるたびに視点が飛びます。
+
+`forward_flat()` は `forward()` と別にあるので、床を見ているプレイヤーも前に歩けます。`move_direction` がここにあるのは、2 つのコントローラーがどの成分が X かで食い違わないようにするためです。
+
+### 切り替え
+
+```
+GSPlayer
+  GSPlayerControllerSwitch    default_controller = &"fp"
+  GSFpsController             controller_id = &"fp"
+  GSTpsController             controller_id = &"tp"
+```
+
+これがないと、2 つのコントローラーがどちらも入力を読み、どちらも体の transform を書き込み、どちらが勝つかは子の順番次第になります。
+
+引き継ぐのはちょうど 4 つ、**位置、速度、yaw、pitch** です。出ていく側のコントローラーの状態は引き継ぎません。一人称のモーターと三人称のモーターの状態に共通点はなく、乗り物から降りたときに途中だったエアストレイフが復元されるべきではないからです。引き継ぎは入る側のコントローラーの `_on_activated` の*後*に実行されます。コントローラーがモーターをリセットするのがそこだからです。
+
+`set_input_enabled(false)` はアクティブなものだけでなく、すべてのコントローラーを凍結します。凍結されたコントローラーも tick を続け、`simulate()` は飛ばすのではなく空の意図を適用するので、凍結されたプレイヤーは宙に止まらず、落下し続け、滑って停止します。
+
+## 一人称の側
+
+シミュレーションは `(state, command, delta, world)` の純粋関数です。これにより、クライアントは入力をすぐに適用し、サーバーは往復 1 回分遅れて訂正しても両者は食い違いません。独自の collide-and-slide を行うのは、bunny-hop と surf が滑りの仕組みそのものから生まれるためです。
+
+```
+Player (CharacterBody3D)
+ ├── Collision   (CollisionShape3D)
+ ├── Head        (Node3D)
+ │    └── Camera (Camera3D)
+ ├── View        (GSFpsView)
+ └── Controller  (GSFpsController)
+```
+
+手で配線するものはありません。view はカメラを型で見つけ、コントローラーはコライダーと view を同じ方法で見つけます。それぞれインスペクターで上書きできる `GSNodeRef` を通します。
+
+### 中身
+
+| | |
+| --- | --- |
+| `GSFpsCommand` | 1 tick 分のプレイヤーの意図。49 ビットに詰め込まれます。 |
+| `GSFpsState` | シミュレーションが tick 間で持ち越すすべて。取得、復元、比較。 |
+| `GSFpsTunables` | 移動のすべての数値。階層は 既定値 < JSON < `GS_FPS_*` < `--fps-*`。 |
+| `GSFpsMotor` | シミュレーション。決定論的で、エンジンのグローバルも入力も読みません。 |
+| `GSFpsBody` | モーターが必要とする衝突クエリ。実際の形状には `GSFpsPhysicsBody`、テストには `GSFpsFlatBody`。 |
+| `GSFpsController` | ノード。モーターを駆動し、シーンに書き込み、コライダーの大きさを変えます。 |
+| `GSFpsView` | カメラ、pitch、しゃがみの高さ、速度による FOV。見た目だけで、フレームレートで動きます。`external_offset` は予測の訂正を視点になめらかに反映し、`external_angles`（度: pitch、yaw、roll）はシミュレーション上の照準に触れずに武器の view punch をカメラに加えます。 |
+| `GSFpsSampler` | デバイスからコマンドへ。キーボードを読む唯一のものです。 |
+| `GSFpsTouchSampler` | スマートフォンやブラウザ向けの、タッチからのコマンド。画像もレイアウトもありません。 |
+| `GSFpsNetSync` | `gs-net` を import せずに、何をどの精度で複製するかを記述します。 |
+| `GSFpsStats` | ストレイフの質、sync、滞空時間。移動 HUD が表示するものです。 |
+
+### 移動の挙動
+
+以下はすべて特別扱いではなく 1 つの加速関数から生まれるもので、すべての値は `GSFpsTunables` にあります。
+
+| | |
+| --- | --- |
+| エアストレイフ、bunny-hop | 空中加速は `max_air_wish_speed`（1 m/s）で上限がかかり、希望方向への射影として測るため、ストレイフしながら旋回すると速度が増えます。`0` で無効になります。 |
+| surf | 急な斜面は壁です。`_slide` は移動中に触れたすべての平面を保持し、全部を満たす方向を選びます。そのため 20 m/s でランプの継ぎ目に入っても急停止せず折り目に沿って滑り、バンクに押し付けられた surfer は全速のまま宙に止まらずに滑り続けます。 |
+| 歩ける斜面 | `max_slope_angle` 未満はすべて地面です。歩いて登れ、そこからのジャンプはちゃんと離れ、上り移動中に着地すれば接地し、ランプの頂上で宙に投げ出されることはありません。 |
+| 段差の乗り越え | `step_height` は足からではなく、立っている床から測る厳格な上限です。それ以下の縁石は歩いても走っても宙に飛ばされず乗り越え、1 センチでも超える縁石はどの速度でも壁です。段の先に立てる場所がない場合も拒否されます。 |
+| しゃがみ | コライダーの大きさを変え、地上では足の位置、空中では頭の位置を保ち、低い天井の下では立ち上がりません。 |
+| coyote time、ジャンプバッファ | どちらも設定可能で、ゼロなら無効です。 |
+| 地面への吸着 | 斜面や階段を下りるときに 1 tick おきに空中物理にならないようにします。 |
+| 壁走り、壁ジャンプ、壁ずり | 既定では無効です。`GSFpsTunables` の `wall_run_enabled` と `wall_jump_enabled`。壁走りには壁沿いに `wall_run_min_speed` が必要で、`wall_run_end_speed` を下回るか `wall_run_max_time` を過ぎると終わります。その間、重力は `wall_run_gravity_scale` になります。`wall_slide_speed` は走り終えた後の制御された下降で、`wall_jump_max_per_wall` と `wall_jump_max_per_air` がジャンプ数を制限します。横の壁は、後ろにあるより近い面より優先されます。決定論的なモーターの一部なので、予測でも再現されます。 |
+
+<Callout type="warning" title="レベル形状は `step_height` を避けるのではなく、それに合わせて作ってください">
+2026 年 9 月下旬まで、十分に速いランナーはカプセルの丸い底で縁石の角を駆け上がり、`step_height` を大きく超える縁石を越えられました。低い縁石でもランナーが 50 cm 宙に跳ねました。どちらも修正されたため、これらに頼っていたマップ（`step_height` をわずかに超えるだけの「壁」、スプリントでしか届かない出っ張り）は挙動が変わります。障壁でプレイヤーを止めるなら `step_height` より高く、登らせるなら低くしてください。
+</Callout>
+
+**ジャンプの届く距離は addon に聞いてください。** `GSFpsTunables` は自分の数値から答えます。`jump_apex()`、`climb_limit(margin)`、`jump_airtime(rise)`、`jump_reach(rise, speed)`、さらに tunables ではなく定数を持つマップ向けの静的な `airtime_for` と `reach_for` です。届かない高さには `0.0` / `-1.0` を返します。4 つのゲームがそれぞれ、この数値のうち 3 つを自前でコピーして同じ計算を持ち、コピーが一致することを確認していましたが、そのうち 1 つはモーターが実際には達成できない平地ジャンプの滞空時間を出荷しました。穴や足場を配置するときは tunables に聞いてください。
+
+### ルール、2 つ目のモーター、描画される体
+
+この addon には API レベルがあります（addon の `gs_player_controller_api.gd` にある `LEVEL`、現在は 5、gs-core の `GSAddonApi` で読みます）。新しい機能が必要なゲームは、addon のバージョンではなくこれを確認します。
+
+- **`mp_forceview`**（`GSPlayerViewRules`、API 2）：0 は視点切替キーをプレイヤーに任せ、1 は一人称、2 は三人称を強制します。三人称カメラは角の向こうが見えるので、サーバーが決めます。カメラのアームは gs-core の `GSCameraBoom` です。
+- **`mp_solidplayers`**（`GSPlayerBodyRules`、API 2）：他のプレイヤーがスイープを止めます。`GSFpsController.set_pass_out_layers()` で設定する `GSFpsBody.pass_out_mask` は、プレイヤーがそこで止まるが内側に閉じ込められないレイヤーを指定します。そのため同じ場所に置かれた 2 人は永遠に立ち止まらず、歩いて離れます。
+- **`GSFpsSimulator`**（API 3）：`GSFpsController.simulator()` から得る、プレイヤーの体のコピー上で動く 2 つ目のモーターです。先読みするボット向けで、本物のプレイヤーには触れません。
+- **`GSFpsViewMotion`**（API 4）：ノードなしの視点の動きの手がかりです。`body_roll()` と `body_yaw()` は `wall_run_body_roll`、`wall_run_body_yaw`、`wall_run_body_response` の各フィールドで、描画される体に壁上の姿勢を与えます。`GSFpsView` はこれらを export して転送します。
+- **ホイールでジャンプ**（API 5）：`GSFpsSampler` はサンプル間のボタン押下を保持するので、ジャンプに割り当てたホイール 1 目盛りは、コマンド内でちょうど 1 回のジャンプ押下になります。すべてのイベントを `handle_event` に渡してください。
+
+### ゲームが接続する場所
+
+フックは 5 つで、どれも fork は不要です。最初の 3 つはシミュレーションの一部なので、3 つとも複製され、予測の再実行にも耐えます。
+
+<Params>
+  <Param name="GSFpsSurface in a GSFpsSurfaceSet">
+    路面ごとの移動：氷、泥、コンベア、立てないレール。コライダーに `gs_fps_surface = "ice"` を付けるか、`surface_ice` グループに入れます。
+
+    路面が持つのは**倍率であり、絶対値ではありません**。そのため基本の移動を再調整すると、すべての路面が追随します。両方のマシンから見えるものから解決し、プロセスごとに異なるコライダーの instance id は決して使いません。
+  </Param>
+  <Param name="GSFpsModifier">
+    一時的な変化です。速度、加速度、空中加速度、摩擦、重力、ジャンプの倍率、`deny_jump`、`deny_crouch`、`deny_move`、そして `impulse`。加速パッド、減速エリア、スタン、打ち上げ装置など。`duration_sec` と `refreshable` が終わり方を決めます。
+
+    管理者の **noclip、凍結、速度、重力**も modifier です。`GSFpsController.admin_abilities` の背後にある `GSFpsAdminModifiers` で、[gs-moderation](/learn/godot/addons/gs-moderation) のライブツールが操作します。`forces_noclip` は能力の制限を上書きし、noclip 飛行は `deny_move` に従うので、凍結されたプレイヤーは noclip 中も凍結されたままです。
+  </Param>
+  <Param name="GSFpsMoveMode のサブクラス">
+    まったく新しい移動方法（はしご、水中、グラップル）を、モーター自身の衝突と加速を使って作ります。`_name`、`_enter`、`_exit`、`_simulate`、`_uses_crouch`。
+  </Param>
+  <Param name="GSFpsSampler / GSFpsTouchSampler">
+    デバイスからコマンドへ変換する場所で、入力を読む唯一の場所です。ボットやデモ再生には `GSFpsCommand` を自分で作っても構いません。モーターには違いが分かりません。
+  </Param>
+  <Param name="GSFpsStyle">
+    名前付きのバリエーションです。サイドウェイ、ハーフサイドウェイ、後ろ向き、低重力、prebhop。ジャンプの切り替え、重力と速度の倍率、空中加速度、時間の倍率、キーの無効化、prespeed と速度の上限。`apply_to(tunables)` が変換後のセットを作ります。ランキング用のスタイルには、同じ id の [`GSTimerStyle`](/learn/godot/addons/gs-timer) と組み合わせます。
+  </Param>
+  <Param name="シグナル">
+    `simulated`、`jumped`、`landed`、`crouch_changed`、`mode_changed`、`surface_changed`、`stepped_up`、`modifier_added`、`modifier_removed`。
+  </Param>
+</Params>
+
+### ネットワーク
+
+一人称の側は `gs-net` に依存せず、その名前も出しません。代わりに難しい部分を提供します。再実行すると正確に再現するシミュレーション、49 ビットに収まるコマンド、外に何も残さない状態オブジェクト、そして何を複製するかを**データとして**記述する `GSFpsNetSync` です。プロパティ名と型名を文字列で持ち、ブリッジが解決します。両者をつなぐコードは、あなたのゲームで 30 行ほどです。
+
+<Callout type="warning" title="管理者の能力は modifier にしないとラバーバンドになります">
+管理者の noclip をすぐ思いつく形で実装すると、サーバーが `state.mode = NOCLIP` を設定することになります。クライアントはそれを予測していないので、再実行する tick ごとに自身の noclip 判定がそれを打ち消し、プレイヤーは前後に跳ね戻ります。有効な modifier の集合はすでに複製される状態にあり、rewind でも復元されるので、modifier として表現した管理者能力は加速パッドと同じように予測されます。テストスイートは素朴な版を、失敗しなければならない対照として残しています。
+</Callout>
+
+<Callout type="warning" title="`GSFpsTunables.fingerprint()` は初日から配線してください">
+移動設定がサーバーと異なるクライアントは毎 tick ずれ、その症状はパケットロスと区別できません。
+</Callout>
+
+<Callout type="warning" title="カクつきを止めるのは `render_state` です">
+直近の 2 tick の間でプレイヤーの位置を補間するもので、「ネットコードがひどい」と報告されるジッターの対処法です。これを無効にして 128 tick のサーバーに対し 60 フレームで測定すると、**見かけの速度が毎秒 8 回、47% 変化**しました。
+
+修正は両方の半分が必要です。片方だけでは、何もしないのと測定結果が変わりません。レンダラーが補間する割合は*物理フレーム*内の割合で、2 つのレートが一致している間だけ tick 内の割合になります。
+</Callout>
+
+## 三人称の側
+
+スプリングアーム上のオービットリグ、切り替えられる肩のオフセット、カメラ基準の移動、移動方向への向き直りとストレイフロック、coyote time、ジャンプバッファです。
+
+<Callout type="warning" title="`tp/` は決定論的ですが、rewind に対しては決定論的ではありません">
+`GSTpsMotor.step` は純粋ですが、独自の collide-and-slide は行わず、衝突は `move_and_slide` が解決します。そのため*同じ衝突結果が与えられれば*再現します。1 台のマシンでのリプレイには十分ですが、自分で衝突を解決したサーバーに対するビット単位の rewind には足りません。
+
+後者が必要な三人称シューターは一人称のモーターを駆動し、`tp/` はカメラだけに使います。
+</Callout>
+
+## 独自のコントローラーを書く
+
+メソッドは 5 つで、単純なコントローラーが上書きするのは 1 つです。基底クラスはすでに、プレイヤーを通じて見つけた `CharacterBody3D` または `CharacterBody2D` を読み書きします。
+
+<Details title="例：最小のコントローラー">
+
+```gdscript
+class MyController extends GSPlayerController:
+    func _apply_intent(intent: GSPlayerIntent, delta: float) -> void:
+        var body := player().body() as CharacterBody3D
+        body.velocity = look.move_direction(intent.move) * 6.0
+        body.velocity.y = _fall
+        body.move_and_slide()
+
+    # Only needed when the thing being driven is not a character body:
+    func _read_transform() -> Transform3D: ...
+    func _write_transform(to: Transform3D) -> void: ...
+    func _read_velocity() -> Vector3: ...
+    func _write_velocity(v: Vector3) -> void: ...
+```
+
+リポジトリの `examples/controller_selftest.gd` には、入力デバイスなしでスクリプトの意図により動く完成例があります。
+
+</Details>
+
+<Related>
+- [gs-player](/learn/godot/addons/gs-player) — 結び付く行
+- [gs-timer](/learn/godot/addons/gs-timer) — タイムアタックの走行
+- [gs-net](/learn/godot/addons/gs-net) · [gs-physics](/learn/godot/addons/gs-physics)
+- [gs-2d](/learn/godot/addons/gs-2d) — 同じ契約の 2 次元版
+- [gs-vehicle](/learn/godot/addons/gs-vehicle) — 引き継ぎのもう一方の端
+</Related>

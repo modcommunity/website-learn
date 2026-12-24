@@ -1,0 +1,98 @@
+---
+title: gs-user
+description: "サーバー間で人に付いて回るプレイヤープロフィール。サーバー側からは同一人物だと分からないようにします。スコープごとの仮名 ID、表示名の検証、差し替え可能なストレージを備えます。"
+navTitle: gs-user
+order: 100
+keywords:
+  - "profile"
+  - "display name"
+  - "username"
+  - "pseudonymous"
+  - "HMAC"
+  - "scoped id"
+  - "privacy"
+  - "correlation"
+source:
+  - dev02:godot/gs-user/README.md
+  - dev02:godot/gs-user/CLAUDE.md
+  - dev02:godot/gs-user/docs/design.md
+---
+
+表示名、アバター参照、各種設定。参加時に一度だけ解決してキャッシュし、ホットパスで再び読むことはありません。
+
+`gs-core` が必要です。
+
+```gdscript
+var manager := GSUserManager.new()
+manager.server_id = "eu-west-1"
+add_child(manager)
+
+# identity is anything with uid, display_name and is_guest.
+var resolved := await manager.resolve(identity)
+```
+
+何もインポートせず、オートロードでもありません。`GSUserManager` は自分を `gs_user_manager` として登録し、`gs-server` と `gs-user-avatar` はそれで見つけます。
+
+## 識別の問題とその答え
+
+プロフィールの自然なキーはアカウント ID です。これをコミュニティ運営のすべてのサーバーに渡すと、どの 2 つの運営者もログを突き合わせて、ある人がどこにいたかを再構成できます。誰かに悪意がある必要はなく、識別子の性質そのものです。
+
+そこで、サーバーはアカウント ID を一切見ません。見るのは**スコープ ID** です。
+
+```
+scoped_id = base64url(HMAC-SHA256(key, scope + U+001F + account_id))[:22]
+```
+
+そのサーバーのそのプレイヤーについては安定しているので、BAN もプロフィールも機能します。ほかのスコープではすべて異なるので、運営者は関連付けできません。キーは ID を発行する側から出ないので、逆算もできません。
+
+複数のサーバーで認識されることを*望む*プレイヤーは、共有スコープに参加します。発行者のない単独サーバーは初回起動時に自分のキーを生成し、同じ分離を何もせずに得られます。
+
+**サイトがすでに発行している場合は、それがキーです。** サーバー自身の秘密から派生したキーは良い仮名ですが、サイトは決して解決できないため、アバター、プロフィール、統計のルートはそのプレイヤーを知らないことになります。[gs-auth](/learn/godot/addons/gs-auth) のスコープ付きイントロスペクションは、サイトのサーバーごとのキーを ID の `scoped_key` クレームに載せ、`key_for` はそれを基盤のキー形式と照合してそのまま使います。持っていない ID にだけ、ローカルで派生したキーが与えられます。
+
+<Callout type="warning" title="性質は 3 つ。1 つでも欠ければ見せかけになる">
+キーは発行者から外に出ません。派生は**鍵付き MAC** であってハッシュではありません。数値 ID の鍵なしハッシュは、総当たりで数秒のうちに逆算できます。そして共有スコープへの参加は**スコープごと**で、全体ではありません。「このコミュニティのサーバーでは私だと分かるように」が「どこでも分かるように」を意味してはいけません。
+</Callout>
+
+## 表示名
+
+表示名は、プラットフォームが受け付ける文字列の中で最も危険なものです。ほかの全プレイヤーに表示され、表示される本人が選ぶからです。`GSUserName` は双方向の上書き制御、ゼロ幅文字、積み重ねた結合文字、制御文字を取り除き、空白をまとめ、空の名前、長すぎる名前、記号だけの名前を拒否します。
+
+名前が*不快かどうか*は判断しません。それはコミュニティごとに答えが違うポリシーの問題です。
+
+既定では、認証済みプレイヤーは自分の名前を変更できません。名前はアカウントに由来し、上書きできれば別人になりすませるからです。ゲストにはアカウント名がないので、自分で選べます。
+
+## ゲームとの接続点
+
+<Params>
+  <Param name="GSUserStore のサブクラス">
+    `_fetch`、`_store`、`_remove`、`_open`、`_close`、`_writable`、`_store_name`。`Memory`、`Local`（JSON ファイル）、`Backbone`（HTTP）が同梱されています。
+
+    **存在しないことはエラーではありません。** 初めてのプレイヤーはよくあるケースで、そこで失敗するストアは新規プレイヤーをすべてサポート案件にしてしまいます。失敗とはストアが*答えられなかった*ことを意味し、マネージャーはこれを別に扱います。
+
+    `Backbone` は実際に使われています。[gs-platform](/learn/godot/addons/gs-platform) の `GSPlatformIdentity` がサーバーの連携用認証情報を使って構築し、サイトがそのサーバーに発行したキー（`scoped_key` クレーム）だけを送ります。ローカルで派生したキーには基盤が 404 を返すので、ローカルストアに残ります。`GSUserStore.open()` は一度に 1 回の試行だけを実行し、2 番目の呼び出し元はその結果を待つので、マネージャーの `_ready` とホストの `setup()` の両方から開けます。
+  </Param>
+  <Param name="GSUserManager.name_filter" type="Callable">
+    構造的なサニタイズに加えて、名前として何を許すかを決めるポリシー用フックです。
+  </Param>
+  <Param name="GSUserScope">
+    上記の派生に加え、検証とキーの永続化を行います。自分の発行者のキーを指定してください。
+  </Param>
+  <Param name="GSUserConfig">
+    階層構造です。エクスポートされた既定値 < JSON < `GS_USER_*` < `--user-*`。`resolve_timeout_sec` を含みます。これがないと、応答しないストアがプレイヤーをプロフィール段階に永遠に留めてしまいます。
+  </Param>
+  <Param name="シグナル">
+    `profile_resolved`、`profile_saved`、`name_changed`、`resolve_degraded`。
+  </Param>
+</Params>
+
+## 痛い目を見て学んだ、ストレージの 2 つの規則
+
+**読み込みは遅くてもよいが、参加経路での参照は遅くてはいけない。** 解決したプロフィールはプレイヤーが抜けた後もキャッシュに残るので、マップ変更で全員分を一斉に読み直すことはありません。
+
+**読み込みの失敗でプロフィールが壊れることはない。** ストアが答えられない場合、プレイヤーには `created_at == 0` で示される*セッション限り*のプロフィールが与えられ、`save()` は永続化を拒否します。新しいものを書くと切断時に本物のプロフィールを上書きし、一時的なネットワーク障害が、入るときではなく*出るとき*のデータ消失になってしまいます。
+
+<Related>
+- [`gs-platform`](/learn/godot/addons/gs-platform)：スコープキーを派生する場所
+- [`gs-user-avatar`](/learn/godot/addons/gs-user-avatar)
+- [サイトのアカウント設定](/learn/account/profile)
+</Related>

@@ -1,0 +1,97 @@
+---
+title: "Intégrer un jeu"
+description: "Ce qu'un plugin serveur ou un mod de jeu signale, ce que la party y gagne et les deux règles qui surprennent tous ceux qui en écrivent un."
+navTitle: "Intégrer un jeu"
+order: 50
+source:
+  - docs/api/integration-api.md
+---
+
+Signaler l'état de la party depuis le jeu est ce qui fait passer un jeu de [`THIRD_PARTY` à `THIRD_PARTY_SUPPORTED`](/learn/parties/tech-levels). Cette page en présente les concepts ; la référence des points de terminaison est [l'API d'intégration](/learn/api/integration/parties).
+
+## Ce que vous y gagnez
+
+| | Sans intégration | Avec intégration |
+| --- | --- | --- |
+| Liste des joueurs sur le serveur | Devinée par correspondance des noms | Faisant autorité |
+| Présence | Signalée partout comme déduite | Confirmée |
+| Scores | Demandés aux membres après coup | Signalés à chaque manche |
+| Durées de session | Arrondies à l'intervalle d'analyse | Exactes |
+| Chat | Salons séparés | Relayé dans les deux sens |
+| Cadence d'analyse | La file des parties, ~15 s | Inutile : vous êtes la source |
+
+## Ce qu'envoie un rapporteur
+
+```
+# Once, at start-up: check the credential and the clock.
+GET  /me
+
+# Whenever a player joins or leaves the game.
+POST /party/session { partyId, event, player, ts, nonce }
+
+# Every 10-30 seconds, unconditionally.
+POST /party/state   { partyId, mapName, gameMode, players[], ts, nonce }
+
+# On round transitions.
+POST /party/match   { partyId, event: "start", mapName, gameMode, ts, nonce }
+POST /party/match   { partyId, event: "end",   players[], ts, nonce }
+
+# Optionally, per line of in-game chat.
+POST /chat          { partyId, player, body, ts, nonce }
+
+# And the other direction: inject what was typed on the site.
+GET  /chat/outbound?since=<last injected id>
+```
+
+Vous n'avez **pas** besoin d'événements de session pour obtenir une liste correcte : les rapports d'état suffisent à la garder fidèle. Les sessions rendent les *durées* exactes.
+
+## Les deux règles qui surprennent tout le monde
+
+### 1. Vous ne pouvez pas faire de quelqu'un un membre d'une party
+
+Un rapporteur envoie ce qu'il sait : un nom affiché et un identifiant de plateforme s'il en a un. Nous le comparons aux membres qui **ont déjà rejoint la party eux-mêmes sur le site**. Un joueur que nous ne pouvons pas associer devient une entrée non liée du tableau des scores, jamais un membre.
+
+Laisser un serveur de jeu affirmer *« le joueur X est l'utilisateur Y »* lui donnerait la possibilité de placer n'importe quel compte dans n'importe quelle party et de lui attribuer du temps de jeu.
+
+L'association se fait, par ordre de fiabilité : identifiant de plateforme → nom en jeu mémorisé → nom affiché sur le site. **Un nom correspondant à plusieurs membres n'est attribué à personne.**
+
+### 2. L'état est absolu, pas incrémental
+
+Envoyez la liste **complète** des joueurs à chaque tick. Nous réconcilions : les joueurs du rapport sont présents, les absents ne le sont pas.
+
+Un protocole incrémental vous obligerait à garantir la livraison de chaque arrivée et départ, et un seul paquet perdu laisserait quelqu'un « dans » une party à jamais.
+
+<Callout type="warning" title="Être dans la party et être dans le jeu sont deux choses différentes">
+Cette API ne signale jamais que la seconde. Un joueur absent d'un rapport d'état est marqué comme hors du jeu ; il n'est **pas** retiré de la party.
+</Callout>
+
+## Créer des parties côté jeu
+
+Un identifiant d'accès avec `PARTY_WRITE` peut créer une party. Deux contraintes découlent de ce dont on peut tenir une machine responsable :
+
+- **L'hôte est le propriétaire de l'identifiant**, jamais un joueur que vous désignez. Une intégration agit au nom du membre qui l'a créée : c'est le seul compte qu'on puisse tenir responsable, et le seul qui puisse la révoquer.
+- Le type est limité à `PUBLIC` ou `FRIENDS`. Une party à mot de passe créée par une machine aurait un mot de passe connu d'elle seule ; une party privée aurait une liste d'invitations que personne ne peut gérer.
+
+Un identifiant limité à un serveur crée des parties sur son propre serveur. Un identifiant limité à une application peut désigner un serveur, validé par rapport à l'application.
+
+## Horloge et rejeu
+
+Chaque point de terminaison d'écriture accepte un horodatage et un nonce. L'horodatage doit être à moins de cinq minutes de notre horloge, ce qui borne la durée d'utilité d'une requête interceptée ; le nonce est mémorisé pendant cette fenêtre, une requête interceptée ne peut donc pas non plus y être rejouée.
+
+`GET /me` renvoie l'heure de notre serveur : comparez-y votre horloge au démarrage, avant d'envoyer quoi que ce soit.
+
+Définissez aussi une **liste d'IP autorisées** sur l'identifiant. C'est la protection la moins coûteuse contre un jeton divulgué, et un plugin tourne sur un hôte connu.
+
+## Où regarder quand cela ne fonctionne pas
+
+Les échecs d'authentification et d'autorisation renvoient tous le même vague `Unauthorized.` : les distinguer permettrait à quelqu'un muni d'un identifiant volé de cartographier ce qu'il permet.
+
+La raison **précise** est consignée dans votre propre journal de requêtes, sous **Compte → Intégrations → Journal des requêtes**. C'est là qu'est la réponse.
+
+Un `matched: 0` durablement élevé dans vos réponses d'état signale un problème de correspondance des noms, et les mêmes chiffres apparaissent dans ce journal : vous pouvez le voir sans rien instrumenter.
+
+<Related>
+- [API d'intégration : parties](/learn/api/integration/parties)
+- [Niveaux techniques](/learn/parties/tech-levels)
+- [Signaler les statistiques du serveur](/learn/servers/reporting)
+</Related>

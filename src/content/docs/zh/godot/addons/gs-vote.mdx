@@ -1,0 +1,155 @@
+---
+title: gs-vote
+description: "一个可配置的引擎，用于投票决定接下来玩什么：游戏、地图或模式。包含 rock the vote、提名、按选项设置时限、四种计票方法、五种平票处理、法定人数和冷却时间。"
+navTitle: gs-vote
+badge: updated
+order: 220
+keywords:
+  - "vote"
+  - "rtv"
+  - "rock the vote"
+  - "nominate"
+  - "mapchooser"
+  - "timeleft"
+  - "nextmap"
+  - "instant runoff"
+  - "quorum"
+  - "tie break"
+source:
+  - dev02:godot/gs-vote/README.md
+  - dev02:godot/gs-vote/CLAUDE.md
+  - dev02:godot/gs-vote/docs/parity.md
+  - dev02:godot/gs-vote/docs/design.md
+  - dev02:godot/gs-vote/docs/history.md
+---
+
+这类游戏的每个服务器自 2005 年以来一直沿用的形态（`rtv`、`nominate`、`mapchooser`、`timeleft`、`extend`），经过重新构建，让希望它以不同方式运作的社区**只需改一个数字，而不必分叉它**。
+
+依赖 `gs-core`。`gs-server` 和 `gs-map` 是可选的，从不会被导入。
+
+```gdscript
+var votes := GSVoteDirector.new()
+votes.rules = GSVoteRules.new()
+votes.source = GSVoteGameSource.of(server.games)   # or a map catalogue, or your own
+votes.player_count_fn = func() -> int: return players.size()
+add_child(votes)
+
+votes.begin(&"lobby")        # what is running now
+votes.advance(delta)         # once per tick
+```
+
+整个集成就这些，其余全是配置。
+
+## 唯一的接缝
+
+**被投票的对象是一个 id，由 `GSVoteSource` 说明 id 的含义。** 一个引擎能够驱动 [`gs-server`](/learn/godot/addons/gs-server) 的游戏和 [`gs-map`](/learn/godot/addons/gs-map) 的目录而不点名任何一方，原因仅在于此。
+
+```gdscript
+GSVoteGameSource.of(server.games)          # gs-server's games
+GSVoteMapSource.of(catalogue, session)     # gs-map's maps
+GSVoteListSource.of(my_choices)            # anything else, with a Callable
+```
+
+两种集成都采用鸭子类型，因此这个插件可以安装在从未听说过它们的项目里。按选项的设置存放在对象自身的元数据中，所以游戏的时限就写在游戏旁边：
+
+```yaml
+# content/arena/game.yml
+metadata:
+  vote:
+    time_limit_sec: 2400
+    weight: 2.0
+```
+
+无法改变任何东西的数据源是合理的：director 会完成整场投票，并发出 `change_due` 让宿主处理，这正是镜像服务器选票的客户端所做的事。
+
+## 功能
+
+| | |
+| --- | --- |
+| **Rock the vote** | 一定比例的玩家、最低玩家人数、每张地图开始时的延迟、按玩家幂等，投票者断开连接时其投票会撤回。 |
+| **提名** | 每个玩家的上限、总上限、附议、管理员绕过，以及选票上的保留位置，避免三个抱团的玩家决定每一张地图。 |
+| **时限** | 以秒、回合或两者计，且**按选项**设置，所以四十分钟的 surf 地图和十分钟的 bhop 地图不必挤在同一个数字下。`duration_sec` 默认四十五分钟，`0` 表示全天候：开启 rock the vote 后，只有 rock the vote 才能改变任何东西。 |
+| **选票** | 最多 N 个选项，有五种填充方式，"延长"和"都不要"是服务器可开关的选项。在地图结束*之前*按可配置的提前量打开，让切换准时发生。 |
+| **计票** | 相对多数、认可投票、即时决选或多数决选。支持法定人数、加权选票和五种平票处理，其中四种旁观的玩家可以预测。 |
+| **冷却时间** | 按场次或时钟分钟数计，按选项设置，并根据候选池做限制，使短轮换上的长冷却不会把所有选项排除。 |
+| **应用** | 立即、回合结束时或时钟耗尽时应用，并留出延迟让玩家看结果。 |
+| **命令** | `nominate`、`rtv`、`votefor`、`timeleft`、`nextmap`、`revote`、`extend`、`endvote`，可在控制台和聊天中使用，外加管理员命令组 `setnextmap`、`nominate_addmap`、`forcertv` 和 `votereload`。所有名称均可配置；对于 id 带前缀的游戏，`GSVoteCommands.resolve_fn` 会把玩家输入的内容转成选项 id。 |
+
+## 与社区地图选择插件的对等
+
+这类服务器十五年来一直运行同样的插件：地图结束时的选择器、rock the vote、提名，以及叠在第一个之上的声音层。**它们暴露的一切在这里都是 `GSVoteRules` 的一项设置**，而不是第二个插件；插件的 `docs/parity.md` 逐行列出每个旧 cvar、命令、查询和事件以及由什么覆盖它，因此了解旧 cvar 的服主能找到新设置，缺口就是一行写明缺口的条目。旧名称只是查找用的键，没有任何东西读取它们。
+
+由此带来的内容概述如下：
+
+- **开关 `end_vote`。** 关闭时，时限仍然会结束地图和轮换；接下来玩什么由管理员的 `setnextmap` 或 rock the vote 决定。
+- **更多打开选票的方式**：`vote_lead_fraction`，以及由宿主通过 `note_score` 提供的分数限制（`score_limit`、`vote_lead_score`、`extend_score`、`trigger: score_limit`），击杀数、队伍胜场、积分，游戏统计什么就用什么。
+- 在选票和决选之前的**倒计时警告**（`vote_warning_sec`、`runoff_warning_sec`），带有 `countdown_started` 和每秒一次的 `countdown_tick`。
+- **选票形态**：`on_no_votes`（保持、随机或轮换）、`early_vote_keep`（rock the vote 选票上的"不换"，时钟继续走而不是重新开始）、`include_abstain`、`pseudo_options_first`、`shuffle_ballot`，以及明确标注的非官方选项。
+- **rock the vote 与提名规则**：`rtv_interval_sec`、`rtv_apply`、`rtv_after_decided`、`nominations_forget_leavers`，以及每次移除提名时附带原因。
+- 开始、结束、警告和每一秒的**声音以 cue id 表示**，通过信号发出，所以依然不依赖 gs-audio。
+
+有些条目是刻意**不同**的，迁移前应当读的就是这些。`max_extends: 0` 表示*无限制*，而旧的 `0` 表示"不可延长"；`include_extend: false` 才是没有。提名附议默认开启，因为 `fill: most_nominated` 需要它。这里**完全没有**菜单、提示框和翻译：gs-vote 不绘制任何东西，HUD 所需内容由信号携带。
+
+<Callout type="warning" title="管理员投票命令过去只有 root 能用">
+`GSVoteCommands.admin_permission` 曾是 `"changelevel"`，这是一个命令名而不是任何人持有的标志，所以每个管理员投票命令都在不声不响地要求 root。现在它是 gs-server 的 `changemap` 标志。靠发放 root 绕过问题的服务器可以收回了。
+</Callout>
+
+**每个配置层都能到达正在进行的选票。** 规则按如下顺序叠加：游戏代码默认值 < 当前游戏的元数据 < 文件 < `GS_VOTE_*` < `--vote-*`（`GSVoteRules.layer_over_defaults`），当结果校验不通过时整体拒绝。自测通过每一层设置值，并断言*选票*而不仅是解析出的值，因为一个能解析却从未进入投票的设置，正是服主实际会遇到的故障。
+
+## 时间到了之后
+
+地图时钟、回合限制和单个回合时长是三个不同的设置，最后一个是游戏自己的规则（gs-match 的），这个插件永远看不到。地图时钟耗尽时，`time_up` 决定进行中的回合怎么办：`change_now`（默认）或 `finish_round`，后者把切换推迟到宿主的下一个 `note_round_end`，最多等 `finish_round_max_sec`。只有宿主设置了 `GSVoteDirector.round_based`（即会上报每个回合结束）时才会等待，因为死亡竞赛没有回合可打完，否则会一直耗到上限；而且只有时间或分数限制会等待，因为 rock the vote 或管理员命令是有人要求现在就换。
+
+## 投票封禁
+
+`GSVoteBans` 是针对单个玩家的是或否，而不是选票：它有自己的时钟、自己的投票人群（目标以外的所有人），以及由游戏通过 `ban_fn` 执行的后果（在 gs-server 上是 `GSBanManager`）。它的设置是 `GSVoteBanRules`，每项对应一个 `sv_voteban*` cvar，每次决定前读取，因此控制台里的修改对下一次投票生效：`sv_voteban`（服务器开关，也会停掉游戏自带的）、`sv_voteban_start_roles` 和 `sv_voteban_immune_roles`（逗号分隔的角色列表，`*` 表示所有人）、`sv_voteban_minutes`（0 为永久）、`sv_voteban_threshold`、`sv_voteban_cooldown`、`sv_voteban_seconds` 和 `sv_voteban_min_voters`。
+
+游戏用 `start(GSVoteBans.GAME, target, reason)` 发起一次，原因会传给封禁记录。以游戏为发起者时只跳过发起角色和发起者冷却，其他照旧，所以自动触发器无法封禁免疫角色。赞成票一够立即通过，当赞成票已不可能达到要求或时钟耗尽时失败：沉默即反对。命令：`voteban <player> [reason]`、`voteban_yes`、`voteban_no`。
+
+## 客户端能绘制的选票
+
+`GSVoteBallotView.state_of(director, people_fn)` 就是屏幕绘制的那张选票：按键入数字的索引顺序排列的选项（任何屏幕上选项 `i` 都是 `!votefor i+1`）、票数、谁选了什么（以便每个投票者的头像停在其选项上），以及如何选择（`ballot_input`：数字、指针或两者；这是一条规则，因为选票上提示要按的东西必须在所有屏幕上同时成立）。`ballot_show_voters: false` 只发送票数不带姓名，用于无记名投票。`GSVoteBallotFeed` 仅在状态变化时通过 `send_fn` 发送，并且是**轮询**而非信号驱动，因为离开的投票者撤回时没有信号。这里仍然没有传输格式和界面：字典走宿主已有的通道，由 [gs-ui](/learn/godot/addons/gs-ui) 的 `GSBallotPanel` 绘制。
+
+## 游戏在哪里接入
+
+<Params>
+  <Param name="GSVoteSource 子类">
+    `source_name`、`choices`、`current_id`、`supports_apply`、`apply`。或者使用 `GSVoteListSource` 并传给它一个 `Callable`。
+  </Param>
+  <Param name="GSVoteRules">
+    所有策略决定汇成一个 `GSConfig`，按 `defaults < file < GS_VOTE_* < --vote-*` 叠加，枚举设置按名称书写（`method: instant_runoff`）。只要其中任何一项没有被任何东西读取，自测就会失败。
+
+    **`trigger: round_end` 会等待回合结束。** 到达提前量的时间或分数限制会被挂起（`is_waiting_for_round_end`），直到宿主的下一个 `note_round_end`；回合限制和 rock the vote 不等待。
+
+    **`drop_unfed()`** 去掉宿主无法驱动的部分。回合触发器需要 `note_round_end`，分数触发器需要 `note_score`；两者都不调用的游戏拿到 `trigger: round_end` 时能通过校验，然后永远等下去。`drop_unfed(feeds_rounds, feeds_score)` 回退到时间限制，把无人上报的限制清零，把回合结束时应用改为立即应用，并返回被去掉的内容以便宿主记录日志。
+  </Param>
+  <Param name="GSVoteClockView">
+    *不*掌管时钟的一方看到的剩余时间，即客户端 HUD 绘制的内容。服务器上用 `state_of(director)`；客户端上用 `adopt` 和 `formatted_at`。过去游戏从自己的地图会话绘制剩余时间，而在客户端没有任何东西会延长它，于是"延长"获胜后 HUD 仍在倒数到旧的终点。`is_stale` 告诉服务器，延长、新地图或停止的时钟何时让客户端的计数出错；运行中的时钟即使一致也每三十秒重发一次，因为服务器按模拟时间计数，客户端按现实时间计数。没有传输格式：由游戏对字典编码。
+  </Param>
+  <Param name="GSVoteDirector 的 Callable">
+    `player_count_fn`、`is_admin_fn`、`is_spectator_fn`、`voters_fn`、`weight_fn`、`announce_fn`。决定谁算玩家、管理员或旁观者；一个玩家的票值多少；以及结果如何传达给房间。
+  </Param>
+  <Param name="GSVoteCommands.prefix / names">
+    命令的名称。`voter_fn` 把发言者映射为投票者 id。
+  </Param>
+  <Param name="GSVoteDirector.begin_on_apply">
+    由 director 宣布它刚做的切换，还是交给宿主自己的 `game_loaded` 信号。**两者都触发会让每个冷却减半**：一场游戏在历史里记两条，于是"最近 5 场玩过"的冷却悄悄变成了 2 或 3 场。
+  </Param>
+  <Param name="信号">
+    `vote_due`、`vote_opened`、`vote_cast`、`tally_updated`、`vote_closed`、`change_due`、`changed`、`nominated`、`rocked`、`extended`、`warning`、`expired`、`round_ended`。
+  </Param>
+</Params>
+
+<Callout type="warning" title="一次打不开的投票，成了最后一次会提供的投票">
+时钟只触发一次并锁存，也只能如此，否则过期的限制会在每个 tick 都打开选票。于是在冷却期间或玩家太少时到达的 `vote_due` 被一条警告丢弃了。最平常的流程就会走到这里：投票因达不到法定人数失败，三十秒后有人 rock the vote，然后**服务器再也不换任何东西了。**
+</Callout>
+
+<Callout type="warning" title="两条有文档的策略可能是同一种行为">
+`extend_needs_majority` 开启时会把"延长"从平票中剔除。关闭时走的是普通平票处理，而每个伪选项在选票顺序中都排最后，所以 `BALLOT_ORDER` 同样把平票给了新内容。两个设置，一个结果。只有测试设置的**两种状态**才能发现，常见的机械检测（恰好只出现一次的名称）不会触发，因为名称出现了两次，而其中一个分支什么都不做。
+</Callout>
+
+<Related>
+- [`gs-map`](/learn/godot/addons/gs-map)
+- [`gs-server`](/learn/godot/addons/gs-server)
+- [TMC 的服务器工具](/learn/godot/tooling#tmc-的服务器工具)
+</Related>

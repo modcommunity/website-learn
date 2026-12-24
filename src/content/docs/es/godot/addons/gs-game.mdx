@@ -1,0 +1,222 @@
+---
+title: gs-game
+description: "El cableado del lado del servidor que cada juego de la colección repetía — netcode, identidad, servicios, un roster, un único tick autoritativo y un desmontaje en orden inverso — extraído una sola vez."
+navTitle: gs-game
+order: 156
+badge: new
+keywords:
+  - "game module"
+  - "server"
+  - "bridge"
+  - "netcode"
+  - "roster"
+  - "tick"
+  - "teardown"
+source:
+  - dev02:godot/gs-game/README.md
+  - dev02:godot/gs-game/CLAUDE.md
+  - dev02:godot/gs-game/docs/services.md
+---
+
+Un juego de esta familia es un `GSModule` que carga el servidor. Antes de este
+addon, cada uno de ellos contenía las mismas doscientas líneas.
+
+Requiere `gs-core`, [`gs-server`](/learn/godot/addons/gs-server) y
+[`gs-net`](/learn/godot/addons/gs-net) — los tres, y los nombra libremente a los
+tres.
+
+## La secuencia, escrita una vez
+
+Encontrar el objeto del juego, construir un `GSNetManager` con los mismos cuatro
+ajustes nada obvios, construir un bridge, acoplarlo, abrir su enlace bajo el nodo
+del servidor, sellar el esquema de mensajes, construir una capa de identidad y
+esperarla, cargar el módulo de plataforma por ruta, construir una capa de
+servicios y pasarle el enlace, llevar la cuenta de quién está jugando de verdad,
+ejecutar un tick autoritativo y desmontarlo todo en orden inverso.
+
+Lo que de verdad difería entre cinco juegos eran los nombres de clase y un puñado
+de números. `GSGameModule` es esa secuencia; lo que le queda escribir a un juego es
+lo que es realmente suyo:
+
+```gdscript
+extends GSGameModule
+
+const MyBridge := preload("net/my_bridge.gd")
+
+func _module_name() -> String: return "mygame"
+func _game_service() -> StringName: return MyGame.SERVICE
+
+func _net_config() -> GSNetConfig:
+    var config := GSNetConfig.new()
+    config.tick_rate = game.tick_rate
+    config.snapshot_rate = 32
+    return config
+
+func _make_bridge() -> Node: return MyBridge.new()
+func _make_identity() -> Node: return MyIdentity.new()
+func _make_services() -> Node: return MyServices.new()
+
+func _game_load() -> GSResult:
+    add_command("mygame_status", _cmd_status, "Show the match state")
+    return GSResult.success(null)
+```
+
+## Qué incluye
+
+| | |
+| --- | --- |
+| `GSGameModule` | La secuencia, el tick, el desmontaje. Heredas de él. |
+| `GSGameNetcode` | Construye un `GSNetManager` y acopla el bridge de un juego. Utilizable por sí solo. |
+| `GSGameRoster` | Quién está en el juego frente a quién está conectado, y todo lo que hay que avisar cuando eso cambia — incluido decirles a los seguidores que olviden a un jugador que se va. |
+| `GSGameServices` | Chat, un relay, moderación y voz, construidos en el único orden que funciona. Heredas de él para los canales, reglas y alcance de voz de un juego. |
+
+La capa de identidad que devuelve `_make_identity()` **no** es de este addon: es el `GSPlatformIdentity` de [gs-platform](/learn/godot/addons/gs-platform), porque cada tipo que construye es dependencia de gs-platform y ninguno lo es de este. Un juego devuelve una configurada con su esquema de avatar, y con ella activada el módulo carga junto a sí el propio módulo de gs-platform.
+
+**Quién lo usa:** todos los minijuegos (mg-buses-from-hell fue el primero), hide-n-seek, murder-mystery, zombie-zone y el juego inicial de game-template heredan tanto de `GSGameModule` como de `GSGameServices`. game-playlot de momento solo hereda de `GSGameServices`. hungario solo hereda de `GSGameModule`. fatal-contact y airdrift aún no están convertidos y siguen llevando sus propias copias de ambos.
+
+## La capa de servicios
+
+Cinco juegos tenían capas de servicios de quinientas a setecientas líneas cada
+una, que diferían en sus canales, sus reglas y un alcance de voz. El relay era
+idéntico en los cinco, comentarios incluidos; también lo eran la comprobación de
+admisión, el reparto a los peers, el sujeto del castigo — y el **orden**, que es la
+parte que tiene un bug detrás. `GSGameServices` construye chat, un relay,
+moderación y voz, y una subclase responde solo de lo que es suyo.
+
+<Callout type="warning" title="La moderación se construye antes que el chat, o nunca se aplica ningún silencio">
+[gs-moderation](/learn/godot/addons/gs-moderation) publica
+`gs_mute_source`, y tanto el router de chat como el de voz buscan ese nombre
+**al arrancar**. Un router de chat construido primero no encuentra nada, avisa una
+vez y luego no aplica ningún silencio durante toda la vida del servidor. Por eso el
+orden está escrito aquí una sola vez en lugar de dejarlo a cada juego.
+</Callout>
+
+**También construye las herramientas en vivo de gs-moderation** — noclip,
+congelar, matar, cegar y el resto — y enlaza sus comandos a la consola del
+servidor, así que un juego obtiene el conjunto de administración de la comunidad
+respondiendo a `_mod_abilities` con una tabla de callables. Los motivos de lo que
+rechaza, los verbos de teletransporte y si un objetivo está vivo o en un equipo
+también son virtuales. Los comandos se desenlazan cuando la capa sale del árbol,
+porque la consola le sobrevive.
+
+**gs-chat, gs-voice y gs-moderation no son dependencias**, y no deben llegar a
+serlo: un juego sin chat es un juego legítimo, y uno sin voz son la mayoría. Cada
+capa se carga por ruta y se maneja mediante `set()` y `call()`, así que un addon
+ausente es una capa omitida con una línea de log en lugar de un servidor que no
+arranca. Lo que devuelve una subclase — canales, reglas, una configuración de voz —
+puede nombrarlo libremente, porque un juego que configura el chat tiene gs-chat.
+
+### Hooks, cada uno con el comportamiento anterior por defecto
+
+Al trasladar el primer juego escrito a mano a ambas bases aparecieron cinco sitios
+donde la base no tenía ninguna pregunta que hacer:
+
+| Hook | Para qué sirve |
+| --- | --- |
+| `GSGameServices.setup(null, …)` | Juego sin conexión. Solo se omite lo que está ligado a un servidor — los comandos de herramientas, el relay que avisa a los clientes, las costuras de administración y auditoría. |
+| `_can_hear(listener, speaker, listener_at, speaker_at)` | Una única regla de quién oye a quién, conectada al `can_hear_fn` tanto del chat como de la voz. Solo se consulta sobre oyentes que ya están dentro del alcance de un canal de proximidad. |
+| `_mod_configure_tools(tools)` | Ajustar las herramientas en vivo una vez puestos sus manejadores, antes de que entren en el árbol o se enlace un comando. |
+| `_peer_can_receive(peer)` y `send_backlog(peer)` | Retener el historial de chat de un cliente que construye su escena *después* de sentarse — una línea enviada antes da un "Node not found". |
+| `GSGameModule._can_tick()` | Saltarse el tick, consultado antes de que avance el contador de ticks — por ejemplo, mientras un cambio de juego ha liberado el mundo. |
+
+### Decir al servidor en qué mapa estás
+
+Un listado de servidores — A2S, DQP y el informe de estadísticas del backbone — muestra un mapa. Solo el juego sabe cómo llama a uno (un recorrido, una arena de una rotación, el diseño de una ronda), así que lo dice el módulo: llama a `report_map("surf_mesa")` cada vez que cambie tu mapa, y a `report_map("")` para borrarlo. Un juego que nunca lo llama aparece con su propio nombre visible, lo cual es correcto para un juego con un solo mapa. El servidor olvida el mapa cada vez que un juego se descarga, así que repórtalo en cada cambio, no una sola vez al cargar. En un servidor demasiado antiguo para aceptar un mapa la llamada devuelve `false` y registra una línea; nada se rompe.
+
+La mitad de cliente de la misma extracción es `GSGameClient`: consulta [Trasladar un cliente a GSGameClient](/learn/godot/client-migration).
+
+## Funciones en la nube
+
+En un servidor con una credencial del sitio, estas llegan al sitio a través del
+módulo y del cliente. Sin ella el juego se juega igual y no se envía nada.
+
+| Función | Cómo la usa un juego |
+| --- | --- |
+| Estadísticas, logros, clasificaciones | Regístralos con [gs-stats](/learn/godot/addons/gs-stats). La cvar `stats_report`, activada por defecto, controla el envío. |
+| Puntos de la app | `report_points(session, event_key, count, meta)` en el módulo. Consulta [Puntos de la app](/learn/api/integration/points). |
+| Página de la tienda | Se añade al menú de Escape cuando están presentes los addons de la tienda. `use_store_page = false` en `GSGameClient` la quita. |
+| Partidas en la nube | Sobrescribe `_cloud_save_slot()` y `_cloud_save_loaded()` en el módulo. |
+| Emotes, poses y gestos | Ver más abajo. |
+
+[Crear un juego](/learn/godot/build-a-game) muestra dónde conecta la plantilla cada uno.
+
+### Acciones del avatar
+
+Los emotes, poses y gestos de un jugador con sesión iniciada vienen de su avatar
+del sitio; cualquier otro recibe un conjunto inicial. Un `GSGameModule` que
+construye su netcode con `GSGameNetcode` ya los retransmite. En el cliente:
+
+1. Llama a `GSGameAvatarActionMessage.register(net)` en el bridge del cliente, antes
+   de que se selle el esquema de mensajes.
+2. Llama a `add_avatar_actions(net, figure_fn)` en `GSGameClient` después de
+   `setup()`. `figure_fn` recibe un id de peer y devuelve la figura que reproduce la acción.
+
+Las teclas por defecto son `,` para un emote, `'` para una pose y `/` para un
+gesto. El jugador puede reasignarlas, y cada pulsación reproduce la siguiente
+acción equipada. Para rechazar una, por ejemplo mientras un jugador está muerto,
+sobrescribe `_avatar_action_veto(peer, id)` en el módulo.
+
+## Qué no incluye a propósito
+
+**Ninguna regla.** Si una ronda ha terminado, qué es un equipo, cuál es el
+objetivo, quién ha ganado — eso pertenece a [gs-match](/learn/godot/addons/gs-match)
+y [gs-objective](/learn/godot/addons/gs-objective), y ahí se queda. Un juego es
+libre de no usar ninguno de los dos y aun así usar este.
+
+La prueba de si algo pertenece aquí es si **todos** los juegos lo escribirían
+igual, cambiando solo los nombres de clase. Una rotación de mapas no: unos juegos
+la tienen, otros no, y los que la tienen la conectan de forma distinta. Así que
+`GSGameRoster` le dirá a una rotación que alguien se ha ido — mediante `follow()`
+con duck typing — y este addon no sabe qué es una rotación.
+
+## Los cuatro ajustes de netcode, y por qué no son valores por defecto
+
+`GSGameNetcode` fija cuatro cosas y deja el resto al juego:
+
+<Params>
+  <Param name="auto_tick = false">
+    El tick de un juego ocurre *dentro* del del netcode, entre aplicar las
+    entradas de cada peer y construir el snapshot, que es lo que organiza el
+    bridge. Un manager que además haga tick por sí mismo mueve a cada jugador dos
+    veces — y lo que eso parece es un juego que va al doble de velocidad **solo
+    cuando hay alguien conectado**.
+  </Param>
+  <Param name="config_file = &quot;&quot;">
+    El manager lee un archivo JSON por defecto, así que uno obsoleto en `user://`
+    fija una tasa de tick que el juego no eligió y nada lo avisa.
+  </Param>
+  <Param name="local_peer_id = 1">
+    El id de la autoridad en el multijugador de Godot, por el que enruta el bridge.
+  </Param>
+  <Param name="messages.seal() al final">
+    Los ids de red salen de ordenar los nombres de los tipos registrados, así que
+    un tipo registrado después del sellado renumera todos los ids por encima y
+    reinterpreta en silencio todos los mensajes.
+  </Param>
+</Params>
+
+**Un cliente con cuyo esquema de mensajes este servidor no puede jugar es
+expulsado.** gs-net rechaza el par pero no posee ningún socket, así que
+`GSGameNetcode` conecta su `peer_schema_refused` al rechazo del servidor, y el
+cliente es expulsado con la frase de gs-net en lugar de dejar que falle en el
+primer mensaje que lea mal.
+
+La tasa de tick, la tasa de snapshots y la extensión del mundo **no** tienen aquí
+valor por defecto, porque no hay ninguno que sea correcto para dos juegos
+distintos — y un juego que corre a una tasa que no eligió es el tipo de error que
+nada reporta.
+
+<Callout type="info" title="A todo lo opcional se llega sin nombrarlo">
+Un director de mapas y una votación usan duck typing; el módulo de gs-platform y
+el chat, la voz y la moderación de la capa de servicios se cargan por ruta. En
+GDScript, un script que tan solo mencione un `class_name` que el proyecto no tiene
+falla al parsear y arrastra todo lo que lo referencia, así que un addon que
+*nombrara* una dependencia opcional la volvería obligatoria. Consulta
+[Convenciones](/learn/godot/conventions#gsregistry-en-vez-de-autoloads).
+</Callout>
+
+<Related>
+- [gs-server](/learn/godot/addons/gs-server) — lo que carga el módulo
+- [gs-net](/learn/godot/addons/gs-net) — la replicación que hay debajo
+- [Juegos de referencia](/learn/godot/games) — cinco ejemplos desarrollados de la costura
+</Related>

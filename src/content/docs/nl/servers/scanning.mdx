@@ -1,0 +1,181 @@
+---
+title: "Hoe scannen werkt"
+description: "Ontdekking, queryprotocollen, de scanwachtrij en haar zeven niveaus, poortreparatie en de automatische detectoren die een vermelding markeren."
+order: 20
+badge: new
+keywords:
+  - "a2s"
+  - "query port"
+  - "spy"
+  - "uptime"
+  - "offline"
+  - "player count"
+  - "heartbeat"
+  - "ping"
+source:
+  - prisma/models/spy.prisma
+  - prisma/models/spy-scanner.prisma
+  - prisma/models/spy-seed.prisma
+  - prisma/models/spy-protocol-port.prisma
+  - src/types/server/scan_tier.ts
+  - src/lib/server/scan-queue.ts
+---
+
+De scanner (intern **Spy**) maakt van een adres een live vermelding. Hij draait doorlopend tegen ongeveer twee miljoen servers, en hoe vaak hij bij die van jou komt, is niet willekeurig.
+
+## De drie processen
+
+Een scannerdeployment draait drie onafhankelijke onderdelen:
+
+<Params>
+  <Param name="Scanners">
+    Halen servers uit de wachtrij van vervallen items en bevragen ze. Dit is het grootste deel van het werk en de bron van alles op de pagina van een server.
+  </Param>
+  <Param name="Seeds">
+    Ontdekking. Ze vinden servers die nog niet in de database staan. Vier soorten, zie hieronder.
+  </Param>
+  <Param name="De party-wachtrij">
+    Een korte, aparte wachtrij voor servers die een live [party](/learn/parties) van derden hosten. Ze staat los van de scanners omdat ze niet om de rotatie mag concurreren, ze maakt geen servers aan en heeft dus niets met seeds te maken, en ze is begrensd door het aantal live parties in plaats van de omvang van de vloot, wat een veel korter interval betaalbaar maakt.
+  </Param>
+</Params>
+
+## Ontdekking: de vier seedtypes
+
+| Type | Vindt servers door |
+| --- | --- |
+| `VMS` | Valves masterserverlijst, via de Steam Web API |
+| `TS3` | De virtuele servers achter een TeamSpeak 3-ServerQuery-poort op te sommen: één host biedt veel virtuele servers op losse voicepoorten, en alleen de querypoort kan ze benoemen |
+| `WEB` | Een openbare serverlijst van een webpagina te scrapen |
+| `SWEEP` | Naburige poorten te peilen op adressen die we al hebben |
+
+`SWEEP` is de interessante. Elk ander type vindt servers die **iemand heeft gepubliceerd**. Deze vindt de servers die niemand publiceerde: gameservers komen in blokken, dus een machine die er een draait, draait er meestal meer op de poorten ernaast. Hij bezoekt alleen adressen die al in de database staan; er is geen netblokveld en bewust geen manier om er een toe te voegen.
+
+### Verrijking
+
+Wat een seed oplevert is een **bewering**. Een vervolgquery vervangt die door wat de server zelf meldt en laat kandidaten vallen die niets antwoorden.
+
+Een bevraagde server kan ook corrigeren onder welke app hij staat, op basis van de spelmap waarmee zijn eigen query antwoordt: de ene identificatie die de beheerder niet zomaar kan wijzigen. Die correctie staat **standaard uit**, omdat ze alleen klopt als de query de betrouwbaarste bron is: een gescrapete vermelding met "tf2" is een bewering die controle verdient; Valves masterserver had de vraag al beantwoord.
+
+## Queryprotocollen
+
+| | |
+| --- | --- |
+| `A2S` | Source / GoldSrc |
+| `MINECRAFT`, `MINECRAFT_SLP` | |
+| `QUAKE3` | |
+| `GAMESPY1`–`GAMESPY4` | |
+| `FROSTBITE` | |
+| `SAMP`, `GTA_NETWORK`, `GTA_RAGE`, `FIVEM` | |
+| `SCUM`, `HYTALE_NITRADO` | |
+| `TEAMSPEAK3`, `DISCORD` | Voiceplatforms |
+| `PALWORLD_REST` | Palworlds eigen REST-API |
+
+`PALWORLD_REST` is de vreemde eend: het is het enige protocol dat een **credential** nodig heeft (het beheerderswachtwoord van de server), dus de scanner bewaart die in zijn eigen lokale configuratie en slaat elke server over waarvoor hij er geen heeft. Combineer het *met* `A2S` in plaats van het te vervangen: A2S antwoordt voor elke Palworld-server maar geeft een lege spelerslijst, en de REST-API is de enige bron van de lijst, het echte maximumaantal spelers en de instellingen.
+
+Welke protocollen op welke poorten worden geprobeerd, met welke time-outs en herhalingen, wordt **per app** ingesteld. Zie [Apps](/learn/content/apps#serverconfiguratie).
+
+## De querypoort vinden
+
+De *query*poort van een server is het enige wat de ontdekking niet kan afleiden. Het adres is gepubliceerd, de spelpoort meestal ook, en de querypoort is wat het beheerpaneel van de host uitdeelde; daarom is een vastgelegde querypoort soms gewoon fout en wijst naar een buurserver of naar niets.
+
+Er is genoeg houvast: elk protocol heeft een handvol poorten waarop het bijna altijd zit, omdat spellen een standaard meeleveren en panelen daarvandaan in blokken toewijzen. Die kennis is een tabel die een operator kan bewerken, zodat wie merkt dat een nieuw hostingbedrijf Rust-servers op 28080 zet, kan handelen zonder scannerrelease.
+
+Over vermeldingen waarvan de poort fout lijkt, lopen twee reparatierondes:
+
+<Params>
+  <Param name="De snelle ronde">
+    Probeert de waarschijnlijke poorten van het protocol. Repareert de meeste rijen.
+  </Param>
+  <Param name="De grondige ronde">
+    Loopt de hele poortruimte af met **één peiling per dertig seconden**, het enige wat een reparatie scheidt van een poortscan van andermans machine, waardoor een volledige ronde van één adres ongeveer 23 dagen duurt.
+
+    Geen run leeft zo lang, dus de voortgang hoort bij de **rij**: elke ronde doet een stuk, noteert waar ze stopte en de volgende gaat daar verder.
+  </Param>
+</Params>
+
+Elke ronde houdt een eigen cursor bij. Ze zijn onafhankelijk; één gedeelde cursor zou betekenen dat een diep stuk van een uur als snelle controle telt (waardoor de rij wordt verborgen voor de ronde die de meeste repareert) en dat elke snelle ronde de rusttijd van de diepe reset, zodat die nooit vooruitkomt.
+
+Beide leggen hun resultaat vast, **ook als ze niets vonden**, wat voorkomt dat hetzelfde hopeloze adres elke nacht opnieuw wordt gepeild.
+
+## De scanwachtrij
+
+Elke server heeft een **eigen vervaltijd** en een **niveau**. De wachtrij leest "wat is vervallen, meest urgente niveau eerst".
+
+### Waarom niet één platte wachtrij
+
+De scanner haalde vroeger uit één lijst, gesorteerd op "het langst niet gescand". Bij twee miljoen rijen wordt "alles vers houden" dan "elke cyclus de hele tabel scannen", wat niet kan; een reeks tellers wisselde daarom periodiek de hele filterset om een ander deel van de tabel een beurt te geven. Een server met 200 spelers en een geclaimde eigenaar werd precies even vaak gescand als een dood IP-adres dat nog nooit had geantwoord.
+
+Vervaltijden per server vervangen dat. De belasting is geen race meer maar een knop.
+
+### De niveaus
+
+Geordend op urgentie. **Deze frequenties zijn standaardwaarden en door de operator instelbaar**; vast is de *baan* waarin elke serverklasse belandt.
+
+| Niveau | Frequentie | Bevat |
+| :-: | --- | --- |
+| 0 | Zo snel mogelijk | Een geforceerde herscan (een claim, een moderator, iemand die naar het toevoegformulier kijkt) en nooit gescande servers |
+| 1 | ~1 min | De geclaimde server van een **supporter** en een server met een **live party** |
+| 2 | ~2 min 30 s | Geclaimd en online |
+| 3 | ~3 min 30 s | **Actief**: nu spelers, of leeg maar meestal in gebruik |
+| 4 | ~5 min | Geclaimd en offline; net offline gegaan |
+| 5 | ~10 min | Online en leeg; pas kort offline |
+| 6 | ~30 min | Al lang offline |
+| 7 | ~12 u | **Gemarkeerde** servers en adressen die nooit hebben geantwoord |
+
+*Alleen* op vervaltijd sorteren zou "zes uur te laat op een frequentie van 24 uur" urgenter maken dan "een minuut te laat op een frequentie van twee minuten": liep de scanner achter, dan verdrong de trage rommel juist de servers die de frequenties vers moeten houden. De niveaukolom voorkomt dat.
+
+<Callout type="info" title="Niveau 3 is bewust smal">
+Het bevat precies de servers die **draaien en gebruikt worden**: die waarop een lezer kan meedoen en een spel vindt. Alles wat slechts *interessant* is (een claim op een donkere server, een adres dat een minuut geleden wegviel) is niveau 4 of lager. Die deelden ooit deze baan, waardoor de baan geen naam had waarin iemand zich kon herkennen.
+</Callout>
+
+Niveau 0 bevat bewust twee groepen. Een **geforceerde** herscan wordt er direct geschreven met een sentinelvervaltijd. Een **nooit gescande** rij belandt er ook, omdat "we hebben geen idee wat dit adres is" de ene vraag is die een scan direct en blijvend beantwoordt: één scan plaatst haar op haar echte frequentie, dus niveau 0 loopt leeg en vult zich niet opnieuw. Binnen de baan gaat een geforceerde herscan nog steeds vóór de koudestartronde.
+
+De eerlijke prijs: een bulkimport van *N* adressen zet *N* rijen vóór de geplande vloot tot elk één keer bekeken is.
+
+### Gemarkeerde servers worden vertraagd, niet uitgesloten
+
+Een [gemarkeerde](/learn/community/penalties#servermarkeringen) server zakt naar het traagste niveau in plaats van weggefilterd te worden. Daardoor zijn markeringen **zelfherstellend**: een server die oplost waarvoor hij gemarkeerd werd, wordt uiteindelijk opnieuw onderzocht en automatisch gedemarkeerd, zonder dat iemand het hoeft te merken.
+
+## Automatische detectoren
+
+Drie controles draaien onafhankelijk, en elk bezit precies één markeringssubtype:
+
+<Params>
+  <Param name="Scanfilters">
+    Wordt gezet tijdens een gewone scan. Een servernaam die een **scheldwoord**patroon raakt, een adres binnen een **slechte-IP**-bereik of een netwerk binnen een **slechte ASN**.
+
+    Een **goede-IP**-lijst overstemt deze, en een tabel met **officiële servers** herkent door bedrijven beheerde servers aan naampatroon, adresbereik of ASN.
+  </Param>
+  <Param name="Detectie van duplicaten">
+    Redirect- en proxyfarms: te veel *zichtbare* servers op één IPv4.
+  </Param>
+  <Param name="Detectie van nepspelers">
+    Een bezetting die over duizenden scans nauwelijks beweegt. De grenzen worden per app ingesteld, omdat verdacht vlak verschilt tussen een shooter met 64 slots en een persistente survivalserver.
+  </Param>
+</Params>
+
+Elke detector mag alleen **zijn eigen** markering zetten en opheffen en moet de andere met rust laten. Een markering zonder subtype is door een mens gezet, en geen geautomatiseerde taak raakt die ooit aan. De redenering staat bij [Straffen](/learn/community/penalties#servermarkeringen).
+
+## Automatische detectie
+
+Naast de live status bepaalt de scanner:
+
+| Wat | Afkoeltijd |
+| --- | --- |
+| Bij welke **app** de server hoort | Per scanner, standaard 5 minuten |
+| Bij welke **categorie** hij hoort, op naam-, map- en spelmoduspatronen | Standaard 5 minuten |
+| In welk **land** hij staat, via IP-geolocatie | Standaard 24 uur |
+
+Elk kan per server worden uitgezet zodra je het met de hand juist hebt ingesteld (`autoDetectApp`, `autoDetectCat`, `autoDetectCountry`).
+
+Het matchen van categorieën gebruikt de patroonregels van de categorie zelf, zie [Categorieën](/learn/content/categories#patronen-voor-automatische-detectie).
+
+## Wat de scanner niet overschrijft
+
+Een eigenaar kan een veld overnemen met een **query-override**, waarna de scanner het niet meer schrijft. Zie [Je eigen statistieken rapporteren](/learn/servers/reporting).
+
+<Related>
+- [Je eigen statistieken rapporteren](/learn/servers/reporting)
+- [Servermarkeringen en straffen](/learn/community/penalties#servermarkeringen)
+- [Apps: serverconfiguratie](/learn/content/apps#serverconfiguratie)
+</Related>

@@ -1,0 +1,146 @@
+---
+title: "Beheerdershandleiding"
+description: "Een server installeren met server-deploy en je wijzigingen behouden bij upgrades — welke spellen en addons hij installeert (cfg/content), waar elke instelling kan staan, welke laag wint en waarom geheimen in bestanden blijven."
+navTitle: "Beheerdershandleiding"
+order: 16
+badge: new
+keywords:
+  - "operator"
+  - "install"
+  - "gs-server-deploy"
+  - "setup.sh"
+  - "cfg/server"
+  - "addons.yml"
+  - "games.yml"
+  - "merge"
+  - "override"
+  - "upgrade"
+  - "layers"
+  - "secrets"
+  - "from_yaml.cfg"
+source:
+  - dev02:godot/gs-server-deploy/docs/operator-config.md
+  - dev02:godot/gs-server-deploy/docs/content-lists.md
+  - dev02:godot/gs-server-deploy/docs/configuration.md
+  - dev02:godot/gs-server-deploy/README.md
+  - dev02:godot/gs-core/docs/addon-config.md
+---
+
+Dit is de pagina voor wie een server **draait**. [Een server hosten](/learn/godot/hosting) loopt door wat elke instelling doet; deze pagina gaat over waar je wijzigingen horen, zodat een upgrade ze behoudt.
+
+## Installeren
+
+```bash
+git clone https://github.com/gamespice-platform/server-deploy
+cd server-deploy
+./setup.sh              # find or fetch a runtime, link the addons, write ./server
+./server                # start it
+```
+
+Staat er geen Godot op de machine, dan downloadt `setup.sh` een vastgepinde versie en controleert die tegen een checksum die in de repository staat (`--no-download` weigert te downloaden; `--godot PATH` gebruikt de jouwe). `./setup.sh --full` is de begeleide installatie: ongeveer tien vragen, elk met het antwoord tussen haakjes, van een kale Linux-machine tot een openbare server. Op Windows gebruik je `setup.bat` en daarna `.\server.ps1`. Containers en panels komen aan bod in [Een server hosten](/learn/godot/hosting#in-een-container).
+
+De servertool levert geen spel mee. Elk spel is een ondertekend pack dat de server van een contentorigin installeert, en in de volgende sectie kies je welk.
+
+## Bewerk `cfg/server/` en niets anders
+
+<Callout type="warning" title="Bewerk nooit addons/, content/, het spel of de rest van cfg/">
+Een upgrade vervangt die, of het zijn de meegeleverde standaarden, en je wijziging is weg. Alles wat je afstelt, hoort in `cfg/server/`, en een upgrade laat dat met rust.
+</Callout>
+
+Elke addon (het partysysteem, de kaartrotatie, de stemming) heeft een map met zijn naam, waarbij `-` als `_` wordt geschreven: `gs-party` is `gs_party`. Een instelling kan op vier plekken staan, zwakste eerst:
+
+| Laag | Map | Geschreven door |
+| --- | --- | --- |
+| standaard van de addon | `cfg/addons/<addon>/` | de addon |
+| standaard van het spel | `cfg/game/<game>/<addon>/` | het spel |
+| **jouw server** | `cfg/server/addons/<addon>/` | **jij** |
+| **jouw server, één spel** | `cfg/server/game/<game>/<addon>/` | **jij** |
+
+De sterkste laag wint, en alleen de sleutels die je schrijft veranderen: elke andere instelling houdt zijn standaardwaarde.
+
+### De hele volgorde, van schema tot runtime
+
+Over alle bronnen heen wordt een instelling in deze volgorde bepaald, van zwak naar sterk:
+
+1. het **schema**: de standaardwaarde in de code van de addon;
+2. de **addon**-laag, `cfg/addons/<addon>/`;
+3. de **spel**-laag, `cfg/game/<game>/<addon>/`;
+4. de **server**-laag, `cfg/server/…` (die van jou);
+5. de **omgeving** (`TMC_*`- en `GS_*`-variabelen);
+6. de **commandoregel**;
+7. een wijziging tijdens **runtime**, zoals een consolecommando of rcon.
+
+`TMC_*` is geen eigen laag: elke variabele wordt het bijbehorende launcherargument, en staat dus boven de YAML. Dat is bedoeld voor een container of panel zonder `cfg/` om te bewerken.
+
+<Callout type="warning" title="Geheimen alleen via bestanden">
+Wachtwoorden en sleutels worden uit de omgeving en uit argv geweigerd (`--rcon-password` wordt direct afgewezen), omdat beide zichtbaar zijn in een proceslijst. Zet ze in een bestand onder `cfg/server/`.
+</Callout>
+
+### Uitgewerkte voorbeelden
+
+**Een instelling wijzigen.** Om de plaatsen van een party 30 seconden vast te houden, maak je `cfg/server/addons/gs_party/party.yml` aan met `party_seat_hold_sec: 30`.
+
+**Een lijst vervangen.** Een lijstbestand zoals een kaartrotatie wordt in zijn geheel door het jouwe vervangen, en dat wil je voor „precies deze kaarten”: maak `cfg/server/addons/gs_map/maps.yml` en zet alleen die erin.
+
+**Aan een lijst toevoegen.** Begin je bestand met `merge: true` en het wordt aan de lijst eronder toegevoegd in plaats van die te vervangen; `remove:` haalt een item weg.
+
+```yaml
+merge: true
+remove: [dm_old_map]
+maps: [dm_new_map]
+```
+
+**Alleen één spel wijzigen.** Zet het bestand onder `cfg/server/game/<game>/<addon>/`, bijvoorbeeld `cfg/server/game/game-fatal-contact/gs_map/maps.yml`. Andere spellen op dezelfde machine worden niet geraakt.
+
+<Callout type="info" title="De oude paden laden nog, tot 2026-12-31">
+Een plat bestand zoals `cfg/party.yml` en de oudere map `cfg/server/<addon>/` werken allebei nog, met één WARN per bestand die vertelt waarheen je het verplaatst. Bestaat het nieuwe bestand, dan wordt het oude in zijn geheel genegeerd. Na 2026-12-31 worden de oude paden genegeerd.
+</Callout>
+
+### Welke laag heeft gewonnen
+
+`data/from_yaml.cfg` wordt bij elke start geschreven en is precies wat van je bestanden is geworden. Een sleutel die de server niet kent, wordt bij het opstarten als onbekend vermeld en houdt hem nooit tegen, want weigeren te starten om een instelling uit een nieuwere versie is erger dan die negeren.
+
+## Kiezen wat er wordt geïnstalleerd
+
+Welke addonrepository's en welke spellen of packs deze server installeert, zijn gegevens van jou, in twee bestanden:
+
+- `cfg/server/content/addons.yml`, de addonrepository's;
+- `cfg/server/content/games.yml`, de spellen en packs.
+
+(`cfg/content/` werkt ook en is de zwakste van de twee.) De meegeleverde standaarden worden gebruikt als je er geen schrijft.
+
+```yaml
+merge: true            # absent or false: your file IS the list; true: added to the default
+remove: [gs-voice]    # ids dropped after the lists are merged
+entries:
+  - gs-core                      # a git repository
+  - gs-vote@v0.2.1               # pinned to a tag or commit
+  - repo: game-fatal-contact
+    pin: v1.0.0
+    content: arena                # games.yml only: the content directory
+    maps: [dm_one, dm_two]        # the rotation, in this order
+    rotation: sequential          # sequential, random or vote
+  - pack: gamemann/surf_mesa      # a gs-cloud pack id
+    pin: 1.2.0
+```
+
+- Een **pin** wordt gerespecteerd zoals geschreven; een item zonder pin volgt het nieuwste van de origin.
+- Een **pack** wordt nog steeds door [gs-cloud](/learn/godot/addons/gs-cloud) tegen zijn handtekening gecontroleerd. De lijst zegt wat er opgehaald moet worden, nooit wat er vertrouwd wordt.
+- Zonder opgegeven rotatie wisselt een spel door zijn geïnstalleerde kaarten op naam gesorteerd, en meerdere spellen wisselen in de volgorde van `games.yml`. Een rotatiebestand `maps.yml` met gewichten en instellingen per kaart wint nog steeds als het bestaat.
+- Een fout item (`repo` en `pack` allebei of geen van beide, een naam met een pad erin, een pin met vreemde tekens) faalt met vermelding van het bestand en het itemnummer.
+
+<Callout type="info" title="games.list is verdwenen">
+De oude `games.list` in de projectroot werkt tot 2026-12-31 nog met één WARN als er geen `games.yml` is. Verplaats hem naar `cfg/server/content/games.yml`.
+</Callout>
+
+## Bijblijven met releases
+
+De addons van een server veranderen wanneer de server opnieuw start op een nieuwere lock, niet wanneer iemand eraan denkt opnieuw te installeren. Het gedrag wordt bepaald door `TMC_AUTO_UPDATE` (of `--auto-update`, in het panel „Update addons automatically”): `when-needed` (standaard) werkt bij wanneer de lock of de vastgepinde webshell op de branch is verschoven, `always` werkt bij elke start bij, `never` niet. Heeft een spel nieuwere addons nodig dan de lock biedt, dan weigert de installer het en werkt de launcher zichzelf één keer bij en probeert het opnieuw. Wat een lock en een shell publiceert, staat bij [Releasen](/learn/godot/releasing).
+
+<Related>
+- [Een server hosten](/learn/godot/hosting)
+- [Tooling: TMC's servertool](/learn/godot/tooling#tmcs-servertool)
+- [Releasen](/learn/godot/releasing)
+- [Conventies: gelaagde configuratie](/learn/godot/conventions)
+- [Je server op de site vermelden](/learn/servers/listing)
+</Related>

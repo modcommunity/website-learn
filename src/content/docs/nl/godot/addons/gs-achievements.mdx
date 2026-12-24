@@ -1,0 +1,85 @@
+---
+title: "gs-achievements"
+description: "Wat een speler heeft verdiend, als regels over zijn getallen: tellers, records, niveaus, verborgen en geheime items, een catalogus die een server bij het opstarten valideert, een uitwisselbare opslag en een gebundelde backbone-rapporteur."
+navTitle: "gs-achievements"
+order: 410
+badge: new
+keywords:
+  - "achievements"
+  - "unlocks"
+  - "progress"
+  - "tiers"
+  - "hidden"
+  - "secret"
+  - "stats"
+source:
+  - dev02:godot/gs-achievements/README.md
+---
+
+`gs-achievements` beschrijft een achievement als data (regels over getallen per speler) in plaats van als code in wat hem toekent. Een voorwaarde in de toekennende code kan niemand opsommen, als voortgang tonen of tegen een save controleren.
+
+Vereist `gs-core`. [gs-stats](/learn/godot/addons/gs-stats) is de natuurlijke bron van de getallen en [gs-auth](/learn/godot/addons/gs-auth) levert de backboneclient; geen van beide wordt in de bron genoemd.
+
+## Gebruik
+
+```gdscript
+var catalogue := GSAchievementCatalogue.of([
+    GSAchievement.counter(&"k10",  "First Blood", &"kills", 10),
+    GSAchievement.counter(&"k100", "Centurion",   &"kills", 100),
+    GSAchievement.make(&"flawless", "Flawless", [
+        GSAchievementRule.make(&"round_wins", 1),
+        GSAchievementRule.make(&"deaths", 0, GSAchievementRule.Op.AT_MOST),
+    ]),
+])
+
+var tracker := GSAchievementTracker.new()
+tracker.catalogue = catalogue
+tracker.store = GSAchievementStoreFile.new("user://achievements")
+tracker.unlocked.connect(func(player: String, a: GSAchievement) -> void:
+    hud.toast("%s unlocked" % a.display_name))
+add_child(tracker)
+
+await tracker.begin(player_key)         # loads their lifetime numbers
+tracker.record(player_key, &"kills", 1)
+await tracker.end(player_key)           # saves
+```
+
+`record()` voegt samen volgens het soort dat de regel declareerde: een teller telt op en een record houdt het beste. Eén aanroep bedient elke statistiek, en een game kan het niet verkeerd om doen.
+
+Het valideren van de catalogus laadt geen mesh, icoon of scene, zodat een dedicated server kan beslissen wat iemand heeft verdiend en dat kan melden: dezelfde regel als [gs-loadout](/learn/godot/addons/gs-loadout).
+
+## Met gs-stats
+
+```gdscript
+var link := GSAchievementStatsLink.new()
+link.tracker = tracker
+link.stats = stats_tracker
+add_child(link)
+```
+
+<Callout type="warning" title="Sessietotalen zijn geen levenslange delta's">
+Het signaal `recorded` van gs-stats draagt het **sessie**totaal van een speler, terwijl een achievement over een leven gaat. Het signaal rechtstreeks aan `record()` koppelen telt bij elke kill het lopende totaal op: drie na de tweede, zes na de derde, tien na de vierde.
+
+De koppeling houdt een basislijn bij, registreert het verschil en ziet een dalend totaal als nieuwe sessie in plaats van een negatieve delta.
+</Callout>
+
+## Ze tonen
+
+```gdscript
+for row in tracker.listing(player_key):
+    print(row["name"], row.get("progress", row.get("unlocked")))
+```
+
+Verborgen items ontbreken tot ze verdiend zijn en geheime komen zonder beschrijving. Het filteren gebeurt hier en niet in een UI, want een beschrijving die de tekenende interface achterhoudt is toch naar de client gestuurd.
+
+## Melden aan de backbone
+
+Zet `report_to_backbone` aan en de tracker stuurt zijn eigen `GSAchievementReporter` aan: elke `report_interval` seconden (standaard tien) declareert hij de catalogus eenmaal (opnieuw geprobeerd met verdubbelende vertraging zolang de backbone onbereikbaar is, gedropt na een weigering) en stuurt de wachtende ontgrendelingen in één batch, zodat een ronde-einde met een dozijn toekenningen één verzoek is. `report_app` is de app-id die met de declaratie meegaat, en `await tracker.report()` verzendt op aanvraag. Een host die op het punt staat te stoppen roept in plaats daarvan `await tracker.drain()` aan: die slaat elke gewijzigde speler op en verstuurt alles wat in de wachtrij staat, en wacht op een verzending die al bezig is, waar `report()` meteen zou terugkeren. Een batch die om een tijdelijke reden mislukt, gaat terug naar het begin van de wachtrij. De tracker bezit de timer omdat hij de ene node is die een host al plaatst; daarvoor leegde niets in de familie de wachtrij en bleef elke ontgrendeling liggen tot de limiet hem weggooide.
+
+De site biedt de drie routes die de rapporteur spreekt (`define`, `unlock` en `player`) in de vorm die hij stuurt. Noemt een 200 `refused`-ontgrendelingen, achievements zonder definitie op de site, dan logt de rapporteur ze als ERROR: die zijn weg, en voorheen zei niets dat.
+
+<Related>
+- [gs-stats](/learn/godot/addons/gs-stats) — de natuurlijke bron van de getallen
+- [gs-leaderboard](/learn/godot/addons/gs-leaderboard) — het andere dat de backbone opslaat
+- [Integration API](/learn/api/integration) — de backbonekant van de rapporteur
+</Related>

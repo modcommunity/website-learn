@@ -1,0 +1,83 @@
+---
+title: "gs-sql"
+description: "为没有数据库功能的 Godot 提供的数据库层：直接使用 SQLite，通过一个小型 HTTP 网关使用 PostgreSQL 和 MySQL，用数据描述表结构，并支持带版本的迁移。没有其他插件依赖它。"
+navTitle: "gs-sql"
+order: 472
+badge: new
+keywords:
+  - "sql"
+  - "sqlite"
+  - "postgresql"
+  - "postgres"
+  - "mysql"
+  - "database"
+  - "migration"
+  - "gateway"
+source:
+  - dev02:godot/gs-sql/README.md
+  - dev02:godot/gs-sql/CLAUDE.md
+---
+
+**它是什么。** Godot 没有数据库客户端：引擎里没有 SQLite、PostgreSQL 或 MySQL 类。`gs-sql` 是整个合集用来获得数据库客户端的唯一一层。
+
+**何时使用。** 服务器需要在重启之间保存数据（计时记录、封禁、排行榜、成就、统计），或者多台服务器需要共享一个数据库。如果 `user://` 里的一个 JSON 文件就够用，你并不需要它。
+
+只需要 `gs-core`，别无其他。
+
+## 最小示例
+
+```gdscript
+# One SQLite file on this server:
+var made := GSSql.from_config({"driver": "sqlite", "path": "user://game.db"}, self)
+
+# Or a shared MySQL or PostgreSQL database through the gateway:
+var made := GSSql.from_config({
+    "driver": "gateway", "dialect": "mysql",
+    "url": "http://10.0.0.5:8780", "token": "from your config file",
+}, self)
+
+var store := GSTimerStoreSql.new(made.value)   # any addon's SQL store takes the driver
+await store.open()                               # creates or migrates its tables
+timers.store = store
+```
+
+`from_config` 返回 `GSResult`，所以要先检查 `made.ok`。把令牌放在配置文件里：环境变量和命令行参数对本机上的所有进程都是可读的。
+
+## 组成部分
+
+| 组件 | 说明 |
+| --- | --- |
+| `GSSqlDriverSqlite` | 通过 godot-sqlite GDExtension 使用 SQLite。一台服务器，一个文件。 |
+| `GSSqlDriverGateway` | 通过运行在数据库旁的小型 HTTP 网关使用 PostgreSQL、MySQL/MariaDB 或 SQLite。多台服务器，一个数据库。 |
+| `tools/sql_gateway.py` | 参考网关，约两百行 Python。 |
+| `GSSqlDialect` | 各数据库有差异的所有地方：列类型、upsert、占位符、保留字。 |
+| `GSSqlSchema` | 用纯数据描述表，并为每种数据库生成正确的 SQL。 |
+| `GSSqlMigrator` | 带版本的表结构变更，每个资产一个计数器，让旧表补上新版本需要的列。 |
+
+## 没有任何东西依赖它
+
+[gs-timer](/learn/godot/addons/gs-timer)、[gs-moderation](/learn/godot/addons/gs-moderation)、[gs-leaderboard](/learn/godot/addons/gs-leaderboard)、[gs-achievements](/learn/godot/addons/gs-achievements) 和 [gs-stats](/learn/godot/addons/gs-stats) 各自带有 SQL 存储，但它们都没有写出本插件的任何类名。它们把驱动保存在无类型变量里，只调用五个方法（`query`、`execute`、`batch`、`upsert_sql`、`migrate`），因此在没有 `gs-sql` 的项目里也能加载。SQL 是你想要时才添加的东西。
+
+## 为什么 PostgreSQL 和 MySQL 要走 HTTP
+
+从 GDScript 直接使用任一种线路协议，意味着要实现认证握手、二进制格式和连接池，而做了一半的实现就是安全隐患。网关也是更安全的部署方式：数据库密码只留在网关所在的机器上，而不是每台游戏服务器上，并且网关用只能访问游戏表的数据库用户连接。它要求每个请求都带 bearer 令牌，所以请把它放在私有地址上，或在前面加 TLS。
+
+```bash
+pip install "psycopg[binary]" pymysql      # only the one you need
+echo "a long random token" > gateway.token
+python3 tools/sql_gateway.py --dialect mysql --dsn mysql://user:pass@127.0.0.1:3306/game --token-file gateway.token
+```
+
+<Callout type="warning" title="两个限制">
+SQLite 驱动需要 godot-sqlite GDExtension，本插件不附带它：`tools/fetch_sqlite.sh <your project>` 会安装一个固定版本并校验过的发行版。参考网关一次只处理一个请求，对少量服务器足够；它是供你复制使用的，不是用来扩展规模的。
+</Callout>
+
+## 测试
+
+`examples/sql_selftest.tscn` 不需要数据库（方言、占位符、表定义、upsert、迁移、配置）。`tools/test_live.sh` 在 SQLite 上执行真实的表、upsert 和事务，当设置了 `GS_SQL_PG_DSN` 和 `GS_SQL_MYSQL_DSN` 时，也会在 PostgreSQL 和 MySQL 上执行。
+
+<Related>
+- [gs-timer](/learn/godot/addons/gs-timer) — 保存在存储中的记录
+- [gs-moderation](/learn/godot/addons/gs-moderation) — 保存在存储中的封禁
+- [gs-log](/learn/godot/addons/gs-log) — 写入 SQL 表的日志输出目标
+</Related>

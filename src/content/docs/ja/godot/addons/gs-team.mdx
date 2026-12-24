@@ -1,0 +1,102 @@
+---
+title: gs-team
+description: "試合より長く残る陣営。色とフレンドリーファイアのルールを持つ定義、参加・移動・ロックのポリシー、決定論的で説明可能なオートバランス、そしてダックタイピングした gs-spectate 上の観戦部分を扱います。"
+navTitle: gs-team
+order: 80
+badge: new
+keywords:
+  - "team"
+  - "teams"
+  - "sides"
+  - "autobalance"
+  - "balance"
+  - "friendly fire"
+  - "spectator"
+  - "switch"
+source:
+  - dev02:godot/gs-team/README.md
+---
+
+`gs-team` が保持するのは、試合が持つ陣営ではなく、サーバーが持つ陣営です。[gs-match](/learn/godot/addons/gs-match) のチームは試合単位で、試合とともにリセットされます。デスマッチならそれで正しいのですが、青に参加して 4 マップ遊び、まだ青のままだと期待するようなサーバーでは間違いです。
+
+`gs-core` が必要です。[gs-spectate](/learn/godot/addons/gs-spectate) は任意で、ソース内で名指しされることはありません。
+
+## 使い方
+
+```gdscript
+var teams := GSTeamRoster.new()
+teams.teams  = GSTeamSet.standard_pair()        # blue, red, unassigned, spectator
+teams.policy = GSTeamPolicy.competitive()
+teams.alive_fn = func(key): return roster.get_record(key).alive
+add_child(teams)
+teams.setup()
+
+teams.add("ada")                                  # onto the smaller side
+teams.request_switch("ada", &"red", tick)         # enforces the whole policy
+teams.rebalance(tick)                             # between rounds
+
+if teams.are_enemies(shooter, victim):
+    apply_damage()
+```
+
+拒否には必ず一文が付き、`switch_refused` が発行されます（「You switched recently. 22 seconds to go.」）。「クリックしても何も起きなかった」は最悪の応答だからです。
+
+## 項目は 2 つではなく 4 つ
+
+`standard_pair()` は青、赤、**未割り当て、観戦者**です。接続してまだ選んでいないプレイヤーは、チームにも観戦にも属していません。この状態の ID がないセットは空文字列で表すことになり、実行される比較によって何にも一致しないか、すべてに一致してしまいます。
+
+フリーフォーオールは「チームなし」ではなく、フレンドリーファイアを有効にした 1 つのチームです。チームなしとして設計すると、利用側すべてがチームの有無で分岐することになります。
+
+<Callout type="warning" title="`are_enemies` を書くのはここ一か所だけ">
+gs-combat、gs-chat、gs-spectate がすべてこれを問い合わせます。自然に書くと（「相手のチームは自分のチームではないか」）、**観戦者が全員の敵**になってしまいます。
+</Callout>
+
+## オートバランスは決定論的で説明可能
+
+移動させられるのは、サーバーの計算のために罰を受けるのと同じです。そのため `GSTeamBalance` の関数はすべて静的で、名簿ではなく人数を受け取ります。
+
+```gdscript
+GSTeamBalance.moves_to_balance({&"blue": 6, &"red": 2}, order, 1)
+# [ {from: blue, to: red}, {from: blue, to: red}, {from: blue, to: red} ]
+
+GSTeamBalance.explain(&"blue", &"red", "ada", 6)
+# "ada moved from blue to red: the sides were 6 apart"
+```
+
+辞書から計算した判断は、表示し、記録し、再生し、議論できます。誰を移動するかはポリシーの選択（`newest`、`lowest_score`、`random`、`oldest`）で、デフォルトは `newest` です。直近に参加した人ほど、今の陣営への思い入れが小さいからです。サーバーが指示しない限り、生存中の人は移動しません。
+
+## gs-match と競合せず、それを動かす
+
+```gdscript
+teams.bind_match(match_node.teams)
+```
+
+ダックタイピングです。オブジェクトに `assign(key, index)` があれば呼び、なければ何もしません。**向きが重要です**。権威はこちらにあり、試合は通知される側です。後から接続すると、割り当て済みの全員が送られるため、黙って中途半端な設定になることはありません。
+
+## 観戦の部分
+
+`GSTeamSpectate` は名前付きの陣営を [gs-spectate](/learn/godot/addons/gs-spectate) の番号付き陣営につなぎ、ラウンドとチームにおける観戦ポリシーを保持します。
+
+| | |
+| --- | --- |
+| `spectators_see_everybody` | オン。自ら観戦に移った人は、このラウンドには戻りません。 |
+| `dead_see_enemies` | オフ。死亡したプレイヤーが位置を教えるのは、対戦マルチプレイの最も古い問題です。 |
+| `open_after_round` | オン。ラウンドは決着しており、漏れて困る情報はもうありません。 |
+| `fall_back_when_team_gone` | オン。向ける先のないカメラは、ゲームが固まったように見えます。 |
+
+インデックスは*プレイする*陣営を 0 から数えるため、観戦陣営と未割り当ての待機場所はどちらも 0 になり、強制カメラのルールはどちらのアドオンも相手を知らなくても機能します。ここでの 1 ずれはクラッシュしません。誰が誰を観戦できるかが逆になります。
+
+gs-spectate 自身の `force_camera` が先に適用され、こちらから緩めることはできません。上に重ねたアドオンは運営者の設定を覆しません。`join_spectators` はプレイヤーを移動し、**さらに**観戦を開始させます。黒い画面を見つめる観戦者は、クラッシュと区別がつかないからです。
+
+## このラウンドで誰が役割を担うか
+
+`GSTeamRotation.pick(keys, want, mode, history, seed_value, wishes, may_repeat, rest_first)` は役割（ハンター、アクティベーター、ドライバー）を担う人を選び、誰がなぜ選ばれたかを返します。そのためコンソールは「なぜまた自分がハンターなのか」に答えられます。純粋で静的な関数です。`RANDOM` はシード付きの抽選で前ラウンドの担当者を飛ばし、`QUEUE` はプレイしたラウンドの中で全員に均等な割合を与え、`SWAP` は担当していなかった人に役割を渡します。希望はどのモードでも最優先です。役割を希望したプレイヤーは誰よりも先になり、外れることを希望したプレイヤーは、そうしないと人数が足りない場合にのみ選ばれます。
+
+`rest_first` は `RANDOM` でこれを変えます。前ラウンドの担当者は希望よりも先に休み、人数が足りない場合にのみ戻ります。トラップコースではこれが必要です。毎ラウンド立候補するアクティベーターがいると、ほかの誰もボタンを押せなくなるからです。抽選はキーのハッシュではなく gs-core の `GSRandomStream`（キーの名前を持つ子ストリーム）から行うため、同じシードはエンジンのバージョンが違っても同じ陣営になります。
+
+<Related>
+- [gs-match](/learn/godot/addons/gs-match): これが動かす試合単位の陣営
+- [gs-spectate](/learn/godot/addons/gs-spectate): カメラ
+- [gs-player](/learn/godot/addons/gs-player) · [gs-player-class](/learn/godot/addons/gs-player-class)
+- [gs-chat](/learn/godot/addons/gs-chat): チームチャンネルの受信者ルール
+</Related>

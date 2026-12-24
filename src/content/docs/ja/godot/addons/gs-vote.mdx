@@ -1,0 +1,155 @@
+---
+title: gs-vote
+description: "次に何をプレイするかを投票で決める、設定可能な 1 つのエンジン。ゲーム、マップ、モードに対応し、rock the vote、ノミネート、選択肢ごとの時間制限、4 種類の集計方式、5 種類の同点処理、定足数、クールダウンを備えます。"
+navTitle: gs-vote
+badge: updated
+order: 220
+keywords:
+  - "vote"
+  - "rtv"
+  - "rock the vote"
+  - "nominate"
+  - "mapchooser"
+  - "timeleft"
+  - "nextmap"
+  - "instant runoff"
+  - "quorum"
+  - "tie break"
+source:
+  - dev02:godot/gs-vote/README.md
+  - dev02:godot/gs-vote/CLAUDE.md
+  - dev02:godot/gs-vote/docs/parity.md
+  - dev02:godot/gs-vote/docs/design.md
+  - dev02:godot/gs-vote/docs/history.md
+---
+
+2005 年以来このジャンルのどのサーバーも持ってきた形（`rtv`、`nominate`、`mapchooser`、`timeleft`、`extend`）を作り直し、違う動きを望むコミュニティが**フォークせず数値を 1 つ変えるだけ**で済むようにしました。
+
+`gs-core` が必要です。`gs-server` と `gs-map` は任意で、インポートされることはありません。
+
+```gdscript
+var votes := GSVoteDirector.new()
+votes.rules = GSVoteRules.new()
+votes.source = GSVoteGameSource.of(server.games)   # or a map catalogue, or your own
+votes.player_count_fn = func() -> int: return players.size()
+add_child(votes)
+
+votes.begin(&"lobby")        # what is running now
+votes.advance(delta)         # once per tick
+```
+
+組み込みはこれで全部です。残りはすべて設定です。
+
+## 唯一の接続点
+
+**投票の対象は ID であり、ID が何を意味するかは `GSVoteSource` が答えます。** 1 つのエンジンが [`gs-server`](/learn/godot/addons/gs-server) のゲームと [`gs-map`](/learn/godot/addons/gs-map) のカタログを、どちらも名指しせずに動かせる理由はこれだけです。
+
+```gdscript
+GSVoteGameSource.of(server.games)          # gs-server's games
+GSVoteMapSource.of(catalogue, session)     # gs-map's maps
+GSVoteListSource.of(my_choices)            # anything else, with a Callable
+```
+
+どちらの連携もダックタイピングなので、このアドオンはどちらも知らないプロジェクトにもインストールできます。選択肢ごとの設定はその対象自身のメタデータに置くため、ゲームの時間制限はゲームの隣に書きます。
+
+```yaml
+# content/arena/game.yml
+metadata:
+  vote:
+    time_limit_sec: 2400
+    weight: 2.0
+```
+
+何も変更できないソースも正当です。ディレクターは投票全体を実行し、ホストが対応できるよう `change_due` を発行します。これはサーバーの投票用紙を映すクライアントがまさに行うことです。
+
+## できること
+
+| | |
+| --- | --- |
+| **Rock the vote** | プレイヤーの一定割合、最小人数、各マップ開始時の遅延、プレイヤーごとに冪等、投票した人が切断すると票は取り下げられます。 |
+| **ノミネート** | プレイヤーごとの上限、合計上限、賛同、管理者の特例、そして組織化した 3 人がすべてのマップを決めないようにする投票用紙の予約枠。 |
+| **時間制限** | 秒、ラウンド、またはその両方を**選択肢ごと**に指定できるので、40 分のサーフマップと 10 分の bhop マップを 1 つの数値に押し込まずに済みます。`duration_sec` の既定値は 45 分で、`0` は 24 時間無制限です。rock the vote が有効なら、何かを変えられるのは rock the vote だけになります。 |
+| **投票用紙** | 最大 N 個の選択肢を 5 通りの方法で埋め、「延長」と「どれでもない」はサーバーが有効・無効を選べます。変更が時間どおりに行われるよう、マップ終了の*前*に設定可能な先行時間をとって開きます。 |
+| **集計** | 相対多数、承認投票、即時決選投票、過半数決選投票。定足数、重み付き投票、5 種類の同点処理（うち 4 つは観戦しているプレイヤーが予測できます）。 |
+| **クールダウン** | プレイ回数か実時間の分で、選択肢ごとに指定します。短いローテーションで長いクールダウンがすべてを除外しないよう、候補数に合わせて上限をかけます。 |
+| **適用** | 即時、ラウンド終了時、または時計が切れたとき。結果を読めるように遅延を入れます。 |
+| **コマンド** | `nominate`、`rtv`、`votefor`、`timeleft`、`nextmap`、`revote`、`extend`、`endvote` をコンソールとチャットで使え、管理用に `setnextmap`、`nominate_addmap`、`forcertv`、`votereload` があります。名前はすべて変更可能です。`GSVoteCommands.resolve_fn` は、ID に接頭辞が付くゲーム向けに、プレイヤーの入力を選択肢 ID に変換します。 |
+
+## コミュニティのマップ選択プラグインとの対応
+
+このジャンルのサーバーは 15 年間同じプラグインを使ってきました。マップ終了時の選択、rock the vote、ノミネート、そして最初のものに重ねるサウンド層です。**それらが公開するものはすべて、2 つ目のプラグインではなく `GSVoteRules` の設定としてここにあります。** アドオンの `docs/parity.md` は古い cvar、コマンド、問い合わせ、イベントを 1 行ずつ対応先と並べているので、古い cvar を知るサーバー管理者は新しい設定を見つけられ、抜けはそう明記された行になります。古い名前は検索の手がかりにすぎず、何も読みません。
+
+それによって加わったものの概要です。
+
+- **`end_vote` というスイッチ。** オフでも制限はマップとローテーションを終了させ、次に何をするかは管理者の `setnextmap` か rock the vote が決めます。
+- **投票用紙を開く方法の追加**：`vote_lead_fraction` と、ホストが `note_score` で供給するスコア制限（`score_limit`、`vote_lead_score`、`extend_score`、`trigger: score_limit`）。キル数、チームの勝利数、ポイントなど、ゲームが数えるものは何でも使えます。
+- 投票用紙と決選投票の前の**カウントダウン付き警告**（`vote_warning_sec`、`runoff_warning_sec`）。`countdown_started` と 1 秒ごとの `countdown_tick` があります。
+- **投票用紙の形**：`on_no_votes`（維持、ランダム、ローテーション）、`early_vote_keep`（rock the vote の投票用紙の「変更しない」。時計を再スタートせず再開します）、`include_abstain`、`pseudo_options_first`、`shuffle_ballot`、そして非公式の選択肢の表示。
+- **rock the vote とノミネートのルール**：`rtv_interval_sec`、`rtv_apply`、`rtv_after_decided`、`nominations_forget_leavers`、そしてノミネート削除のたびに理由。
+- 開始、終了、警告、毎秒の**キュー ID としてのサウンド**をシグナルで発行するので、gs-audio への依存はありません。
+
+意図的に**異なる**行もあり、移行前に読むべきはそれらです。`max_extends: 0` は*無制限*を意味しますが、古い `0` は「延長なし」でした。延長をなくすのは `include_extend: false` です。ノミネートへの賛同は `fill: most_nominated` に必要なため、既定で有効です。メニュー、ヒントボックス、翻訳はここには**まったく**ありません。gs-vote は何も描画せず、HUD に必要なものはシグナルが運びます。
+
+<Callout type="warning" title="管理者向け投票コマンドは以前 root 専用だった">
+`GSVoteCommands.admin_permission` は `"changelevel"` でした。これはコマンド名であって誰かが持つフラグではないため、管理者向け投票コマンドはすべて暗黙に root を必要としていました。現在は gs-server の `changemap` フラグです。root を配って回避していたサーバーは、それを取り下げられます。
+</Callout>
+
+**どの設定レイヤーも実行中の投票用紙に届きます。** ルールはゲームのコード上の既定値 < 実行中のゲームのメタデータ < ファイル < `GS_VOTE_*` < `--vote-*`（`GSVoteRules.layer_over_defaults`）の順に重なり、結果が検証に通らなければ全体が拒否されます。セルフテストは各レイヤーで設定を与え、解析された値だけでなく*投票用紙*を検証します。解析されても投票に届かない設定こそ、サーバー管理者が実際に目にする不具合だからです。
+
+## 時間切れのとき
+
+マップの時計、ラウンド制限、1 ラウンドの長さは 3 つの別々の設定で、最後のものはゲーム自身のルール（gs-match のもの）であり、このアドオンは関知しません。マップの時計が切れると、`time_up` が進行中のラウンドの扱いを決めます。`change_now`（既定）か、ホストの次の `note_round_end` まで（最長 `finish_round_max_sec`）変更を保留する `finish_round` です。待つのは `GSVoteDirector.round_based` を設定したホスト、つまりすべてのラウンド終了を報告するホストだけです。デスマッチには終わらせるラウンドがなく、そうでなければ上限いっぱいまで待つことになるためです。また待つのは時間かスコアの制限だけで、rock the vote や管理者のコマンドは誰かが今すぐと言っているものだからです。
+
+## 投票 BAN
+
+`GSVoteBans` は 1 人のプレイヤーについての賛否であり、投票用紙ではありません。独自の時計、独自の有権者（対象以外の全員）、そして `ban_fn`（gs-server では `GSBanManager`）を通じてゲームが実行する結果を持ちます。設定は `GSVoteBanRules` で、それぞれ 1 つの `sv_voteban*` cvar です。判定のたびに読むので、コンソールでの変更は次の投票に反映されます。`sv_voteban`（サーバーのスイッチ。ゲーム自身のものも止めます）、`sv_voteban_start_roles` と `sv_voteban_immune_roles`（ロールのカンマ区切り。`*` は全員）、`sv_voteban_minutes`（0 は永久）、`sv_voteban_threshold`、`sv_voteban_cooldown`、`sv_voteban_seconds`、`sv_voteban_min_voters` です。
+
+ゲームは `start(GSVoteBans.GAME, target, reason)` で開始し、理由は BAN に渡ります。ゲームが開始者の場合に省かれるのは開始ロールと開始者のクールダウンだけなので、自動トリガーが免除ロールを BAN することはできません。賛成が十分になった時点で可決し、必要な賛成数に届かなくなるか時計が切れると否決されます。無回答は反対です。コマンドは `voteban <player> [reason]`、`voteban_yes`、`voteban_no` です。
+
+## クライアントが描画できる投票用紙
+
+`GSVoteBallotView.state_of(director, people_fn)` は画面が描くとおりの投票用紙です。入力した番号が指す順の選択肢（選択肢 `i` はどの画面でも `!votefor i+1`）、得票数、各投票者のアバターを選択の上に置けるように誰が何を選んだか、そして選び方（`ballot_input`：番号、ポインター、またはその両方。投票用紙が押せと言う内容はすべての画面で同時に正しくなければならないため、ルールとして持ちます）を含みます。`ballot_show_voters: false` は秘密投票向けに名前なしで数だけを送ります。`GSVoteBallotFeed` は変化があったときだけ `send_fn` でその状態を送り、去った投票者はシグナルなしで取り下げられるため、シグナル駆動ではなく**ポーリング**で動きます。ここにはやはり通信形式も UI もありません。辞書はホストが持つ手段で運ばれ、[gs-ui](/learn/godot/addons/gs-ui) の `GSBallotPanel` が描画します。
+
+## ゲームとの接続点
+
+<Params>
+  <Param name="GSVoteSource のサブクラス">
+    `source_name`、`choices`、`current_id`、`supports_apply`、`apply`。または `GSVoteListSource` を使い `Callable` を渡します。
+  </Param>
+  <Param name="GSVoteRules">
+    すべての方針決定を 1 つの `GSConfig` にまとめ、`defaults < file < GS_VOTE_* < --vote-*` の順に重ねます。列挙型の設定は名前で書きます（`method: instant_runoff`）。どれか 1 つでも何にも読まれなければセルフテストは失敗します。
+
+    **`trigger: round_end` はラウンド終了を待ちます。** 先行時間に達した時間制限やスコア制限は、ホストの次の `note_round_end` まで保留されます（`is_waiting_for_round_end`）。ラウンド制限と rock the vote は待ちません。
+
+    **`drop_unfed()`** はホストが供給できないものを取り除きます。ラウンドのトリガーには `note_round_end`、スコアには `note_score` が必要です。どちらも呼ばないゲームに `trigger: round_end` を渡すと、検証は通り、そのまま永遠に待ちます。`drop_unfed(feeds_rounds, feeds_score)` は時間制限にフォールバックし、何も報告されない制限を 0 にし、ラウンド終了時の適用を即時に変え、ホストがログに残せるよう取り除いたものを返します。
+  </Param>
+  <Param name="GSVoteClockView">
+    時計を動かして*いない*側から見た残り時間で、クライアントの HUD が描くものです。サーバーでは `state_of(director)`、クライアントでは `adopt` と `formatted_at` を使います。以前のゲームは自分のマップセッションから残り時間を描いていましたが、クライアントではそれを何も延長しないため、「extend」が可決されても HUD は古い終了時刻へカウントダウンし続けました。`is_stale` は、延長、新しいマップ、停止した時計でクライアントの数値が誤りになったことをサーバーに伝えます。サーバーはシミュレーション時間、クライアントは実時間で数えるため、動いている時計は一致していても 30 秒ごとに再送されます。通信形式はなく、辞書はゲームがエンコードします。
+  </Param>
+  <Param name="GSVoteDirector の Callable">
+    `player_count_fn`、`is_admin_fn`、`is_spectator_fn`、`voters_fn`、`weight_fn`、`announce_fn`。誰をプレイヤー、管理者、観戦者と数えるか、1 人の票の重み、結果を部屋に届ける方法を定めます。
+  </Param>
+  <Param name="GSVoteCommands.prefix / names">
+    コマンドの名前です。`voter_fn` は発言者を投票者 ID に対応付けます。
+  </Param>
+  <Param name="GSVoteDirector.begin_on_apply">
+    ディレクターが自分で行った変更を知らせるか、ホスト自身の `game_loaded` シグナルに任せるかを指定します。**両方が発火するとすべてのクールダウンが半分になります。** 1 回のプレイが履歴に 2 件入るので、「直近 5 回にプレイ済み」のクールダウンは密かに 2 か 3 のクールダウンになります。
+  </Param>
+  <Param name="シグナル">
+    `vote_due`、`vote_opened`、`vote_cast`、`tally_updated`、`vote_closed`、`change_due`、`changed`、`nominated`、`rocked`、`extended`、`warning`、`expired`、`round_ended`。
+  </Param>
+</Params>
+
+<Callout type="warning" title="開けなかった投票が、二度と提示されない最後の投票になった">
+時計は一度発火するとラッチします。そうしないと、切れた制限が毎ティック投票用紙を開いてしまうからです。そのため、クールダウン中や人数不足で届いた `vote_due` は、警告 1 つで捨てられていました。ごくありふれた流れでそこに至ります。定足数不足で投票が失敗し、30 秒後に誰かが rock the vote し、**サーバーは二度と何も変更しません。**
+</Callout>
+
+<Callout type="warning" title="文書化された 2 つの方針が 1 つの挙動になることがある">
+`extend_needs_majority` は有効だと同点から「延長」を消します。無効の場合は通常の同点処理が走り、疑似選択肢はすべて投票用紙の順で最後に並ぶため、`BALLOT_ORDER` も同点を新しいほうに渡していました。2 つの設定で結果は 1 つです。これは設定の**両方の位置**をテストしないと分からず、よくある機械的な検出（ちょうど 1 回だけ現れる名前）も反応しません。名前は 2 回現れ、片方の分岐は何もしないからです。
+</Callout>
+
+<Related>
+- [`gs-map`](/learn/godot/addons/gs-map)
+- [`gs-server`](/learn/godot/addons/gs-server)
+- [TMC のサーバーツール](/learn/godot/tooling#tmc-のサーバーツール)
+</Related>

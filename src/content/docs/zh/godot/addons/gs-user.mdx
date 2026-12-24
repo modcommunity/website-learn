@@ -1,0 +1,98 @@
+---
+title: gs-user
+description: "跨服务器跟随同一个人的玩家资料，但服务器无法据此推断出是同一个人：按范围生成的假名 ID、显示名称校验以及可替换的存储。"
+navTitle: gs-user
+order: 100
+keywords:
+  - "profile"
+  - "display name"
+  - "username"
+  - "pseudonymous"
+  - "HMAC"
+  - "scoped id"
+  - "privacy"
+  - "correlation"
+source:
+  - dev02:godot/gs-user/README.md
+  - dev02:godot/gs-user/CLAUDE.md
+  - dev02:godot/gs-user/docs/design.md
+---
+
+显示名称、头像引用、偏好设置。加入时解析一次并缓存，热路径上绝不再次读取。
+
+依赖 `gs-core`。
+
+```gdscript
+var manager := GSUserManager.new()
+manager.server_id = "eu-west-1"
+add_child(manager)
+
+# identity is anything with uid, display_name and is_guest.
+var resolved := await manager.resolve(identity)
+```
+
+它不导入任何东西，也不是自动加载项。`GSUserManager` 把自己注册为 `gs_user_manager`，`gs-server` 和 `gs-user-avatar` 就是这样找到它的。
+
+## 身份问题及其解决办法
+
+资料最自然的键是账号 ID。把它交给每一个社区运营的服务器，任意两个运营者就能比对日志，还原出某个人去过哪里。不需要任何人心怀恶意，这是标识符本身的性质。
+
+所以服务器永远看不到账号 ID。它看到的是一个**范围 ID**：
+
+```
+scoped_id = base64url(HMAC-SHA256(key, scope + U+001F + account_id))[:22]
+```
+
+对该服务器上的该玩家保持稳定，因此封禁和资料可以正常工作。在其他每个范围上都不同，因此运营者无法关联。不可逆，因为密钥从不离开签发身份的一方。
+
+*希望*在一组服务器上被认出的玩家，可以选择加入共享范围。没有签发方的独立服务器会在首次运行时生成自己的密钥，免费获得同样的隔离。
+
+**当网站已经签发过一个时，它就是这个键。** 用服务器自己的密钥派生出的键是个很好的假名，但网站永远无法解析它，因此网站的头像、资料和统计路由都不认识这个玩家。[gs-auth](/learn/godot/addons/gs-auth) 的范围化自省在身份的 `scoped_key` 声明中携带网站按服务器签发的键，`key_for` 按后端的键格式校验后原样使用；只有没有它的身份才会得到本地派生的键。
+
+<Callout type="warning" title="三个性质，缺任何一个都只是做样子">
+密钥从不离开签发方。派生用的是**带密钥的 MAC**，不是哈希：对数字 ID 做无密钥哈希，几秒钟就能通过枚举反推出来。而且选择加入共享范围是**按范围**的，不是全局的：“在这个社区的服务器上认出我”绝不能等于“在任何地方认出我”。
+</Callout>
+
+## 显示名称
+
+显示名称是平台接受的最具敌意的字符串：它展示给所有其他玩家，又由它所代表的人自己选择。`GSUserName` 会去除双向文本覆盖符、零宽字符、堆叠的组合标记和控制字符，合并空白，并拒绝为空、过长或全由标点组成的名称。
+
+它不判断一个名称是否*冒犯他人*。那是策略问题，每个社区的答案都不同。
+
+默认情况下，已认证的玩家不能给自己改名：名称来自账号，能覆盖它的玩家就能冒充别人。访客没有账号名称，所以可以自己选一个。
+
+## 游戏在哪里接入
+
+<Params>
+  <Param name="GSUserStore 子类">
+    `_fetch`、`_store`、`_remove`、`_open`、`_close`、`_writable`、`_store_name`。自带 `Memory`、`Local`（JSON 文件）和 `Backbone`（HTTP）。
+
+    **不存在不算错误。** 首次游玩的玩家是常见情况，如果存储对他们报失败，每个新玩家都会变成一张支持工单。失败表示存储无法*给出回答*，管理器对此另行处理。
+
+    `Backbone` 已在使用：[gs-platform](/learn/godot/addons/gs-platform) 的 `GSPlatformIdentity` 用服务器的集成凭据构建它，并且只路由网站签发给该服务器的键（`scoped_key` 声明）。对本地派生的键，后端会返回 404，因此它留在本地存储中。`GSUserStore.open()` 一次只执行一个尝试，第二个调用者会等待其结果，所以管理器的 `_ready` 和宿主的 `setup()` 都可以打开它。
+  </Param>
+  <Param name="GSUserManager.name_filter" type="Callable">
+    在结构清理之上，决定什么可以作为名称的策略钩子。
+  </Param>
+  <Param name="GSUserScope">
+    上述派生，外加校验和密钥持久化。把它指向你自己签发方的密钥。
+  </Param>
+  <Param name="GSUserConfig">
+    分层：导出的默认值 < JSON < `GS_USER_*` < `--user-*`。包含 `resolve_timeout_sec`：否则一个永不应答的存储会让玩家永远停在资料阶段。
+  </Param>
+  <Param name="信号">
+    `profile_resolved`、`profile_saved`、`name_changed`、`resolve_degraded`。
+  </Param>
+</Params>
+
+## 两条用教训换来的存储规则
+
+**加载可以慢，加入路径上的查找不可以。** 解析过的资料在玩家离开后仍保留在缓存中，这样切换地图时不会同时为所有人重新读取。
+
+**读取失败绝不会毁掉资料。** 如果存储无法应答，玩家会得到一个*仅限本次会话*的资料，以 `created_at == 0` 标记，`save()` 拒绝持久化它。写入一个新的资料会在断开连接时覆盖真实资料，把一次网络抖动变成*离开时*而不是进入时的数据丢失。
+
+<Related>
+- [`gs-platform`](/learn/godot/addons/gs-platform)：派生范围键的地方
+- [`gs-user-avatar`](/learn/godot/addons/gs-user-avatar)
+- [网站上的账号设置](/learn/account/profile)
+</Related>

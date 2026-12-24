@@ -1,0 +1,281 @@
+---
+title: 集成 API
+description: 游戏服务器插件或游戏模组如何向我们上报状态：它能做什么、刻意不能做什么，以及如何进行身份验证。
+order: 50
+source:
+  - docs/api/integration-api.md
+---
+
+集成 API 供**游戏服务器插件或游戏模组**向我们上报状态：谁在组队中、正在运行什么地图、每个人得了多少分，以及游戏聊天里说了什么。
+
+它刻意不同于[公开内容 API](/learn/api/content)。后者让*人*用脚本完成在浏览器里能做的事。本 API 让一个*程序*（运行在所有者未必独自掌控的机器上）上报关于**某一个特定内容条目**的事实，仅此而已。
+
+**基础 URL：** `https://api.moddingcommunity.com/api/integration/v1`。全部使用 JSON。根域名地址会代理到同一服务并继续可用，参见 [API 索引](/learn/api#api-位于独立的源上)。
+
+在 **Dashboard → Integrations** 中管理你的凭据。
+
+![包含 Name、Acts for、Item、Authentication 和 Permissions 的 New integration 表单](/learn/img/api/integrations.webp)
+
+| 字段 | 应填写内容 |
+| --- | --- |
+| **Name** | 给自己看的标签，例如它运行所在的服务器 |
+| **Acts for** | 条目类型：应用、服务器、模组、资源、文章、社区、合集、群组或服务器地图 |
+| **Item** | 按名称搜索。只能选择你拥有或拥有完全访问权限的条目 |
+| **Authentication** | **Bearer token** 或 **Signed assertion (Ed25519)** |
+| **Permissions** | 它持有的 [scope](#scopes)。只授予它需要的 |
+
+<Cards>
+  <Card title="组队" href="/learn/api/integration/parties">
+    状态、会话、比赛、创建与结束，以及读取队伍成员名单。
+  </Card>
+  <Card title="服务器" href="/learn/servers/reporting">
+    上报自己的统计数据和玩家列表。这两项位于 `/v1` 之外，原因值得了解。
+  </Card>
+  <Card title="聊天" href="/learn/api/integration/chat">
+    将游戏内聊天转发到网站，并把网站聊天回传到游戏中。
+  </Card>
+  <Card title="排行榜" href="/learn/api/integration/leaderboards">
+    声明游戏自己的榜单、提交条目，并为客户端内的 HUD 读取其中一页。
+  </Card>
+  <Card title="统计数据" href="/learn/api/integration/stats">
+    游戏保存的每位玩家数值（计数器、仪表值和最佳纪录），以及新读数如何与已存值合并。
+  </Card>
+  <Card title="技能评分" href="/learn/api/integration/ratings">
+    声明游戏的队列、提交已结束的比赛，并为匹配系统读取评分。
+  </Card>
+  <Card title="成就" href="/learn/api/integration/achievements">
+    游戏自己的成就目录、玩家获得的解锁记录，以及读取某位玩家的数据。
+  </Card>
+  <Card title="头像形象" href="/learn/api/integration/avatars">
+    通过玩家的受限密钥读取和发布其头像形象，让它跟随玩家进入你的服务器。
+  </Card>
+  <Card title="玩家档案" href="/learn/api/integration/profiles">
+    按 scope 划分的玩家游戏档案，以及计分板读取的公开部分。
+  </Card>
+  <Card title="云存档" href="/learn/api/integration/saves">
+    玩家在你应用中的存档数据，由游戏服务器读写。
+  </Card>
+  <Card title="封禁与禁言" href="/learn/api/integration/moderation">
+    游戏的封禁与禁言，由其所有服务器共享，并包含当前生效的全站处罚。
+  </Card>
+  <Card title="商店" href="/learn/api/integration/store">
+    在售内容和玩家拥有的内容，经过签名，服务器可以校验。
+  </Card>
+  <Card title="应用积分" href="/learn/api/integration/points">
+    来自游戏服务器的签名事件，可获得该游戏自己的货币。
+  </Card>
+  <Card title="服务器注册" href="/learn/api/integration/enrolment">
+    服务器首次启动时如何获取令牌。
+  </Card>
+</Cards>
+
+## 为什么需要它
+
+组队系统有三个集成级别，它们决定了我们能相信多少：
+
+| 级别 | 含义 |
+| --- | --- |
+| `NATIVE` | 完全内置。可通过应用的网页加载器在浏览器中游玩，状态是权威的 |
+| `THIRD_PARTY_SUPPORTED` | 没有原生集成，但模组通过**本 API** 上报，因此成员名单和分数是权威的 |
+| `THIRD_PARTY` | 没有任何集成。我们通过将显示名称与查询服务器的玩家列表比对来推断谁在游戏中 |
+
+**使用本 API 就能让游戏从第三行升到第二行。** 网站在展示 `THIRD_PARTY` 队伍成员名单的每个地方都会标注为推测；受支持的队伍则作为事实展示。参见[技术级别](/learn/parties/tech-levels)。
+
+## 身份验证
+
+```
+Authorization: Bearer tmci_xxxxxxxxxxxxxxxxxxxxxxxx
+```
+
+对于无法设置 `Authorization` 的 HTTP 客户端，也接受单独的 `X-TMC-Integration: <token>` 请求头。
+
+集成令牌以 `tmci_` 为前缀，刻意与内容 API 的 `tmc_` 使用**不同的命名空间**，使凭据永远不会被提交到错误的接口。
+
+更强的方案是[签名的 Ed25519 断言](/learn/api/authentication#签名断言ed25519)，这里同样可用。
+
+令牌用哪个请求头发送并不重要，走哪条路径由令牌的形态决定：`tmci_` 后接 64 个十六进制字符是 bearer 密钥，由 gs 分隔的三段是签名断言，其他任何形式都会在访问数据库之前被拒绝。
+
+请求体是最大 512 KB 的 JSON。没有请求体的路由（所有 `GET`）从查询字符串读取输入，其中只有 `ts`、`offset` 和 `limit` 会转换为数字。
+
+### 拒绝
+
+任何身份验证失败，无论原因如何，都返回相同的响应体 `{ "error": "Unauthorized." }`，原因会记录在所有者的请求日志中：
+
+| 状态 | 原因 |
+| --- | --- |
+| `401` | 没有令牌、格式错误、未知令牌，或签名无法通过验证 |
+| `403` | 凭据已撤销或未激活、已过期、从允许列表之外的地址调用，或缺少路由所需的 scope（路由的**所有** scope 都必需） |
+| `429` | 超出了每个凭据或每个地址的请求配额；响应体仍为 `Unauthorized.` |
+| `400` | `ts` 与我们的时钟相差超过五分钟，或者 nonce 或 `jti` 已出现过 |
+
+未通过校验的载荷是唯一例外：返回 `400` 和 `{ "error": "Invalid payload.", "detail": "…" }`。内部故障返回 `500` 和 `{ "error": "Internal error." }`，没有其他内容。任何响应都不可缓存。
+
+## Scopes
+
+每个集成都绑定到**恰好一个内容条目**（实际上是应用或服务器）以及一组 scope：
+
+| Scope | 授予权限 |
+| --- | --- |
+| `PARTY_READ` | 读取队伍、其成员名单和回合 |
+| `PARTY_WRITE` | 创建和结束队伍 |
+| `PARTY_STATE` | 上报当前地图、模式和玩家名单 |
+| `PARTY_SESSION` | 上报精确的加入和离开时间 |
+| `PARTY_STATS` | 上报每位玩家和每个回合的分数 |
+| `CHAT_READ` | 读取队伍或服务器聊天 |
+| `CHAT_WRITE` | 将游戏内聊天转发到网站 |
+| `USER_LOOKUP` | 将游戏内名称对应到成员，**仅限自己的队伍内** |
+| `ITEM_READ` | 读取条目自身的公开元数据 |
+| `SERVER_STATS` | 上报服务器自身的实时统计 |
+| `SERVER_USERS` | 上报服务器当前的玩家列表 |
+| `LEADERBOARD_READ` | 读取条目自身的排行榜 |
+| `LEADERBOARD_WRITE` | 声明排行榜并提交条目 |
+| `STATS_READ` | 读取条目自身的每位玩家统计数据 |
+| `STATS_WRITE` | 声明统计项并提交读数 |
+| `AVATAR_READ` | 通过授予此凭据的受限密钥读取玩家的头像形象 |
+| `AVATAR_WRITE` | 代表玩家发布或清除其头像形象 |
+| `RATING_READ` | 读取玩家在条目自身队列中的技能评分 |
+| `RATING_WRITE` | 声明队列并提交已结束的比赛用于评分 |
+| `ACHIEVEMENTS_READ` | 读取玩家在条目自身目录中的解锁记录 |
+| `ACHIEVEMENTS_WRITE` | 声明目录并提交解锁记录 |
+| `PROFILE_READ` | 通过授予此凭据的受限密钥读取玩家的游戏档案 |
+| `PROFILE_WRITE` | 写入该档案 |
+| `SAVES_READ` | 通过授予此凭据的受限密钥读取玩家在此应用中的云存档 |
+| `SAVES_WRITE` | 写入和删除这些存档 |
+| `STORE_READ` | 读取商店物品、玩家的权益和变更流 |
+| `POINTS_WRITE` | 从专用服务器提交签名的应用积分事件 |
+| `MODERATION_READ` | 读取游戏和服务器的封禁与禁言，以及针对其持有密钥的玩家的生效全站处罚 |
+| `MODERATION_WRITE` | 发布和解除条目自身的封禁与禁言 |
+| `MAP_DATA_READ` | 读取游戏的地图数据包 |
+| `MAP_DATA_WRITE` | 发布地图数据包 |
+| `LISTING_WRITE` | 使用游戏凭据导入游戏的条目信息 |
+
+服务器范围的凭据只能操作**该服务器上的**队伍。应用范围的凭据只能操作**该应用的**队伍。其他情况（例如模组范围的凭据试图上报队伍状态）一律拒绝。
+
+scope 可以叠加，并刻意划分得很细：地图轮换上报器只需要 `PARTY_STATE`，不应能读取成员名单或在聊天中发言。
+
+**每一对读与写都是分开的**，理由总是相同：展示前十名的 HUD 绝不能有提交权限，只提交数据的上报器也不应能列举出所有得过分的玩家。
+
+<Callout type="info" title="SERVER_USERS 刻意与 SERVER_STATS 分开">
+玩家列表是第三方的个人数据。上报玩家*数量*的插件不应顺带能够列出他们的名字。
+</Callout>
+
+## 两条硬性规则
+
+写代码之前请先阅读，这两点最可能出乎你的意料。
+
+### 1. 你无法让某人成为队伍成员
+
+上报方发送它所知道的信息：显示名称，以及（如果有）平台 ID。我们将其与**已经自行在网站上加入该队伍**的成员进行匹配。无法匹配的玩家会成为计分板上未关联的条目，绝不会成为成员。
+
+如果游戏服务器可以断言“玩家 X 是用户 Y”，它就能把任意账号塞进任意队伍并记给它游戏时长。
+
+匹配按可靠程度从高到低进行：
+
+1. **Steam ID**，通过玩家自己在队伍服务器上的记录解析。这是唯一作为标识符而非标签的线索。
+2. 此前成功匹配时**记住的游戏内名称**。
+3. **网站的显示名称或用户名**，不区分大小写。
+
+匹配到多个成员的名称不会分配给**任何人**。在两个候选人之间猜测会把一人的分数记到另一人名下，错误的答案比没有答案更糟。
+
+### 2. 状态是绝对值，不是增量
+
+每个 tick 发送**完整的**玩家名单。我们进行对账：报告中的玩家标记为在场，缺席的标记为不在场。
+
+增量协议要求你保证每次加入和离开都能送达，而丢失一个数据包就会让某人永远“留在”队伍里。
+
+*在队伍中*（我们网站上的大厅）与*已连接到游戏*是两回事，本 API 上报的始终只是后者。状态报告中缺席的玩家会标记为不在游戏中，但**不会**从队伍中移除。
+
+## `GET /me`
+
+<Endpoint method="GET" path="/api/integration/v1/me" auth="Integration">
+身份和能力检查。**无需任何 scope**，因此是接入插件时合适的第一个调用。
+</Endpoint>
+
+```json
+{
+  "ok": true,
+  "integrationId": "12",
+  "ownerId": "clx…",
+  "scopes": ["PARTY_READ", "PARTY_STATE"],
+  "target": { "kind": "server", "id": 4821 },
+  "rateLimit": 600,
+  "serverTime": 1753822800
+}
+```
+
+`serverTime` 用于让你在开始发送时间戳**之前**，将自己的时钟与我们的进行核对。
+
+## 其他路由
+
+路径位于上述基础 URL 之下。
+
+### 设置
+
+`GET /settings` 需要有效凭据，无需 scope。它返回 `appId` 以及每个部分的公开设置及其版本。它会发送 `ETag`；将其作为 `If-None-Match` 发回即可得到 `304`。
+
+### 玩家登录检查
+
+带 `{ "access_token" }`（8 到 512 个字符）的 `POST /player/introspect` 需要 `USER_LOOKUP`。它接受加入令牌或游戏访问令牌，返回 `{ "user": { "key", "name", "username" } }`。过期令牌返回带 `code: "token_expired"` 的 `401`；面向其他受众或应用的令牌返回 `403`。
+
+### 队伍预约
+
+`GET /party/reservation`（`PARTY_READ`）返回 `{ ok, reservation }`，其中 `reservation` 可能为 `null`。带 `{ "reservationId" }` 的 `POST /party/reservation/release`（`PARTY_WRITE`）返回 `{ ok, released }`；`404` 表示没有该预约，`409` 表示它尚未生效。两者都需要服务器凭据。
+
+### 地图数据
+
+| 路由 | Scope | 输入 |
+| --- | --- | --- |
+| `GET /map-data` | `MAP_DATA_READ` | `game`、`map`、`offset`、`limit`（默认 50） |
+| `GET /map-data/bundle` | `MAP_DATA_READ` | `game`、`map`、`version` |
+| `PUT /map-data/bundle` | `MAP_DATA_WRITE` | `format`、`schema`、`game`、`map: {id, version, digest}`、`sections`、`meta` |
+
+数据包最大 4 MiB。发布新数据包返回 `201`，否则返回 `200`。
+
+### 导入
+
+使用带 `{ "doc", "apply" }` 的 `POST` 或 `PUT`，`apply` 默认为 `true`。响应为 `{ ok, applied, plan }`，`apply: false` 只显示计划而不做任何更改。三者都需要游戏凭据，而非服务器凭据。
+
+| 路由 | Scope |
+| --- | --- |
+| `/listing/import` | `LISTING_WRITE` |
+| `/achievements/defs-import` | `ACHIEVEMENTS_WRITE` |
+| `/leaderboard/defs-import` | `LEADERBOARD_WRITE` |
+
+`GET /stats/defs-export`（`STATS_READ`）返回统计项定义。
+
+### 统计数据批次
+
+`POST /stats/v2/submit`（`STATS_WRITE`）接收 `v: 2`、可选的 `batch` UUID、`sessions`、`kills` 和必填的 `players` 列表。单个请求最多 50 名玩家、200 个会话和 200 次击杀。`409` 表示同一批次仍在处理中，请稍后重试。
+
+### 服务器自助注册
+
+这些路由无需凭据，按来源地址限流。它们用于收录未手动添加的服务器。
+
+| 路由 | 请求体 | 响应 |
+| --- | --- | --- |
+| `POST /server/register` | `protocol: 1`、`app`、`port`，可选 `query_port`、`enet_port`、`version`、`name`、`map`、`players`、`bots`、`max_players`、`password` | `201`，含 `registration`、`challenge`、`query_address`、`expires_in`（600 秒） |
+| `POST /server/register/complete` | `registration` | `200`，含 `server_id`、`token`、`port`、`heartbeat_sec`；`202` 表示请再次询问 |
+| `POST /server/register/heartbeat` | `token`、`name`、`map`、`players`、`bots`、`max_players`、`password` | `200`，含 `heartbeat_sec`（60） |
+| `POST /server/register/remove` | `token` | `200` |
+
+在前两次调用之间，将 `challenge` 发布到查询端口应答的 A2S 规则中。收录在心跳后保持 180 秒有效，且令牌只能从注册时的地址使用。
+
+## 没有 Discord 端点
+
+过去在 `DISCORD_BOT` scope 下有四个端点。它们已连同该 scope 一起删除。机器人不再通过 HTTP 与网站通信，而是通过服务器扫描器所用的同一私有传输通道直接连接 worker。
+
+如果你正在设计自己的上报器，原因值得了解：机器人曾是这里唯一一个载荷**自行指定目标**的凭据。本 API 上的其他凭据都固定到单一条目，因此在请求体中放入 ID，只需漏掉一次校验就会让泄露的令牌改写整张表。机器人本来就无法那样工作：一个机器人服务于所有安装它的公会，公会由我们从未听说过的人添加和移除，它也没有地方存放每个公会的密钥。
+
+以*用户*身份收录 Discord 服务器是通过添加服务器页面上的公会选择器完成的，这一点没有变化。
+
+## 撤销
+
+**Dashboard → Integrations → Revoke** 会立即且永久地废止凭据。撤销会把存储的哈希轮换为任何东西都无法生成的值，因此令牌是作为凭据自身的属性失效，而不是靠某人记得检查的状态：把数据行改回去也无法使其复活。
+
+撤销会保留请求日志。**Delete** 会同时删除两者。
+
+<Related>
+- [集成游戏](/learn/parties/integration) — 概念性讲解
+- [身份验证](/learn/api/authentication)
+- [速率限制](/learn/api/rate-limits#集成)
+</Related>

@@ -1,0 +1,219 @@
+---
+title: gs-net
+description: "Godot 多人网络代码 —— tick 同步、按位打包的传输格式、声明式复制、快照插值、带对账的客户端预测、延迟补偿和兴趣管理。"
+navTitle: gs-net
+order: 140
+badge: updated
+keywords:
+  - "netcode"
+  - "multiplayer"
+  - "replication"
+  - "prediction"
+  - "reconciliation"
+  - "interpolation"
+  - "lag compensation"
+  - "rollback"
+  - "snapshot"
+  - "interest management"
+  - "bandwidth"
+  - "schema"
+  - "protocol version"
+  - "wire id"
+  - "compatibility"
+source:
+  - dev02:godot/gs-net/README.md
+  - dev02:godot/gs-net/CLAUDE.md
+  - dev02:godot/gs-net/docs/prediction.md
+  - dev02:godot/gs-net/docs/timelines.md
+  - dev02:godot/gs-net/docs/replication.md
+  - dev02:godot/gs-net/docs/wire.md
+---
+
+网络代码：tick 同步、按位打包的传输格式、复制、快照插值、客户端预测、延迟补偿和兴趣
+管理。可以配合 [`gs-server`](/learn/godot/addons/gs-server)、Godot 原生多人功能或你
+自己的传输层使用 —— **它从不持有套接字**。
+
+需要 `gs-core`。
+
+```gdscript
+var net := GSNetManager.new()
+net.is_server = true
+net.config = GSNetConfig.new()
+add_child(net)
+
+net.spawner.register_prefab(&"player", preload("res://player.tscn"))
+net.interest = GSNetInterestGrid.new()
+net.send_fn = func(peer, payload, delivery): my_transport.send(peer, payload)
+
+net.start()
+```
+
+添加一个 `GSNetIdentity` 并**声明**要复制的内容，就能让某个东西联网：
+
+```gdscript
+class_name PlayerMovement extends GSNetBehaviour
+
+var position: Vector3
+var velocity: Vector3
+var ammo: int
+
+func _register_net_vars() -> void:
+    replicate(&"position", GSNetVar.Type.VECTOR3_POSITION).interpolated()
+    replicate(&"velocity", GSNetVar.Type.VECTOR3_VELOCITY).with_epsilon(0.05)
+    replicate(&"ammo", GSNetVar.Type.UINT).bits(9).to_owner_only()
+
+func _net_simulate(tick: int, delta: float) -> void:
+    position += velocity * delta      # server AND owning client
+```
+
+脏数据追踪、量化、受众过滤、限速、插值和预测都由这份声明推导出来。
+
+## 它带来什么
+
+**装得下的传输格式。** 在 4 公里的世界里，量化到厘米的位置每轴只需 19 位而不是 32 位。
+旋转使用 smallest-three：29 位代替 128 位，误差不到一度。还有位打包、varint、按属性
+设置的死区，以及告诉你每个客户端每秒开销的 `describe_budget()`。
+
+**能收敛的预测。** 拥有者客户端立即模拟，服务器纠正，客户端再在纠正结果之上重放未确认
+的输入。小误差在十分之一秒内抹平；大误差直接跳变，因为对传送做平滑会把你拖过几何体。
+
+**掩盖抖动的插值。** 远程实体略微滞后渲染，滞后量足以让前后两个快照都已到达。缓冲区
+在抖动时快速增大、缓慢缩小。`interpolation_buffer` 以**快照**为单位计数，插值器在一处
+（`delay_ticks()`）把它换算成 tick 后再从某个 tick 中减去。它曾经不换算就减去快照数 ——
+在 128 tick、每秒 20 个快照时，渲染时间超过了最新的快照，于是每个远程实体都在悄悄地
+被*外推*。
+
+**会追赶的时钟。** 落后于目标 tick 的客户端把每条指令标记为服务器已经模拟过的 tick，
+全部会因迟到而丢弃 —— 所以落后超过输入余量（`catch_up_threshold_ticks()`）的客户端会
+一次性向前跳，只有*超前*的客户端才平滑拉回。两个方向都做平滑时，首次连接时半秒的加载
+卡顿会变成玩家十秒无法操控。
+
+**延迟补偿。** 服务器把其他所有实体回退到射手看到它们的位置 —— 同时考虑他的延迟和插值
+缓冲 —— 判定射击，然后恢复。受 `max_rewind_sec` 限制，客户端无法要求任意回退。
+
+**带宽预算。** 每个客户端有字节预算和优先级累加器，重要实体频繁更新，次要实体终会更新，
+没有东西会被饿死 —— 并对“终会”能有多久给出明确上限。
+
+**指明原因的统计。** 网络代码总是悄无声息地出错，而玩家把一切故障都叫“lag”。纠正率高
+是确定性 bug；饥饿多是带宽问题；迟到输入多是时钟问题。修法各不相同。
+
+## 游戏接入点
+
+<Params>
+  <Param name="GSNetBehaviour 子类">
+    游戏最常继承的类。`_register_net_vars`、`_net_ready`、`_net_removed`、
+    `_net_simulate`、`_net_state_applied`、`_net_interpolated`、
+    `_net_read_property`、`_net_write_property`。
+  </Param>
+  <Param name="GSNetInput 子类">
+    你游戏的操控输入。`_write`、`_read`、`_sanitise`、`_equals`。`_sanitise` 用于字段
+    之间的*关系* —— 量化已经分别限定了每个字段。
+  </Param>
+  <Param name="GSNetMessage 子类">
+    `_type_name`（带命名空间；你的不应以 `net.` 开头）、`_write`、`_read`、
+    `_validate`。在 `_validate` 中校验，而不是在处理函数里：做校验的处理函数，总会被人
+    不带校验地复制走。
+  </Param>
+  <Param name="GSNetInterest 子类">
+    `_is_relevant` —— 大多数策略只需覆盖它。另有用于批量过滤的 `_candidates`、每个快照
+    重建一次索引的 `_prepare`，以及用于排优先级的 `_score`。自带
+    `GSNetInterestAll`、`GSNetInterestDistance` 和 `GSNetInterestGrid`。
+
+    这是带宽上最大的杠杆，**也是唯一真正有效的反作弊手段**：从未发送的数据，透视外挂
+    也画不出来。
+  </Param>
+  <Param name="GSNetVar.Type.CUSTOM">
+    搭配一对 `write_fn` / `read_fn`，可以复制任何类型。`on_change(handler)` 添加按属性
+    的回调。
+  </Param>
+  <Param name="GSNetSpawner.register_factory(id, callable)">
+    当预制场景不够用时，实体如何构造。`register_prefab` 是简单形式。
+  </Param>
+  <Param name="GSNetManager.send_fn" type="Callable">
+    `func(peer_id, payload, delivery)`。整个传输边界。接收用
+    `receive(payload, from_peer_id)`。
+  </Param>
+  <Param name="GSNetConfig">
+    `tick_rate`、`snapshot_rate`、`mtu`、`per_client_budget`、
+    `per_client_packet_rate`、`interpolation_buffer`、`adaptive_interpolation`、
+    `max_extrapolation_sec`、`enable_prediction`、`reconcile_smooth_sec`、
+    `reconcile_snap_distance`、`input_margin_ticks`、`adaptive_input_margin`、
+    `enable_lag_compensation`、`max_rewind_sec`、`history_sec`、
+    `interest_cell_size`、`max_entities_per_snapshot`、
+    `max_tracked_entities`、`world_extent`、`position_step`、`velocity_bits`、
+    `rotation_bits`。
+  </Param>
+  <Param name="信号">
+    `ticked`、`snapshot_sent`、`snapshot_applied`、`entity_spawned`、
+    `entity_despawned`、`registered`、`unregistered`、`owner_changed`、
+    `became_owner`、`net_spawned`、`net_despawned`。
+  </Param>
+</Params>
+
+## 确定性是硬性要求，而不是愿景
+
+`_net_simulate` 在各机器之间必须是确定性的，否则对账无法收敛 —— 这就排除了在任何需要
+完全一致的地方使用 Godot 物理。不要读取任何在机器间不同的东西：不读墙上时钟，不用无
+种子的随机数，不读其他玩家未预测的状态。
+
+<Callout type="warning" title="`_net_state_applied` 不得移动被预测实体上的节点">
+`receive_snapshot` 在 `GSNetPredictor.reconcile` *之前*调用它，而 reconcile 做的第一件
+事就是把节点记录为“客户端正在显示的内容”，用来度量纠正量。如果先在那里写入服务器的
+位置，测得的误差就变成整段重放距离：纠正率读数 0.9，每次对账都记录一次跳变，而模拟其实
+一直是对的。三个不同的游戏都发布过这一行。
+</Callout>
+
+<Callout type="warning" title="`_net_interpolated` 是另一个钩子，两者都需要">
+`_net_state_applied` 在*快照*到达时运行 —— 每秒几次 —— 游戏在这里采纳权威状态。
+`_net_interpolated` 在远程实体上每一*帧*运行，在平滑值写入之后。没有它，游戏按快照频率
+把复制状态拷进节点，而插值结果停在一个没人读取的属性里，看起来和插值器坏了一模一样。
+</Callout>
+
+## 一条线路上的两个构建
+
+**由不同 gs-* 源码构建的服务器和客户端可以一起玩，只要双方都不缺对方要求的消息类型。**
+这由三点保证：
+
+- **消息 id 由类型名派生** —— 即其 SHA-256 的前 32 位 —— 因此多注册一个类型不会让任何
+  编号变化，凡是带该类型的构建中 id 都是同一个数。
+- **每个消息体都以位长度封装。** 没有该类型的接收方会精确跳过那条消息，即使在批次中间；
+  类型版本较旧的接收方读取它认识的部分，跳过其余。
+- **交换 schema。** 管理器在添加 peer 或启动时通过 `send_fn` 发送自己的类型表。注册为
+  必需（默认）而对端缺少的类型，会在 `peer_schema_refused` 上用文字拒绝这一对 ——
+  *"This server's game needs a newer game client."*。gs-net 不持有套接字，所以**由宿主
+  断开该 peer**；`gs-game` 的网络代码桥接会替你完成。如果 peer 没有它也行，就用
+  `required = false` 注册该类型。
+
+<Callout type="warning" title="只在末尾追加字段；绝不重排、改类型、改位宽或删除">
+派生 id 不再保护你免受消息变更影响。对类型首次发布后新增的字段，只在
+`if reader.has_more()` 时读取，这样来自旧发送方的消息会保留字段默认值。无法以追加实现
+的改动，就是**一个使用新名称的新类型** —— 改类型名就产生新类型，因为 id 就是名称 ——
+与旧类型并存注册，直到再没有人发送旧类型。
+</Callout>
+
+这是 gs-net 消息最后一次需要协调的协议破坏：2026-09-26 之前构建的所有客户端和服务器都
+必须重新构建一次。
+
+## 宿主必须做、而这里无法代劳的三件事
+
+- **给 `GSNetStats.note_rtt` 喂数据。** `receive_snapshot` 在每个快照上读取
+  `rtt_percentile(0.5)` 来驱动时钟，而 gs-net 从不碰传输层 —— 因此它内部没有任何东西能
+  写入样本。每个 tick 用你连接的 ping 调用它；game-fatal-contact 的桥接通过自己的
+  `rtt_source` callable 完成。
+- **在客户端采用服务器的 tick 频率**，使用 `GSNetClock.adopt_tick_rate()`，它同时设置
+  `Engine.physics_ticks_per_second` 并提高引擎的物理步数上限，使慢帧不会悄悄丢 tick。
+  按自己频率计数的客户端会以错误的步长重放预测，并用错误的除数还原每个复制来的时间。
+- **每个渲染帧调用一次 `GSNetManager.interpolate_frame()`。** `clock.server_tick()`
+  返回 int，且只在 `advance()` 内移动，按它采样会让一个物理步内的每一帧画出同一瞬间，
+  远程实体就按 tick 频率一顿一顿地走。`interpolate_frame()` 按来自
+  `clock.render_alpha()` 的小数 tick 采样，这要求时钟每个物理帧推进一次，且引擎的物理
+  频率等于 tick 频率。
+
+这三件事都出现过真实 bug，而当时每个*模拟*值都是正确的。这些调用仍须由宿主发起：这里
+没有任何东西按自己的节奏运行。
+
+<Related>
+- [`gs-server`](/learn/godot/addons/gs-server) —— 包裹它的专用服务器
+- [`gs-player-controller`](/learn/godot/addons/gs-player-controller) —— 为预测而设计的模拟
+- [参考游戏](/learn/godot/games) —— 桥接代码所在之处
+</Related>

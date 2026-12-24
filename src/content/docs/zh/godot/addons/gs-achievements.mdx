@@ -1,0 +1,85 @@
+---
+title: "gs-achievements"
+description: "以对玩家数值的规则表示其所获成就：计数器、最佳纪录、分级、隐藏与秘密条目、服务器启动时校验的目录、可插拔存储，以及批量的 backbone 上报器。"
+navTitle: "gs-achievements"
+order: 410
+badge: new
+keywords:
+  - "achievements"
+  - "unlocks"
+  - "progress"
+  - "tiers"
+  - "hidden"
+  - "secret"
+  - "stats"
+source:
+  - dev02:godot/gs-achievements/README.md
+---
+
+`gs-achievements` 把成就表述为数据（针对每个玩家数值的规则），而不是写在颁发者内部的代码。写在颁发代码里的条件，既无法列举，也无法显示进度或对照存档检查。
+
+需要 `gs-core`。[gs-stats](/learn/godot/addons/gs-stats) 是数值的天然来源，[gs-auth](/learn/godot/addons/gs-auth) 提供 backbone 客户端；源码中两者都不点名。
+
+## 用法
+
+```gdscript
+var catalogue := GSAchievementCatalogue.of([
+    GSAchievement.counter(&"k10",  "First Blood", &"kills", 10),
+    GSAchievement.counter(&"k100", "Centurion",   &"kills", 100),
+    GSAchievement.make(&"flawless", "Flawless", [
+        GSAchievementRule.make(&"round_wins", 1),
+        GSAchievementRule.make(&"deaths", 0, GSAchievementRule.Op.AT_MOST),
+    ]),
+])
+
+var tracker := GSAchievementTracker.new()
+tracker.catalogue = catalogue
+tracker.store = GSAchievementStoreFile.new("user://achievements")
+tracker.unlocked.connect(func(player: String, a: GSAchievement) -> void:
+    hud.toast("%s unlocked" % a.display_name))
+add_child(tracker)
+
+await tracker.begin(player_key)         # loads their lifetime numbers
+tracker.record(player_key, &"kills", 1)
+await tracker.end(player_key)           # saves
+```
+
+`record()` 按规则声明的类型合并：计数器累加，最佳纪录保留更优值。一个调用服务所有统计项，游戏无法用反。
+
+校验目录不加载任何网格、图标或场景，因此专用服务器可以判定某人获得了什么并上报，与 [gs-loadout](/learn/godot/addons/gs-loadout) 的规则相同。
+
+## 与 gs-stats 配合
+
+```gdscript
+var link := GSAchievementStatsLink.new()
+link.tracker = tracker
+link.stats = stats_tracker
+add_child(link)
+```
+
+<Callout type="warning" title="会话总计不是终身增量">
+gs-stats 的 `recorded` 信号携带玩家的**会话**总计，而成就针对的是整个生涯。直接把该信号接到 `record()`，每次击杀都会累加当前会话总计：第二次后为三，第三次后为六，第四次后为十。
+
+该连接保存基线并记录差值，把下降的总计当作新会话，而非负增量。
+</Callout>
+
+## 展示
+
+```gdscript
+for row in tracker.listing(player_key):
+    print(row["name"], row.get("progress", row.get("unlocked")))
+```
+
+隐藏条目在获得前不出现，秘密条目不带描述下发。过滤在此处而非 UI 中进行，因为由绘制界面扣下的描述其实已经发给了客户端。
+
+## 上报给 backbone
+
+设置 `report_to_backbone` 后，追踪器会驱动自己的 `GSAchievementReporter`：每隔 `report_interval` 秒（默认十秒）声明一次目录（backbone 不可达时按倍增延迟重试，被拒绝后丢弃），并把排队的解锁一次性批量发送，因此回合结束时颁发一打成就也只是一个请求。`report_app` 是随声明发送的应用 id，`await tracker.report()` 按需发送。即将退出的主机则改为调用 `await tracker.drain()`：它保存每个有变化的玩家并发送队列中的全部内容，还会等待正在进行中的发送，而 `report()` 此时会立即返回。因暂时性原因失败的批次会回到队列最前面。计时器由追踪器持有，因为它是主机本来就会放置的唯一节点；在此之前，家族里没有任何东西清空队列，每个解锁都一直躺着，直到队列上限将其丢弃。
+
+站点按上报器发送的格式提供它使用的三个路由（`define`、`unlock` 和 `player`）。当 200 响应列出 `refused` 解锁（站点没有定义的成就）时，上报器以 ERROR 记录：这些解锁丢失了，以前没有任何提示。
+
+<Related>
+- [gs-stats](/learn/godot/addons/gs-stats) — 数值的天然来源
+- [gs-leaderboard](/learn/godot/addons/gs-leaderboard) — backbone 存储的另一类东西
+- [Integration API](/learn/api/integration) — 上报器的 backbone 端
+</Related>

@@ -1,0 +1,412 @@
+---
+title: Héberger un serveur
+description: Faire tourner un serveur GameSpice que d'autres peuvent rejoindre — setup.sh et ./server, ce que gère chaque fichier YAML, les réglages qui décident si quelqu'un peut se connecter, des rôles à la place des drapeaux de permission, les votes, RCON, le conteneur et la fiche sur le site.
+navTitle: Héberger un serveur
+order: 15
+badge: new
+keywords:
+  - "server"
+  - "host"
+  - "hosting"
+  - "dedicated"
+  - "setup.sh"
+  - "gs-server-deploy"
+  - "gsserve"
+  - "YAML"
+  - "rcon"
+  - "docker"
+  - "listing"
+  - "query port"
+  - "a2s"
+  - "vote"
+  - "permissions"
+source:
+  - dev02:godot/gs-server-deploy/README.md
+  - dev02:godot/gs-server-deploy/cfg
+  - dev02:godot/gs-server-deploy/host/tmc_report.gd
+  - dev02:godot/gs-serve/README.md
+---
+
+Il y a deux façons de faire tourner un serveur GameSpice, et la différence tient à
+ce que vous voulez exploiter.
+
+<Cards>
+  <Card title="server-deploy" href="https://github.com/gamespice-platform/server-deploy">
+    L'outil serveur de TMC. Configuration YAML, jeux téléchargés sous forme de packs signés, rôles, modération, votes, un client navigateur et une fiche sur le site. **Cette page.**
+  </Card>
+  <Card title="gsserve" href="/learn/godot/tooling#gsserve">
+    Un script shell qui démarre le `gs-server` de *votre propre* jeu avec des
+    réglages raisonnables et affiche une adresse de connexion. Pour un jeu que
+    vous êtes en train d'écrire.
+  </Card>
+</Cards>
+
+Cette page suppose Godot 4.7.2 et un terminal — voir
+[Bien démarrer](/learn/godot/getting-started) si vous ne les avez pas encore.
+
+## Démarrage rapide
+
+```bash
+git clone https://github.com/gamespice-platform/server-deploy.git
+cd server-deploy
+
+./setup.sh              # find a runtime, wire the addons, write ./server
+./server                # start it
+```
+
+Windows : `setup.bat`, puis `.\server.ps1`, qui prend les mêmes options et accepte
+`-Port` aussi bien que `--port`.
+
+`setup.sh` n'écrase jamais un fichier de configuration existant : le relancer après
+une mise à jour est donc sans risque, vos modifications constituent la
+configuration du serveur.
+
+| | |
+| --- | --- |
+| `./server` | Le démarrer. |
+| `./server check` | Démarrer, charger le jeu, arrêter. Code de sortie 0 si tout a fonctionné. |
+| `./server config` | La configuration résolue. |
+| `./server games` | Ce qui se trouve dans `content/`. |
+| `./server install-games` | Récupérer depuis l'origine de contenu les jeux nommés par `--games` (ou `TMC_GAMES`). `./server` le fait pour vous au démarrage. |
+| `./server pack <id>` | Publier `content/<id>` comme pack gs-cloud signé. `--all` les fait tous. |
+| `./server verify <id>` | Vérifier le manifeste d'un pack publié avec `keys/content.pub`. |
+| `./server index` | Écrire `dist/games.json` et les descripteurs à partir desquels un serveur installe. À lancer après `pack --all`. |
+| `./server export-web` | Construire le client navigateur, ainsi que le chargeur que le site téléverse. |
+| `./server export-native` | Construire le client natif qu'installe l'application GameSpice — une archive par plateforme. |
+| `./server stamp-loader` | Faire pointer un chargeur web existant vers un nouveau `--base` sans reconstruire. |
+| `./server --help` | Toutes les options. |
+
+```bash
+./server --port 27015 --name "My server"
+./server --games airdrift,playlot        # install and offer only these
+./server -- +sv_cheats 1 +changelevel lobby
+```
+
+Un jeu ne fait pas partie de cette build. Chacun est un pack [gs-cloud](/learn/godot/addons/gs-cloud) signé sur une origine de contenu, et `--games` (ou `TMC_GAMES`) nomme ceux que ce serveur installe et propose — `airdrift`, `gamemann/game-fatal-contact@1.2.0` ou `someone/their-game@latest`. Au démarrage, le serveur extrait le `game.yml` de chaque jeu de son pack, le vérifie avec la signature du pack et télécharge le pack ; le client de chaque joueur télécharge le même pack en rejoignant. Ajouter un jeu ne demande ni nouvelle build serveur ni nouvelle build client. Sans liste, le serveur propose ce qui se trouve déjà dans `content/`, ce que veut un serveur géré à la main.
+
+Les codes de sortie ont un sens, un superviseur peut donc distinguer une mauvaise
+configuration d'un plantage : `2` usage, `3` pas de runtime, `4` pas de projet, `5`
+configuration invalide, `6` port occupé, `7` contenu invalide.
+
+<Callout type="info" title="Lancez `./server check` avant d'ouvrir un port">
+Il démarre un vrai serveur, charge le jeu, s'arrête et sort avec un code non nul
+si quoi que ce soit a échoué — la différence entre « la configuration est fausse »
+et « la configuration est fausse *et* je dis aux gens de se connecter depuis dix
+minutes ».
+</Callout>
+
+## Le regarder d'abord soi-même
+
+```bash
+./play.sh               # a server and the browser client, on the loopback
+./play.sh playlot    # start on a particular game
+./play.sh down
+```
+
+Il affiche un lien. `play.sh` reconstruit l'export web quand il est périmé, place dans la build, à côté de la page générée par Godot, celle qui lit `?server=` (`embed.html`), et avertit quand un pack publié dans `dist/` est plus ancien que le dépôt du jeu à partir duquel il a été construit — la seule partie de l'arborescence qui se périme, et un pack périmé se monte proprement, tourne, et c'est le jeu de la semaine dernière. Relancez `./server pack <id>` quand il vous le dit.
+
+<Callout type="warning" title="HTTP en loopback uniquement">
+Une page HTTPS ne peut pas ouvrir une socket `ws://`. `play.sh` fonctionne sur
+`127.0.0.1` et nulle part ailleurs ; un déploiement public a besoin de TLS devant
+lui.
+</Callout>
+
+## Organisation des répertoires
+
+```
+cfg/                 what an operator edits
+content/             the games this server offers: a game.yml each, the game itself is a pack
+data/                what the server writes, including the downloaded packs
+dist/                packs you published yourself, and the index servers install from
+keys/                the signing key, if this box publishes. Never copied anywhere else
+host/                the boot: YAML -> GSServer
+client/              the client shell. Contains no game; it mounts what the server names
+web/                 the browser build, and the page that takes ?server= from the URL
+```
+
+`cfg/` est lu et `data/` est écrit. `content/` est aussi écrit quand le serveur installe des jeux, car le `game.yml` de chaque jeu est extrait de son pack signé et écrit là ; un déploiement qui embarque son propre contenu et ne définit aucun `--games` peut le monter en lecture seule.
+
+<Details title="Le rôle de chaque fichier de cfg/ et data/">
+
+```
+cfg/
+  server.yml           name, slots, tickrate, queries, the game to boot
+  net.yml              bind address, port, bandwidth
+  rcon.yml             remote console. Generated once, printed once
+  auth.yml             the identity backend, or nothing and everybody is a guest
+  groups.yml           groups, as sets of permissions
+  vote.yml             voting for the next game: rtv, nominations, time limits
+  permissions.yml      who is in which group
+  security.yml         abuse rules and anti-cheat, from gs-server-security. Dry run by default
+  log.yml              log level, channels and destinations
+  content.json         the content origins, and the public keys a pack must be signed with
+  content/<id>/        per-game configuration
+
+content/
+  global/              loaded by every game
+  lobby/game.yml       the lobby. The default, and a pack like every other game
+  <id>/game.yml        one per game: which pack, which scene, how many players
+
+data/
+  from_yaml.cfg        what your YAML became
+  admins.json  bans.json  audit.jsonl  listing.json
+```
+
+Un répertoire sous `content/` contenant un `game.yml` est un jeu, et `changelevel` passe de l'un à l'autre avec les joueurs toujours connectés. Chaque `game.yml` indique `kind: pack` et nomme son identifiant de contenu ; la build elle-même ne contient aucun jeu, pas même le lobby.
+
+</Details>
+
+<Callout type="info" title="`data/from_yaml.cfg`, c'est ce qu'est devenu votre YAML">
+Lisez-le en premier quand un réglage semble ignoré. `cfg/*.yml` est une surface
+au-dessus du vocabulaire propre à gs-server, pas un second vocabulaire — un
+opérateur écrit `net_port`, gs-server l'appelle `port` — et ce fichier en est la
+traduction.
+
+Une clé inconnue est signalée, jamais fatale : refuser de démarrer parce qu'une
+configuration mentionne un réglage d'une version plus récente serait pire que de
+l'ignorer.
+</Callout>
+
+<Callout type="info" title="Où placer vos modifications">
+Modifiez `cfg/server/`, jamais les fichiers livrés, pour qu'une mise à jour conserve vos réglages. Les couches, les listes d'installation et la règle sur les secrets figurent dans le [Guide de l'opérateur](/learn/godot/operator-guide).
+</Callout>
+
+## Les réglages qui décident si quelqu'un peut rejoindre
+
+<Params>
+  <Param name="net_port" type="net.yml">
+    Le port de jeu, `6064` par défaut. C'est là que les joueurs se connectent et ce
+    que votre pare-feu doit autoriser — en **TCP et UDP** : TCP porte le WebSocket des navigateurs, UDP l'ENet de l'application de bureau et les requêtes serveur. `setup.sh` ouvre les deux.
+  </Param>
+  <Param name="net_bind_ip" type="net.yml">
+    `0.0.0.0` par défaut ; `setup.sh` met `127.0.0.1` quand vous placez nginx devant, ce qui est correct derrière un reverse proxy et faux pour un serveur qu'internet doit joindre directement. Réglez-le sur `0.0.0.0` ou sur l'interface voulue.
+  </Param>
+  <Param name="net_transport" type="net.yml">
+    `dual` (par défaut) : navigateurs en WebSocket sur le `net_port` TCP, application de bureau en ENet sur UDP, dans la même partie. `websocket` met tout le monde en WebSocket ; `enet` ne sert que les clients natifs.
+  </Param>
+  <Param name="net_enet_port / net_enet_bind_ip" type="net.yml">
+    Le port UDP d'ENet, `0` pour le même numéro que `net_port` (partagé avec A2S et DQP, distingués par leurs premiers octets). La liaison suit `query_bind_ip` quand elle est vide, car derrière nginx le côté UDP doit faire face à internet lui-même.
+  </Param>
+  <Param name="net_public_ip" type="net.yml">
+    Nécessaire seulement derrière un NAT. Elle va dans la ligne de connexion et la
+    fiche ; rien ne s'y lie.
+  </Param>
+  <Param name="query_bind_ip" type="server.yml">
+    Où se place l'écoute des **requêtes**, séparément du jeu. Un reverse proxy
+    relaie un WebSocket et ne peut pas relayer UDP : une écoute de requêtes qui
+    hériterait de `net_bind_ip` écouterait là où rien ne peut l'interroger — et un
+    tracker ne fait pas la différence avec un serveur éteint. `*` place le port
+    de requêtes, et lui seul, sur toutes les interfaces. RCON ne le suit pas.
+  </Param>
+  <Param name="a2s_enabled" type="server.yml">
+    Répond au protocole de requête vieux de vingt ans à côté de celui de GameSpice,
+    sur la même socket. Les trackers, moniteurs de disponibilité et navigateurs de
+    serveurs existants parlent A2S et rien d'autre — **y compris le scanner de ce
+    site**.
+
+    Les deux protocoles viennent de
+    [gs-server-query](/learn/godot/addons/gs-server-query), que l'outil serveur
+    installe pour vous. Une build sans lui ne répond rien du tout sur le port de
+    requêtes, et un serveur que rien ne peut interroger est un serveur que rien ne
+    peut référencer.
+  </Param>
+  <Param name="sv_name / sv_maxplayers" type="server.yml">
+    Ce qu'affichent la fiche et le navigateur de serveurs, et le nombre de places.
+  </Param>
+</Params>
+
+## Permissions
+
+Le modèle de gs-server est fait de **drapeaux**. `groups.yml` en est la traduction
+en rôles : un opérateur écrit un rôle et un joueur reçoit les drapeaux :
+
+```yaml
+groups:
+  admin:
+    permissions: [kick, ban, mute, changemap, chat, vote]
+```
+
+```yaml
+users:
+  gamemann:                 # by name, for somebody who plays here
+    group: owner
+  backbone:clx8f2k0kd:      # by uid, for somebody who does not
+    group: admin
+```
+
+Une clé est comparée à l'uid d'un joueur, à son nom d'utilisateur et à son nom
+affiché, dans cet ordre, en minuscules.
+
+<Callout type="warning" title="Un drapeau non reconnu n'accorde rien, en silence">
+`warn`, `announce` et `change` avaient tous été écrits ici de bonne foi et ne
+correspondaient à rien : un groupe censé diriger le serveur pouvait expulser,
+bannir et rendre muet, mais ne pouvait ni changer de carte, ni utiliser le chat
+des administrateurs, ni être reconnu comme membre du staff. Aucune erreur, car un
+drapeau inconnu ressemble exactement au drapeau propre d'un *jeu*.
+
+Les drapeaux existants sont listés en tête de `groups.yml`, et les inconnus sont
+nommés au démarrage. Lisez cette ligne.
+</Callout>
+
+<Callout type="warning" title="`permissions.yml` ne fait rien sans authentification">
+Les permissions sont refusées à toute session non authentifiée, car l'uid d'un
+invité est une chaîne aléatoire par appareil et accorder quelque chose à l'un
+revient à l'accorder à n'importe qui. C'est correct, et cela ressemble exactement à
+un fichier ignoré.
+</Callout>
+
+## Laisser les joueurs choisir la suite
+
+`cfg/vote.yml` place [gs-vote](/learn/godot/addons/gs-vote) au-dessus des jeux de
+`content/` :
+
+```
+!game_nominate   !game_rtv   !game_vote   !game_timeleft   !game_next
+```
+
+Le préfixe est voulu. Un jeu peut lancer son propre vote — le jeu au chronomètre vote pour sa prochaine carte — et ce jeu conserve les `!rtv` et `!nominate` nus que les joueurs connaissent déjà. `!rtv` porte toujours sur le jeu en cours ; `!game_rtv` porte toujours sur le jeu suivant.
+
+Chaque jeu a sa propre limite de temps dans son propre `game.yml`, car quarante
+minutes de surf et dix minutes de deathmatch dans un lobby ne sont pas le même
+chiffre. `enabled: false` désactive le tout.
+
+`vote.yml` est le seul fichier qui n'est pas une surface de console — c'est le
+`GSVoteRules` de gs-vote appliqué directement à la ressource, chaque réglage est
+donc documenté sur la propriété du même nom, et **les enums s'écrivent par leur
+nom** (`method: instant_runoff`, pas `method: 2`).
+
+## RCON
+
+RCON est activé et limité à la loopback par défaut : `setup.sh` écrit une fois un mot de passe généré dans `cfg/rcon.yml` et l'affiche une fois, `rcon_allowed` est livré à `127.0.0.1`, et un mot de passe vide désactive l'écoute.
+
+`--rcon-password` est refusé d'emblée : argv est lisible par tous les autres
+processus de la machine et finit dans des rapports de bug collés, c'est pourquoi la
+configuration refuse aussi les secrets venant d'argv et de l'environnement. Dans le
+conteneur, RCON n'est publié **qu'en loopback** — atteignez-le par un tunnel SSH,
+ou élargissez délibérément le mappage avec une liste d'adresses autorisées dans
+`cfg/rcon.yml`.
+
+## Dans un conteneur
+
+```bash
+docker compose up -d
+docker compose logs -f
+```
+
+Le contexte de build est le répertoire **parent** : chaque addon est son propre
+dépôt et il n'y a aucun moyen de cloner l'arborescence d'un coup, ils sont donc
+voisins plutôt que sous-répertoires. `cfg/` et `data/` sont des montages bind, si
+bien que la première exécution écrit une configuration modifiable et un mot de
+passe RCON qui survit à une reconstruction. `content/` est monté en lecture-écriture,
+car l'installation d'un jeu y écrit son `game.yml` ; remettez `:ro` sur un
+déploiement qui embarque son propre contenu et ne définit pas `TMC_GAMES`. Le
+conteneur s'exécute avec votre propre uid
+(`UID=$(id -u) GID=$(id -g) docker compose up -d`) et abandonne toutes les
+capabilities.
+
+## Le faire apparaître sur le site
+
+Deux moitiés, indépendantes l'une de l'autre.
+
+**La fiche**, vous la créez sur le site — voir
+[Référencer et revendiquer](/learn/servers/listing). Le scanner interroge l'adresse
+que vous lui donnez, d'où l'importance de `a2s_enabled` et `query_bind_ip`.
+
+**Le signalement**, c'est le serveur qui dit à sa fiche ce qu'il est. Il faut
+`data/listing.json` avec un jeton d'intégration limité au serveur :
+
+```json
+{
+  "backbone_url": "https://moddingcommunity.com",
+  "integration_token": "…",
+  "report_interval_sec": 60
+}
+```
+
+Sans jeton, rien ne tourne et le serveur n'est tout simplement pas référencé, ce
+qui est correct pour une partie en LAN et pour tout test. Le jeton est un
+**chemin, jamais une valeur** : `integration_token` est refusé depuis
+l'environnement et depuis argv, et le fichier est propre à chaque serveur, de sorte
+que plusieurs serveurs partageant un même `cfg/` ont chacun leur fiche.
+
+<Callout type="info" title="Pourquoi un serveur signale, alors qu'on pourrait l'interroger">
+Trois choses cassent une requête et une seule est réparable depuis le serveur : un
+serveur derrière un reverse proxy a son port de jeu en loopback et un proxy ne peut
+pas relayer UDP ; un scanner n'interrogera pas une adresse privée, et il a raison,
+un déploiement en LAN est donc volontairement impossible à scanner ; et un paquet
+de requête se perd, est limité en débit et tronque la liste des joueurs.
+
+Un serveur qui se signale connaît en outre deux faits qu'un paquet ne peut pas
+transporter : combien de ses joueurs sont des bots, et **quels jeux il peut faire
+tourner** — ce qui est la moitié intéressante pour un serveur multi-jeux, car le
+jeu qu'il exécute à cette minute n'est pas ce qu'il est.
+</Callout>
+
+## La boîte de chat sur le site
+
+`GSChatRelay` relie le chat de votre serveur à son salon sur le site : ce que
+tapent les joueurs arrive sur la page, ce que tapent les membres arrive dans le
+jeu, et une ligne commençant par `/` ou `!` peut s'exécuter comme commande
+console. Il lui faut trois choses, dans cet ordre.
+
+<Details title="Mettre en place le relais">
+
+**1. Un identifiant.** Le même `data/listing.json` que ci-dessus. Sans jeton, il
+n'y a pas de client backbone, et le relais refuse de démarrer plutôt que
+d'interroger une URL auprès de laquelle il ne peut pas s'authentifier.
+
+**2. Le relais activé.**
+
+```bash
+GS_CHAT_RELAY_ENABLED=1          # carry chat both ways
+GS_CHAT_RELAY_ALLOW_COMMANDS=1   # let `/something` run as a console command
+GS_CHAT_RELAY_COMMAND_SOURCE=2   # 2 is RCON; 3, the default, is CHAT
+```
+
+La source est la décision. En CHAT, une commande relayée n'atteint que ce qu'un
+joueur connecté pourrait taper — et plusieurs jeux retirent délibérément de cela le
+changement de carte, car il détruit toutes les courses en cours. En RCON, elle
+atteint ce qu'atteint un opérateur sur une console distante, ce que signifie
+réellement « les administrateurs de mon site sont administrateurs de ce serveur ».
+Dans les deux cas, l'uid est résolu à partir de l'auteur sur le site et la réponse
+sur les permissions reste celle de vos propres fichiers.
+
+**3. Un uid dans `cfg/permissions.yml`.** L'uid d'un membre du site est `backbone:`
+suivi d'un identifiant de base de données qui n'apparaît sur aucune page :
+utilisez-le donc une fois et lisez le journal — tapez `/map` dans la boîte de chat
+du serveur sur le site, et le refus nomme la clé exacte à ajouter.
+
+Il n'existe volontairement aucun moyen de l'accorder par le nom affiché à côté du
+message : un nom affiché est une chaîne que la personne peut modifier sur sa propre
+page de profil, et une permission fondée dessus est une permission que n'importe qui
+peut prendre en se renommant.
+
+</Details>
+
+Une fois le relais actif, le serveur publie sa table de commandes sur le site, et la
+boîte de chat propose ces commandes quand un membre tape `/`. La liste est
+construite avec la source propre au relais, le menu montre donc ce que cette
+personne pourrait réellement exécuter.
+
+## La build navigateur que chargent vos joueurs
+
+Le client navigateur est une build partagée du moteur dans laquelle le site encadre votre jeu. Un serveur indique au site quelle build correspond aux addons qu'il exécute réellement en signalant la variable `sv_web_build` avec ses autres réglages répliqués, et ses joueurs reçoivent cette build au lieu de celle par défaut du site. Un serveur continue ainsi de fonctionner quand la build partagée avance avant que vous ayez réinstallé.
+
+Vous n'enregistrez pas la build à la main. Le site n'honore qu'une build dont il a une trace ; une tâche de worker enregistre donc une build signalée dès que sa page d'entrée répond sur l'origine de contenu du jeu. Les identifiants doivent avoir la forme d'horodatage émise par la tâche de publication (`YYYYMMDD-HHMM`, avec éventuellement les secondes), le site ne suit jamais de redirection lors de la vérification, et un échec est mémorisé dix minutes. Un serveur qui signale un identifiant inconnu ou pas encore téléversé reçoit simplement la build par défaut jusqu'à la prochaine vérification réussie.
+
+## Limites connues
+
+- **Le chemin UDP de l'application de bureau n'est pas chiffré.** Les navigateurs rejoignent en WebSocket (TLS via votre proxy) ; l'application de bureau rejoint en ENet sur le port UDP du jeu sans certificat. Une connexion qui enverrait un jeton d'accès ou un mot de passe est basculée automatiquement vers WebSocket ; un ticket serveur est sûr en clair. Ouvrez le port de jeu en **UDP** en plus de TCP, et rappelez-vous qu'un proxy ne peut pas le transporter.
+- **Pas de TLS propre.** Une page en HTTPS ne peut pas ouvrir `ws://`. Les
+  certificats et un reverse proxy relèvent du déploiement, pas du code.
+- **`cfg/permissions.yml` ne fait rien sans authentification** — voir plus haut.
+- **Un jeu qui déclare des dépendances de packs a besoin d'un client récent.** Un shell client exporté avant la prise en charge des dépendances rejoint sans les packs supplémentaires. Chaque jeu est livré en pack, c'est donc le seul cas où un ancien client ne suffit pas.
+
+<Related>
+- [Bien démarrer](/learn/godot/getting-started) — si vous n'avez encore rien cloné
+- [Outillage](/learn/godot/tooling) — `gsserve`, pour le serveur de votre propre jeu
+- [`gs-server`](/learn/godot/addons/gs-server) — ce qu'il y a sous tout cela
+- [`gs-vote`](/learn/godot/addons/gs-vote) · [`gs-moderation`](/learn/godot/addons/gs-moderation)
+- [Référencer et revendiquer](/learn/servers/listing)
+- [Scan des serveurs](/learn/servers/scanning) — comment le site décide que vous êtes en ligne
+</Related>

@@ -1,0 +1,202 @@
+---
+title: gs-server-query
+description: "De serverkant van een serverquery: DQP, met challenge, in secties, voorwaardelijk te pollen en bereikbaar vanuit een browser, plus heel A2S, beide beantwoord uit één snapshot op één socket of twee."
+navTitle: gs-server-query
+order: 152
+badge: new
+keywords:
+  - "query"
+  - "A2S"
+  - "DQP"
+  - "server browser"
+  - "challenge"
+  - "amplification"
+  - "tracker"
+  - "WebSocket"
+source:
+  - dev02:godot/gs-server-query/README.md
+---
+
+Een server beantwoordt "wie zit er bij je, wat draai je en is meedoen de moeite waard", via een protocol dat trackers al spreken en via een protocol dat echt kan vertellen wat een game weet.
+
+Vereist `gs-core` en [`gs-server`](/learn/godot/addons/gs-server).
+[`gs-stats`](/learn/godot/addons/gs-stats) is optioneel en wordt nooit in de broncode genoemd; de brug ernaartoe werkt met duck typing.
+
+## Vijf minuten
+
+```gdscript
+var host := GSQueryHost.new()
+host.app_url = "your-app-url"   # the app's URL segment on the website
+server.add_child(host)          # finds the server and plugs itself in
+```
+
+Dat is de hele integratie. gs-server heeft één haak,
+`attach_query_host`, en dit vult die. Een server zonder gekoppelde host antwoordt
+gewoon niets op de querypoort, en **gs-server noemt niets uit deze
+addon**, waardoor een deployment hem weg kan laten.
+
+## Twee protocollen, één antwoord
+
+Beide lezen uit dezelfde snapshot, dus ze kunnen nooit van mening verschillen over hoeveel
+mensen op de server zitten.
+
+| | **DQP** (het GS-queryprotocol) | **A2S** |
+| --- | --- | --- |
+| Standaard | aan | uit |
+| Transport | UDP, en WebSocket als ingeschakeld | alleen UDP |
+| Inhoud | JSON | ingepakte bytes, positioneel |
+| Uitbreidbaar | een veld toevoegen | elke parser breken |
+| Challenge | altijd, adresgebonden | sinds 2020 |
+| Spelstatus | een hele sectie | deelstrings in `keywords` |
+| Voorwaardelijk pollen | ja (`if_rev`) | nee |
+| Bereikbaar vanuit een browser | ja | nooit |
+| Bestaande tooling | geen | twintig jaar ervan |
+
+Die laatste rij is de enige reden dat A2S hier is, en die is goed genoeg.
+Elke serverlijstsite, chatbot en uptimemonitor spreekt A2S en verder
+niets, dus **heel A2S is hier**, elk verzoek en elk extra-dataveld,
+geen deelverzameling.
+
+## Eén socket of twee
+
+De twee protocollen onderscheiden zich door hun eerste vier bytes (`FF FF FF FF` is
+A2S, `DQP1` niet), dus beide kunnen op **één** UDP-poort antwoorden. Dat doet ertoe
+omdat de gamepoort de enige poort is die een tracker probeert.
+
+```gdscript
+config.query_enabled = true
+config.a2s_enabled = true
+config.query_port = 0      # 0 -> the A2S port, so one socket serves both
+config.a2s_port = 0        # 0 -> the game port
+```
+
+Geef ze verschillende poorten en ze binden apart. Geef ze dezelfde en
+DQP bindt hem en geeft A2S de datagrammen die van A2S zijn. Geen van beide opstellingen
+verandert een byte van een van de protocollen.
+
+<Callout type="warning" title="Een UDP-transport dat de gamepoort niet deelt houdt hem bezet">
+Achter het standaardtransport van gs-server (`GSTransportDual`) delen beide protocollen de UDP-socket van het transport: `share_udp_port` registreert ze op zijn demux en niets bindt een tweede socket. Alleen een UDP-transport zonder demux (kaal ENet) of een ander proces houdt de poort nog vast, dus het binden mislukt en het log zegt dat. Zet `query_port` op een vrije poort, en weet dat de meeste trackers daar niet kijken.
+</Callout>
+
+Het versieveld van A2S draagt de versie van de draaiende game (`game_version`) als die bekend is en valt anders terug op de `version` van het framework. Vroeger antwoordde het de frameworkconstante, op welke release de server ook draaide.
+
+## Waarom elke query een challenge krijgt
+
+UDP-bronadressen zijn triviaal te vervalsen, en een query is een klein verzoek
+dat een groot antwoord oplevert: precies de vorm van een versterker. Stuur een pakket van 30
+bytes met het adres van een slachtoffer in het bronveld en een onbeschermde server
+mailt het slachtoffer een kilobyte.
+
+Dus een verzoek zonder challenge krijgt een cookie en niets anders, en dat
+antwoord is **kleiner dan het verzoek dat het uitlokte**. De cookie is
+`HMAC(secret, address|port|bucket|width)`, gebonden aan het adres en de poort waarnaar
+hij is gestuurd, zodat een vervalser er nooit een ontvangt en er nooit een kan tonen.
+
+**Er wordt niets opgeslagen.** Een challengetabel is zelf een doelwit voor geheugenuitputting:
+vraag een miljoen challenges aan vanaf een miljoen vervalste adressen en de server
+houdt ze allemaal vast. Dit houdt ongeacht wat één geheim van 32 bytes vast, met dezelfde redenering
+als een SYN-cookie.
+
+Dezelfde redenering geldt voor de rate limit vóór de challenge, die alleen kan sleutelen op een adres dat niemand heeft bewezen. `GSQueryLimiter` laat een bucket vallen zodra die weer vol is en zet voorbij `max_tracked` adressen elk onbekend adres in één gedeelde overloopbucket, zodat een gespoofte flood vanaf een miljoen adressen zijn tabel niet onbeperkt kan laten groeien, wat een gewone token bucket per adres wel toeliet.
+
+## Wat een query kan opvragen
+
+Secties, op naam, à la carte:
+
+| | |
+| --- | --- |
+| `info` | identiteit, aantallen, adressen: waar een serverbrowser mee lijst |
+| `players` | één rij per speler, geregeld door `query_player_detail` |
+| `rules` | servervariabelen die een vrager mag zien |
+| `game` | wat de game bijdraagt via een `GSQueryProvider` |
+| `teams` | kanten en hun grootte, als er een teamrooster is |
+| `rotation` | wat er speelt, wat volgt, wat deze server nog meer draait |
+| `perf` | tick, frametijd, geheugen, uptime |
+| `build` | versies van engine, server en platform |
+| `stats` | gedeclareerde statistieken, hun schema en serverbrede totalen |
+| `player_stats` | statistieken per speler, uit tenzij een beheerder het configureert |
+
+`info.connecting` is het veld waar A2S geen ruimte voor heeft, en het is het verschil
+tussen "lege server" en "server waar niemand klaar kan joinen".
+
+## Pollen is bijna gratis
+
+Elk antwoord draagt een revisie die **alleen verandert als er iets betekenisvols
+veranderde**. Een tracker stuurt de revisie die hij heeft en krijgt veertig bytes terug als
+er niets bewoog.
+
+```json
+{"sections": ["info", "players"], "if_rev": 41}
+```
+
+Uptime en de hele sectie `perf` zijn uitgesloten van de hash waaruit de revisie wordt
+afgeleid. Ze veranderen bij elke herbouw, en ze hashen zou betekenen dat de
+revisie nooit ook maar één byte bespaarde.
+
+## Een browser kan het gebruiken
+
+Met `query_websocket` aan wordt hetzelfde protocol geserveerd als gewone JSON-tekstframes:
+
+```js
+const ws = new WebSocket("ws://example.com:27018");
+ws.onopen = () => ws.send(JSON.stringify({ sections: ["info", "players"] }));
+ws.onmessage = e => console.log(JSON.parse(e.data));
+```
+
+Een webpagina kan geen UDP-socket openen, dus kan hij A2S nooit spreken, tegen geen enkele prijs,
+en "klik op een link en speel" heeft een serverlijst nodig waar de link vandaan komt.
+
+## De status van je game bijdragen
+
+A2S heeft vier vaste vragen. Alles wat er niet in past (een rondenummer,
+scores per team, de volgende map, het aantal gereed in een lobby) is van oudsher
+als `r3,t1:8,t2:5` in de keywordsstring gesmokkeld in de hoop dat het werkt. Hier is het een
+eigen sectie.
+
+```gdscript
+class FcQuery extends GSQueryProvider:
+    func _provider_name() -> String:
+        return "fc"
+
+    func _contribute(snapshot: GSQuerySnapshot) -> void:
+        snapshot.info["bots"] = match_state.bot_count()
+        snapshot.contribute_game({
+            "phase": match_state.phase_name(),
+            "round": match_state.round_number,
+            "time_left": match_state.seconds_remaining(),
+        })
+
+GSRegistry.get_service(&"gs_query_source").add_provider(FcQuery.new())
+```
+
+**Het botaantal is degene die het punt bewijst.** Niets in een serverframework
+kan het weten (een bot is een gameconcept en de server ziet er nooit een
+verbinden), dus het bereikt het botbyte van A2S, `info.bots` van DQP en het statsrapport aan de
+backbone alleen via een provider.
+
+**De map is ook aan de game om te zeggen.** `info.map` en het mapveld van A2S zijn `GSGameManager.reported_map()` van gs-server: de map die de draaiende game meldde met `set_current_map`, of de weergavenaam van de game als die er geen meldde. Een map melden roept `invalidate()` aan op de querybron, wat de gecachte snapshot weggooit zodat het volgende antwoord met de nieuwe map wordt opgebouwd.
+
+## Statistieken, optioneel
+
+`GSQueryStats` slaat de brug naar [gs-stats](/learn/godot/addons/gs-stats) zonder
+het te noemen. Drie soorten vragen: wat deze machine sinds het opstarten heeft gedaan, de
+gepubliceerde statistieken opgeteld over iedereen erop, en één rij per speler.
+
+De eerste twee staan standaard aan en identificeren niemand. **De derde staat uit, en een
+boolean is niet genoeg om hem aan te zetten**: een game kiest zijn eigen sleutel voor een stats-speler
+en niets legt vast welke, dus rijen publiceren vraagt ook `player_key_format`
+(of een resolver). De sleutel zelf wordt nooit gepubliceerd: rijen dragen de
+weergavenaam en userid die de spelerslijst al draagt.
+
+## De wire-specificatie
+
+`addons/gs_server_query/PROTOCOL.md` is genoeg om in elke taal een client te schrijven,
+en eindigt met een van ongeveer dertig regels Python.
+[gs-browser](/learn/godot/addons/gs-browser) is de clienthelft voor een Godot-project.
+
+<Related>
+- [gs-server](/learn/godot/addons/gs-server): waaraan het koppelt
+- [gs-browser](/learn/godot/addons/gs-browser): de vragende helft
+- [gs-server-security](/learn/godot/addons/gs-server-security): het andere dat een blootgestelde poort nodig heeft
+- [Op de lijst komen](/learn/servers/listing): de eigen browser van de site en hoe die vraagt
+</Related>

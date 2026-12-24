@@ -1,0 +1,114 @@
+---
+title: "gs-loadout"
+description: "プレイヤーがマッチに持ち込むものを、サイズの限られた id の文書として扱います。専用サーバーはコンテンツを読み込まずにスキーマと所有権で検証できます。さらに、ワールド上の決定的なピックアップ。"
+navTitle: "gs-loadout"
+order: 260
+keywords:
+  - "loadout"
+  - "inventory"
+  - "items"
+  - "slots"
+  - "classes"
+  - "entitlements"
+  - "unlocks"
+  - "pickups"
+  - "budget"
+source:
+  - dev02:godot/gs-loadout/README.md
+  - dev02:godot/gs-loadout/CLAUDE.md
+  - dev02:godot/gs-loadout/docs/design.md
+---
+
+ロードアウトはスロット id からアイテム id への対応表です。それ以外は何もありません。シーンもメッシュも武器リソースもなし。サーバーは信頼できないクライアントからこれを受け取り、`GSLoadoutSchema` と `GSLoadoutEntitlements` に照らして確認し、ゲームに渡します。**そのマシンにコンテンツが一切インストールされていなくても**構いません。
+
+`gs-core` が必要です。
+
+```gdscript
+var res := await loadouts.active_for(user_key)
+for entry in loadouts.resolve(res.value):
+    arsenal.give(weapon_for(entry["item"]), entry["arsenal_slot"])
+
+var published := await loadouts.publish(user_key, submitted)
+if not published.ok:
+    GSLog.warn("game", "loadout refused: %s" % published.error)
+```
+
+[`gs-user-avatar`](/learn/godot/addons/gs-user-avatar) と同じトレードオフで、理由も同じです。
+
+## 想定している 2 つの失敗モード
+
+**全員が全部持っている。** `GSLoadoutEntitlements` は空で始まり、`entitlement_source` は未設定なので、配線されていないサーバーは `free` のアイテムしか許可しません。これは目立つので 1 分で直せます。もう一方の既定値（すべて許可）は静かで、あらゆるアンロックが無料のゲームになります。
+
+**スキーマ変更でプレイヤーが締め出される。** アイテムの廃止や必須スロットの追加は、保存済みロードアウトをすべて無効にします。`conform` はストアから**出る**ときに修復するため、1 か月ログインしていないプレイヤーはエラーではなく少し違う銃を受け取ります。`validate` はクライアントから**入る**ときに拒否します。サーバーに修復させて合法なロードアウトにできるクライアントは、何でもどこにでも入れられるからです。
+
+## ゲームの接続点
+
+<Params>
+  <Param name="GSItem">
+    プレイヤーが持てるもの 1 つ: 種類、スロット、タグ、コスト、重量、所有権。
+  </Param>
+  <Param name="GSItemCatalogue + resolver" type="Callable">
+    id ごとの全アイテムと、それをアセットに変える**任意のクライアント側**リゾルバー。サーバーは呼びません。配信されたアイテムは `content_id` を持ち、`ensure_content()` はカタログのアイテムが入っているパックを `GSContent` で取得します。呼ぶのは**クライアント**です。可否を判定するサーバーには id だけで足り、参加経路でダウンロードしても、すでに判定できること以上は何も決まりません。
+  </Param>
+  <Param name="GSLoadoutSlot">
+    ポジションとそこに入るもの: 種類、必須タグ、禁止タグ。
+  </Param>
+  <Param name="GSLoadoutSchema">
+    スロット、カタログ、ポイントと重量の予算。ゲームモードの装備ルールを 1 つのリソースにまとめたものです。
+  </Param>
+  <Param name="GSLoadoutEntitlements + GSLoadoutManager.entitlement_source">
+    1 人のプレイヤーが持てるものと、その出どころ。
+  </Param>
+  <Param name="GSLoadoutStore のサブクラス">
+    `_fetch`、`_store`、`_remove`、`_open`、`_close`、`_writable`、`_store_name`。メモリとローカル JSON が同梱されます。
+  </Param>
+  <Param name="GSLoadoutValidator">
+    信頼境界には `validate`、ストアから出るときは `conform`。
+  </Param>
+  <Param name="GSPickup / GSPickupField">
+    床の上の物。誰が何を取れるかは `wants_fn` と `tags_fn` が決めます。
+  </Param>
+  <Param name="シグナル">
+    `loadouts_changed`, `loadout_refused`, `loadout_conformed`, `rules_changed`, `taken`, `collected`, `respawned`.
+  </Param>
+</Params>
+
+## サーバー所有者のルール（API 2）
+
+スキーマはゲームの設計、所有権は 1 人のプレイヤーが解除したもので、どちらもゲーム出荷時に固定されます。今夜*サーバー*の所有者が決めたことは 3 つ目のもので、`GSLoadoutRules` が保持します。そのため cvar の変更でスキーマが作り直されたり、保存済みロードアウトがすべて再調整されたりすることはありません。`manager.rules`（または `rules_changed` を発行する `set_rules()`）に渡します。
+
+```gdscript
+# Snipers only: the primary is any scoped weapon, everything else as usual.
+manager.rules = GSLoadoutRules.parse(true, "primary=tag:scoped", "").value
+```
+
+テキストは 3 つの cvar の文法で、`GSLoadoutCommand` が登録してくれます。
+
+```
+mp_loadout_allow "primary=rifle,carbine secondary=pistol"   # items by id
+mp_loadout_allow "*=-tag:explosive"                         # a leading - forbids; * is every slot
+mp_loadout_fixed "primary=marksman thrown=none"             # the server fills these; none keeps a slot empty
+mp_loadout_menu 0                                           # nobody chooses: defaults and fixed only
+```
+
+エントリは空白区切りで、セミコロンは使いません。サーバーコンソールがそこで行を分割するためです。`parse` は読めないエントリの名前を示して失敗し、呼び出し側は以前のルールを保持します。打ち間違いで全部が解除されてはいけません。cvar はそのような値を保持して以後の変更をすべて失敗させるのではなく、コンソールでも拒否します。
+
+ルールは `active_for` から出るときにコピーに適用され、`publish` で拒否され、`GSLoadoutValidator.validate` / `conform` の任意引数 `rules` として渡されます。ロードアウト画面が一覧にするのは `manager.offer_for(user_key)` です。スロットごとに、今夜のルールでそのプレイヤーが選べる選択肢を id、名前、数値だけで返します（専用サーバーにはアートがないかもしれません）。
+
+`GSLoadoutCommand` は B メニューのサーバー側です。クライアントが `/loadout` を送ると、サーバーはその提示内容を含む `loadout_menu` 通知で応答し、選択すると `/loadout primary=rifle secondary=pistol` を送ります。これは `publish` を通るため、敵対的なクライアントが行を打っても、画面で選べるものしか得られません。gs-server のクラス名は使わず、ホストに必要なのは `add_command` と `add_cvar` だけです。武器を自分で配るモード（ガンゲーム、武器プール）は `closed_fn` を設定し、提示ではメニューが閉じていると示し、選択は同じ文言で拒否します。所有者のルールには触れません。
+
+ロードアウトの `digest()` は 2 つのプロセスが一致すべき指紋なので、`filled_slots()`、所有権の `to_list()`、カタログの `ids()` はテキスト順で出力されます。StringName の `Array.sort()` はインターンされた場所順になり、プロセス間で違いが出ました。
+
+## ピックアップは `Area3D` ではない
+
+リスポーンタイマーは秒ではなく**ティック**を数え、到達判定は物理の重なりではなく距離で行います。クライアントが拾う動作を予測し、サーバーが再実行するためです。エリアのコールバックは物理サーバーが処理したフレームで発火し、2 台のマシンで同じとは限りません。
+
+<Callout type="warning" title="置き換えでない公開は追加になる">
+何も保存していないプレイヤーには合成した既定が渡されます。公開がそれを置き換えず*2 つ目*を追加すると、上限 1 のスキーマでは、そのプレイヤーの唯一の公開が拒否されます。
+</Callout>
+
+<Related>
+- [`gs-weapon`](/learn/godot/addons/gs-weapon) — ほとんどのロードアウトアイテムが行き着く先。`GSWeaponLoadoutBridge` がロードアウトをアーセナルに渡します
+- [`gs-user-avatar`](/learn/godot/addons/gs-user-avatar)
+- [`gs-match`](/learn/godot/addons/gs-match)
+</Related>

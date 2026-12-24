@@ -1,0 +1,100 @@
+---
+title: gs-voice
+description: "Godot 的语音聊天：支持按键说话或语音激活的麦克风采集、可插拔编解码器、每位说话者一个抖动缓冲，以及服务器端向所有人、队伍或半径范围的路由。"
+navTitle: gs-voice
+order: 200
+keywords:
+  - "voice"
+  - "voice chat"
+  - "VoIP"
+  - "microphone"
+  - "push to talk"
+  - "opus"
+  - "codec"
+  - "jitter buffer"
+  - "proximity chat"
+  - "mute"
+source:
+  - dev02:godot/gs-voice/README.md
+  - dev02:godot/gs-voice/CLAUDE.md
+  - dev02:godot/gs-voice/docs/design.md
+---
+
+`gs-voice` 是语音聊天：采集、可插拔的编解码器、每位说话者一个抖动缓冲，以及在服务器上决定的路由。
+
+依赖 `gs-core`。它与 [`gs-moderation`](/learn/godot/addons/gs-moderation) 和 [`gs-server`](/learn/godot/addons/gs-server) 协作，但不导入其中任何一个。
+
+| | |
+| --- | --- |
+| **采集** | 按键说话，或带迟滞和拖尾的语音激活，避免话语被截断。 |
+| **编解码器** | `pcm16`（无损）和 `adpcm`（带宽为四分之一）。注册你自己的编解码器，其他什么都不用改。 |
+| **传输** | 十二字节的包头，携带说话者完整的 32 位 peer id、序号、帧长、频道和编解码器。每个字段都做边界检查，因为语音包在发送者做过任何值得信任的事之前就到了。 |
+| **播放** | 每位说话者一个抖动缓冲：重排序、丢弃重复、限制自身增长，丢帧时淡出而不是直接切到静音。 |
+| **路由** | 所有人、队伍、邻近，或你自己写的过滤器。在服务器上决定。 |
+| **静音** | 版主的静音在服务器上强制执行。玩家自己的静音列表在他的机器上应用。这是两个不同的功能，而且这很重要。 |
+
+## 首先要知道的三件事
+
+**没有任何东西会自行打开麦克风。** 不会在 ready 时打开，也不会因为某个导出默认值里的配置开关为 true 而打开。`start_capture()` 是玩家同意之后你显式发起的调用，失败时会返回可以显示在屏幕上的错误。
+
+**设备藏在接口后面，这正是测试套件得以存在的原因。** `GSVoiceSource` 和 `GSVoiceSink` 有真实实现和缓冲区实现，因此套件在进程中没有任何音频设备的情况下，从一端写入采样、从另一端读出音频：门限、编解码器、数据包、路由器和抖动缓冲运行的都是玩家所运行的代码。
+
+**两端必须就格式达成一致。** 采样率、帧长和编解码器。`GSVoiceConfig.format_fingerprint()` 是在握手时交换的一个数字，因为不一致不会报错，而是变成噪音或速度错误的语音。
+
+## 服务器的开关与游戏的频道
+
+`sv_voice_enable` 在路由器上关闭语音，路由器随即什么都不转发（静默，但会计数），`sv_voice_mode` 则强制用某个频道覆盖游戏自己的选择。在权威路由器上用 `GSVoiceRouter.bind_cvars(add, FLAG_REPLICATED)` 注册它们；客户端调用 `GSVoiceManager.follow_cvars(link)`，只负责隐藏按键，强制执行由服务器完成。如果外壳还没有发布它的 link，`follow_cvars(null)` 会等待它。
+
+**每个包都按路由器的 `default_channel` 转发，绝不按客户端写入的值。** 这个字段曾经从未被读取过，于是每个选择队伍语音或邻近语音的游戏都在向所有人转发。用 `honour_packet_channel` 可以重新启用数据包中的字段。
+
+## 邻近、禁言与静音
+
+邻近语音是服务器为每个听者计算的增益，携带在数据包的标志字节里（版本仍为 2）；超出半径的包根本不会发送，路由器还会清除客户端写入的任何增益位。cvar 有 `sv_voice_proximity_range`、`_min`、`_falloff`、`_occlusion`、`_occlusion_gain`、`_team_bypass` 和 `_global_bypass`。在游戏设置 `occlusion_fn` 并打开 cvar 之前，遮挡保持关闭。`GSVoiceProximity` 保存衰减曲线和一个射线遮挡检测器。
+
+`GSVoiceLookMute` 让玩家看向某位说话者进行操作：轻按 `voice_gag` 对其禁言，双击 `voice_mute` 将其静音。两者都可重新绑定，并且**仅作用于该玩家的机器**，与 `local_mutes` 分开保存，使聊天里的 `sm` 和视线静音不会互相抵消。服务器只说明是否允许：`sv_voice_gag_allowed`、`sv_voice_mute_allowed` 和 `sv_voice_gag_default`。
+
+## 麦克风在第一次按键时打开
+
+`GSVoiceManager.update_talk(held)` 在第一次按下说话键（`TALK_ACTION`，`gs_voice_talk`，默认 V）时打开麦克风。这次按键就是玩家的同意，也是浏览器授予麦克风前坚持要求的用户手势。浏览器中的语音构建需要项目开启 `audio/driver/enable_input`，而对于交付出去的游戏，起作用的是客户端外壳的设置。按位置播放需要 `speaker_position_fn`；没有它时，声音是平面的，而不是停在原点。
+
+## 游戏在哪里接入
+
+| 要改什么 | 在哪里 |
+| --- | --- |
+| 字节发往何处 | `GSVoiceManager.send_fn`、`GSVoiceRouter.send_fn` |
+| 音频来自哪里 | `GSVoiceSource` 子类 |
+| 音频送往哪里 | `GSVoiceSink` 子类，或 `GSVoiceManager.sink_factory` |
+| 编解码器 | `GSVoiceCodec` 子类加 `GSVoiceCodec.register` |
+| 谁能听到谁 | `GSVoiceRouter.team_fn` / `position_fn` / `listener_filter` |
+| 邻近范围内的听者是否真的能听到（一堵墙、一扇关着的门） | `GSVoiceRouter.can_hear_fn(listener, speaker, listener_at, speaker_at)`，只对已在范围内的听者询问 |
+| 究竟谁可以被听到 | 任何带 `is_voice_muted(peer)` 并注册为 `gs_mute_source` 的对象 |
+| 手感和带宽 | `GSVoiceConfig` |
+
+<Params>
+  <Param name="GSVoiceCodec 子类">
+    `id()`、`encode()`、`decode()`、`bytes_for()`、`is_stateful()`、`reset()`、`duplicate_codec()`。然后 `GSVoiceCodec.register(...)`。**这就是 Opus GDExtension 接入的接缝**：Godot 没有向 GDScript 暴露任何 Opus 编码器，随附的两个编解码器就是这门语言所能做到的。
+  </Param>
+  <Param name="GSVoiceSource / GSVoiceSink 子类">
+    `start`、`stop`、`has_frame` / `can_accept`、`read_frame` / `write_frame`、`is_running`、`describe`。
+  </Param>
+  <Param name="信号">
+    `talking_changed`、`speaker_changed`、`frame_sent`、`speech_relayed`、`speech_refused`、`capture_failed`。这些加上 `input_level()` 就是语音 HUD 所需的一切；绘制它是你的游戏或 [`gs-ui`](/learn/godot/addons/gs-ui) 的事。
+  </Param>
+</Params>
+
+## 刻意没有包含的内容
+
+- **Opus。** 编解码器接口的存在就是为了能插入 GDExtension。
+- **回声消除和噪声抑制。** 两者都是真正的信号处理，应该放在 GDExtension 里。有按键说话，所以没有它们也能用。
+- **语音界面。**
+- **传输层。** `send_fn` 接收字节，与 [`gs-net`](/learn/godot/addons/gs-net) 完全一样。
+- **麦克风能用的证明。** 设备层需要音频设备，所以无头套件覆盖不到它，并且直接说明这一点，而不是让你自己去发现。
+
+<Callout type="warning" title="没有声卡时，`AudioServer` 仍报告有一块正常的声卡">
+在无头运行中，`get_mix_rate()` 为 44100，`get_input_device_list()` 为 `["Default"]`，`get_output_latency()` 为 0.0。只有 `get_driver_name()` 返回 `"Dummy"`。基于其他任何一项的能力检查，在完全没有音频的机器上也会通过，症状是采集永远返回静音，而没有任何东西报告问题。
+</Callout>
+
+<Related>
+- [`gs-moderation`](/learn/godot/addons/gs-moderation)：重连后依然有效的静音
+- [`gs-server`](/learn/godot/addons/gs-server)
+</Related>

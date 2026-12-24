@@ -1,0 +1,100 @@
+---
+title: "Cloudsaves"
+description: "De opslaggegevens van een ingelogde speler voor jouw app, op de site bewaard en door je gameserver geschreven."
+navTitle: "Cloudsaves"
+order: 56
+keywords:
+  - "cloud save"
+  - "save data"
+  - "progress"
+  - "SAVES_READ"
+  - "SAVES_WRITE"
+  - "if_sha256"
+source:
+  - docs/api/cloud-saves.md
+---
+
+Een cloudsave is een klein tekstdocument dat voor één speler in één app wordt bewaard. Je gameserver leest het als de speler joint en schrijft het tijdens het spelen, zodat zijn voortgang meegaat naar zijn volgende bezoek en naar een andere server van je.
+
+De server bepaalt wat wordt opgeslagen. Het eigen token van een speler kan deze saves niet lezen of wijzigen, dus je kunt vertrouwen op wat je terugleest.
+
+## Vanuit Godot
+
+In een game gebouwd met [`gs-game`](/learn/godot/addons/gs-game) geef je een slot een naam in je servermodule:
+
+```gdscript
+func _cloud_save_slot() -> String:
+    return "main"
+
+func _cloud_save_loaded(session: GSClientSession, payload: Dictionary) -> void:
+    _gold[session.userid] = int(payload.get("gold", 0))    # {} on a first visit
+
+func _gold_changed(session: GSClientSession) -> void:
+    save_to_cloud(session, {"gold": _gold[session.userid]})
+```
+
+`save_to_cloud` geeft `false` terug als er niets is opgeslagen: de speler is een gast of zijn save is nog niet gelezen. Beschouw de voortgang van de speler als onbekend, niet als nul, totdat `_cloud_save_loaded` is uitgevoerd.
+
+Zonder `gs-game` gebruik je `GSSaveCloud` uit de addon `gs-save`:
+
+```gdscript
+var opened := await cloud.open(scoped_key)    # the key the site gave you for the player
+if opened.ok:
+    var slots: GSSaveSlots = opened.value
+    slots.save("main", {"gold": 120})
+await cloud.close(scoped_key)                 # they left
+```
+
+Schrijfacties worden gebundeld en om de paar seconden verzonden, als de speler vertrekt en als de server stopt. Een server die wordt gekild kan de laatste seconden kwijtraken.
+
+## Via HTTP
+
+Gebruik integratie-inloggegevens met `SAVES_READ` en `SAVES_WRITE`. Een server die zich [registreert](/learn/api/integration/enrolment) krijgt beide. `player` is de sleutel met scope die de site aan deze inloggegevens gaf toen de speler jointe, net als bij [profielen](/learn/api/integration/profiles).
+
+<Endpoint method="GET" path="/api/integration/v1/saves" auth="Integration" scope="SAVES_READ">
+`?player=` geeft de saves van de speler. Voeg `&key=` toe om er een te lezen; `save` is `null` als er geen is.
+</Endpoint>
+
+<Endpoint method="POST" path="/api/integration/v1/saves" auth="Integration" scope="SAVES_WRITE">
+Slaat `{player, key, text, if_sha256?}` op.
+</Endpoint>
+
+<Endpoint method="POST" path="/api/integration/v1/saves/delete" auth="Integration" scope="SAVES_WRITE">
+Verwijdert `{player, key}`.
+</Endpoint>
+
+```json
+{ "player": "<scoped key>", "key": "main", "text": "{\"gold\":120}", "if_sha256": "" }
+```
+
+`key` is 1 tot 128 tekens uit `A-Za-z0-9._/-`. `text` is willekeurige tekst; codeer binaire data als base64.
+
+<Callout type="info" title="Stuur if_sha256 mee zodat twee servers elkaar niet overschrijven">
+Geef de `sha256` mee die je het laatst las. Is de save sindsdien gewijzigd, dan krijg je een `409` `conflict` en wordt er niets geschreven. Een lege string betekent "alleen als er nog geen save is".
+</Callout>
+
+## Wie een save kan bereiken
+
+- De app komt uit de inloggegevens, nooit uit het verzoek, dus niemand kan de saves van een andere app aanwijzen.
+- App-inloggegevens gebruiken de saves van de app.
+- Server-inloggegevens gebruiken de eigen saves van die server. Ze delen de saves van de app alleen als de eigenaar van de app gedeelde profielen toestaat en de server meedoet.
+- Een onbekende speler is een `404` `unknown_player`. Een gast heeft geen sleutel met scope, dus ook geen saves.
+
+## Limieten
+
+De beheerder van de site stelt elke limiet in, en `0` betekent onbeperkt: de grootte van één save, het aantal saves, de totale grootte per speler en het aantal lees- en schrijfacties per minuut per speler.
+
+| Status | `code` |
+| --- | --- |
+| `403` | `server_not_allowed` |
+| `404` | `unknown_player` |
+| `409` | `conflict`, `too_many_saves` |
+| `413` | `payload_too_large`, `quota_exceeded` |
+| `429` | `rate_limited`; wacht tot `Retry-After` |
+
+Probeer opnieuw na een netwerkfout, een `5xx` of een `429`. Elke andere weigering geeft weer hetzelfde antwoord.
+
+<Related>
+- [Spelersprofielen](/learn/api/integration/profiles)
+- [App-punten](/learn/api/integration/points)
+</Related>

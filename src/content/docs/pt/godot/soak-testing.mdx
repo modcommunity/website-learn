@@ -1,0 +1,74 @@
+---
+title: "Testes de resistência com bots"
+description: "Execute os bots de um jogo em modo headless durante N minutos simulados e faça avaliar a execução (bots presos, caídos e inalcançáveis, abates, custo por tick e crescimento de memória) com ./game.sh soak e o GSBotSoak do gs-bot."
+navTitle: "Testes de resistência com bots"
+order: 55
+badge: new
+keywords:
+  - "soak"
+  - "bot soak"
+  - "GSBotSoak"
+  - "GSBotSoakConfig"
+  - "game.sh soak"
+  - "stuck"
+  - "memory leak"
+  - "tick cost"
+  - "SOAK"
+source:
+  - dev02:godot/gs-bot/docs/soak.md
+  - dev02:godot/game-fatal-contact/game.sh
+---
+
+Um teste curto mostra que um jogo arranca e que uma ronda termina. Não mostra um bot que se encrava num canto ao fim de quatro minutos, uma entidade que cai para fora do mundo, nem um número de objetos que sobe a cada ronda. Um **soak** executa os bots do jogo em modo headless durante um número de minutos simulados e responde a uma pergunta: correu mal alguma coisa que um teste curto não mostraria?
+
+## Executar um
+
+Num jogo de referência:
+
+```bash
+./game.sh soak                  # the default map, the default length
+./game.sh soak some_map 10      # a map and a number of minutes
+```
+
+Executa o `tools/soak.tscn` do jogo, imprime as linhas `SOAK` e os erros, escreve o relatório em `.godot/test-logs/soak-<map>.json` e sai com código diferente de zero quando a execução falha. Um jogo sem `tools/soak.tscn` indica-o. Como qualquer execução headless, é limitada por `--timeout`.
+
+## O que amostra e o que faz uma execução falhar
+
+O `GSBotSoak` amostra a cada `sample_sec` e avalia a execução no final face a limiares, devolvendo um relatório com `ok` e uma lista de `reasons`.
+
+| Verificação | Prefixo do motivo | Predefinição |
+| --- | --- | --- |
+| uma entidade com objetivo que não avançou | `stuck:` | 10 s (`max_stuck_sec`) |
+| uma entidade que caiu para fora do mundo | `fell_out:` | nenhuma permitida |
+| entidades fora da malha de navegação ou incapazes de chegar a um jogador | `off_nav:`, `unreachable:` | desligado até definir um limite |
+| crescimento do número de objetos e da memória estática após o aquecimento | `leak:` | 25 % e 50 % |
+| um tick lento | `tick cost:` | p95 acima de 16 ms |
+| uma execução longa sem nenhum abate | `combat:` | após 120 s |
+
+Os limiares são um `GSBotSoakConfig`, que é um [`GSConfig`](/learn/godot/addons/gs-core): predefinições, um ficheiro JSON, variáveis de ambiente `GS_SOAK_*` e depois `--soak-*` na linha de comandos. O crescimento é medido a partir da primeira amostra após o aquecimento, por isso carregar o mapa não conta como fuga.
+
+## Ligar um jogo
+
+Um jogo tem o seu `tools/soak.tscn`, que constrói o seu mundo headless normal com bots e executa o arnês. O `gs-bot` só precisa do `gs-core`; a deteção de presos, caídos e inalcançáveis vem do `GSSpawnWatch` do `gs-spawn`, passado por duck typing, e é ignorada sem ele (o relatório diz `"watch": false`).
+
+```gdscript
+var soak := GSBotSoak.new(cfg)   # cfg = GSBotSoakConfig.new(), cfg.apply_cli()
+soak.movers_fn = func() -> Array: return world.bots_as_movers()   # {id, position, kind, has_goal}
+soak.stats_fn = world.combat_totals                               # {kills, deaths, damage}
+var report := await soak.run(get_tree())
+print(GSBotSoak.summary(report))
+print(GSBotSoak.report_line(report))                             # one SOAK {...} line for CI to grep
+get_tree().quit(0 if report["ok"] else 1)
+```
+
+Um host que avança o seu próprio mundo define `step_fn` e chama `advance(tick)` num ciclo. Os ganchos opcionais são `players_fn`, `object_count_fn`, `tick_cost_fn` e `describers`, cuja saída de `describe_lines()` é copiada para o relatório.
+
+<Callout type="info" title="Comprove os detetores antes de confiar num sucesso">
+O `examples/soak_selftest.tscn` no gs-bot exercita cada detetor e o esquema do relatório contra uma arena trivial de entidades falsas. Um soak que passa porque um detetor está desligado parece exatamente um bom.
+</Callout>
+
+<Related>
+- [gs-bot](/learn/godot/addons/gs-bot)
+- [Crie o seu primeiro jogo](/learn/godot/build-a-game)
+- [gs-core](/learn/godot/addons/gs-core)
+</Related>

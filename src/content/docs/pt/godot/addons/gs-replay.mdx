@@ -1,0 +1,120 @@
+---
+title: gs-replay
+description: "Demos de partidas para assistir, rever e como prova de moderação. Registos marcados por tick em canais com nome, num ficheiro em blocos, comprimido e encadeado por hash, que procura por fotogramas-chave, sobrevive a uma falha e recusa edições."
+navTitle: gs-replay
+order: 215
+badge: new
+keywords:
+  - "replay"
+  - "demo"
+  - "recording"
+  - "playback"
+  - "seek"
+  - "keyframe"
+  - "evidence"
+  - "clip"
+  - "save that"
+  - "hmac"
+source:
+  - dev02:godot/gs-replay/README.md
+  - dev02:godot/gs-replay/CLAUDE.md
+  - dev02:godot/gs-replay/docs/design.md
+  - dev02:godot/gs-server-deploy/host/tmc_replay.gd
+---
+
+Grava o que um servidor dedicado decidiu durante uma partida (snapshots, eventos, chat, comandos) para que a partida possa ser reproduzida mais tarde: para ver, para rever ou como **prova quando alguém é denunciado**.
+
+Requer `gs-core`. Mais nada; as pontes para o `gs-server` e o `gs-net` usam duck typing.
+
+```gdscript
+var rec := GSReplayRecorder.new()
+rec.configure(GSReplayConfig.new(), 64)                  # 64 ticks per second
+rec.keyframe_fn = func(_tick: int) -> Variant: return game.capture_state()
+var header := GSReplayHeader.make("fc", "dm_box", 64, players)
+rec.start(header, "user://replays/match.dreplay")
+
+# every server tick, before anything of that tick is recorded:
+rec.advance(tick)
+rec.record_value(tick, &"events", {"kill": [attacker, victim]})
+rec.record(tick, &"snapshot", snapshot_bytes)
+
+var evidence: Dictionary = rec.stop().value               # path, final hash, tick range
+```
+
+## A ideia central
+
+**Um registo é um tick, um canal e uma carga, e a carga é sua.** Bytes em bruto ou qualquer valor simples; o gs-replay nunca o interpreta. É por isso que o mesmo formato serve um shooter, um cronómetro de corridas e um lobby, e que o `GSReplayPlayer` *emite* registos em vez de os aplicar. O único que pode incorporar um registo no estado é o jogo que o escreveu.
+
+As repetições de corridas do `gs-timer` ficam separadas de propósito: uma corrida de recorde quer movimento quantizado de um só corpo num ficheiro que um navegador descarrega antes de o mapa carregar; uma demo de partida quer canais opacos.
+
+## O que faz
+
+| | |
+| --- | --- |
+| **Fotogramas-chave** | De poucos em poucos segundos o gravador pede ao `keyframe_fn` o estado completo do jogo. Um fotograma-chave inicia sempre um bloco, pelo que uma procura é uma passagem pelo índice e uma descompressão. |
+| **Reprodução** | O `GSReplayPlayer` é um nó com `state_reset`, `record_played`, `seeked` e `finished`. De 0,25x a 8x, pausa, `step_ticks` e `set_channels([...])` para reproduzir só alguns canais. |
+| **Procura** | `seek(tick)` salta para o fotograma-chave mais próximo em `tick` ou antes e avança rapidamente. Chega exatamente ao estado que daria reproduzir desde o início, verificado em dezenas de ticks, incluindo todas as fronteiras de fotograma-chave. |
+| **Falhas** | Escrito em blocos (um segundo por predefinição), cada um descarregado ao terminar e sincronizado com o IndexedDB na web. Um servidor que morre a meio da partida deixa um ficheiro que reproduz até ao último bloco inteiro. |
+| **Integridade** | O hash de cada bloco cobre o anterior, pelo que é recusado um bloco transplantado de outra gravação, e não só um editado. Dê uma chave ao gravador e cada hash passa a ser um HMAC. |
+| **Tamanho** | zstd por bloco (um fluxo repetitivo de snapshots encolhe mais de dez vezes), guardado em bruto quando a compressão o aumentaria. Limites por registo e por ficheiro; um ficheiro no limite é fechado de forma limpa. |
+| **«Save that»** | Um `GSReplayRing` mantém em memória os últimos N segundos. `rec.save_clip(path, 30.0)` escreve-os como uma repetição normal que reproduz, procura e verifica como qualquer outra. |
+
+## Onde um jogo se liga
+
+<Params>
+  <Param name="keyframe_fn">
+    Devolve o estado completo do jogo. Chamado a partir de `advance(tick)`, no
+    início do tick, porque é o único momento em que o estado ao vivo e o fluxo
+    coincidem. Um fotograma-chave tirado a meio de um tick seria aplicado duas
+    vezes numa procura.
+  </Param>
+  <Param name="GSReplayHeader">
+    Jogo, mapa, taxa de ticks, hora de início, os jogadores presentes no início e
+    `meta` livre. Um ficheiro em streaming não pode reescrever o cabeçalho, pelo
+    que entradas e saídas são registos num canal escolhido pelo jogo.
+  </Param>
+  <Param name="GSReplayEventTap">
+    Grava o `event_fired` do barramento de eventos de um `gs-server`, incluindo
+    eventos cancelados, com os objetos substituídos pelo seu `describe()`.
+  </Param>
+  <Param name="GSReplayNetTap">
+    Envolve o `send_fn` de um gestor `gs-net` e grava o fluxo de saída de **um**
+    peer. Essas cargas são deltas, pelo que uma demo feita a partir delas só
+    procura tão bem quanto os fotogramas-chave que o jogo fornecer.
+  </Param>
+  <Param name="GSReplayConfig">
+    Pasta, segundos e KiB por bloco, segundos entre fotogramas-chave, compressão,
+    limites, segundos e MiB do anel. Em camadas, pelo que
+    `--replay-ring-seconds 300` funciona.
+  </Param>
+  <Param name="evidence()">
+    Um Dictionary no formato de um registo de punição do `gs-moderation`:
+    caminho, hash final, intervalo de ticks.
+  </Param>
+</Params>
+
+## Em todos os servidores TMC
+
+[A ferramenta de servidor da TMC](/learn/godot/tooling#a-ferramenta-de-servidor-da-tmc) mantém um anel em cada servidor que executa, configurado em `cfg/replay.yml` e nunca fatal. Grava o barramento de eventos do servidor (ligações, aparecimentos, chat, comandos, expulsões, mudanças de jogo, votações, ações de administração) mais um fotograma-chave da lista de jogadores: quem lá estava e o que fez, que é o que um moderador pergunta ao rever uma denúncia. `replay save` na consola escreve um clip, e **cada expulsão e banimento fica arquivado com o hash final de um clip**. Os snapshots de um jogo não são gravados ali de propósito: qual a vista de peer a guardar é escolha do jogo.
+
+<Callout type="warning" title="Uma cadeia sem chave revela adulterações, mas não as impede">
+Uma cadeia SHA-256 apanha um acidente ou uma edição descuidada, não alguém que a
+recalcule. As respostas são uma chave, ou o hash final de `evidence()` guardado
+num sítio onde quem tem o ficheiro não possa escrever, que é exatamente o que é o
+campo de prova de uma punição. Nenhuma distingue um ficheiro cortado e sem
+rodapé de uma falha; é o hash guardado noutro sítio que os distingue.
+</Callout>
+
+<Callout type="info" title="Ainda não executado contra um fluxo real de netcode">
+O tap de eventos corre em barramentos `gs-server` reais na ferramenta de
+servidor. O tap de rede só foi verificado contra um substituto com o formato
+certo: isso prova o duck typing e a gravação, não que as cargas do `gs-net` se
+reproduzam em algo útil.
+</Callout>
+
+<Related>
+- [`gs-spectate`](/learn/godot/addons/gs-spectate)
+- [`gs-moderation`](/learn/godot/addons/gs-moderation)
+- [`gs-timer`](/learn/godot/addons/gs-timer)
+- [`gs-server`](/learn/godot/addons/gs-server)
+</Related>

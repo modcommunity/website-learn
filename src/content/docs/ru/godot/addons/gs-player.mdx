@@ -1,0 +1,100 @@
+---
+title: "gs-player"
+description: "Список участников сессии, который читают все остальные дополнения, связанные с игроком: одна запись на участника, места, переживающие переподключение, и базовый компонент, через который подключаются другие дополнения."
+navTitle: "gs-player"
+order: 20
+badge: new
+keywords:
+  - "player"
+  - "roster"
+  - "record"
+  - "session"
+  - "reconnect"
+  - "rejoin"
+  - "component"
+  - "mirror"
+source:
+  - dev02:godot/gs-player/README.md
+---
+
+`gs-player` хранит одну запись на участника сессии (ключ, имя, peer, команда, класс, персонаж, флаг «жив», счётчики), и это та строка, которую читают другие дополнения игрока вместо того, чтобы вести свою. Оно же даёт базовый компонент, через который они подключаются.
+
+Требуется `gs-core`. Нужен для `gs-player-controller`, `gs-player-char` и `gs-player-class`.
+
+## Использование
+
+На авторитетной машине:
+
+```gdscript
+var roster := GSPlayerRoster.new()
+roster.config = GSPlayerConfig.new()
+add_child(roster)
+
+roster.join("ada", "Ada", peer_id, tick)
+roster.set_team("ada", &"blue")
+roster.set_alive("ada", true)          # counts the spawn for you
+
+# Once a tick or once a second: frees seats whose reconnect window is up.
+roster.advance(tick)
+```
+
+На клиенте тот же класс с `authoritative = false`: при подключении ему передают весь список, а затем по одной строке:
+
+```gdscript
+mirror.apply_wire(payload)
+mirror.apply_row(row)
+```
+
+<Callout type="warning" title="Зеркало ничего не решает">
+Любое изменение неавторитетного списка отклоняется с `CODE_FORBIDDEN`. Клиент, способный сам записать себя в команду, обязательно это сделает.
+</Callout>
+
+## Что внутри
+
+| | |
+| --- | --- |
+| `GSPlayerRecord` | Строка: ключ, имя, peer, команда, класс, персонаж, жив, счётчики, метаданные и сетевой формат, допускающий отсутствующие поля. |
+| `GSPlayerRoster` | Авторитетен на одной машине, зеркалируется на остальных. Вход, повторный вход, удержание, истечение и стабильный порядок ключей. |
+| `GSPlayerConfig` | Вместимость, окно переподключения и обработка имён. Это `GSConfig`, поэтому слои накладываются. |
+| `GSPlayer` | Узел. Находит свой список, тело и компоненты и вступает в группу по ключу. |
+| `GSPlayerComponent` | База, которую расширяет узел каждого другого дополнения игрока. |
+
+## Переподключение
+
+`note_disconnected` удерживает место, а не удаляет его. `join` с тем же ключом в пределах `reconnect_window_sec` — это **rejoin**: та же запись, команда, счёт и исходный тик входа, но новый peer id. Задайте окно `0` для немедленного удаления: этого хочет лобби, но не соревновательный матч.
+
+Удерживаемые места по умолчанию учитываются в `max_players`, поэтому полный сервер не отдаст чужаку место переподключающегося игрока.
+
+## `GSPlayer` — контейнер, а не персонаж
+
+Он расширяет `Node`, а не физическое тело. Тело фиксирует размерность (одна игра в этом семействе двумерная, другая трёхмерная), а зритель, мёртвый игрок и пассажир в машине — участники без собственного тела.
+
+```
+GSPlayer              player_key = "ada"
+  CharacterBody3D      the body, found rather than inherited
+  GSPlayerController  a GSPlayerComponent
+  GSPlayerChar        a GSPlayerComponent
+  GSPlayerAnimDriver  a GSPlayerComponent
+```
+
+## Где подключается игра
+
+<Params>
+  <Param name="GSPlayerComponent">
+    База для любого узла, принадлежащего игроку. Он находит своего игрока, поднимаясь по дереву, а не через экспортированный `NodePath`, который ломается, когда спавнер создаёт сцену под другим родителем.
+  </Param>
+  <Param name="_on_bound / _on_unbound">
+    Переопределяйте эти методы, а не `_ready`. `_ready` выполняется до того, как спавнер назначил ключ, поэтому компонент, читающий его там, получит пустой и до конца раунда ничего не сделает.
+  </Param>
+  <Param name="is_active()">
+    Вызывайте первым в `_process` подкласса. Метод в одном месте проверяет привязку и правило `local_only`.
+  </Param>
+</Params>
+
+<Related>
+- [gs-player-controller](/learn/godot/addons/gs-player-controller): что им управляет
+- [gs-player-char](/learn/godot/addons/gs-player-char): как он выглядит
+- [gs-player-class](/learn/godot/addons/gs-player-class): кем он является
+- [gs-team](/learn/godot/addons/gs-team): стороны, переживающие матч
+- [gs-match](/learn/godot/addons/gs-match) · [gs-spectate](/learn/godot/addons/gs-spectate)
+</Related>

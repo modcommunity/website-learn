@@ -1,0 +1,169 @@
+---
+title: gs-server-security
+description: "Een server per configuratie afschermen: regels met een schuivend tijdvenster over chat, verbindingen, authenticatie en RCON die oplopen van waarschuwen naar muilkorven, kicken en bannen, anti-cheat dat scheidt wat de server heeft bewezen van wat een mens zou moeten bekijken, en externe banfeeds die in gs-server worden geschakeld."
+navTitle: gs-server-security
+order: 154
+badge: new
+keywords:
+  - "security"
+  - "anti-cheat"
+  - "anticheat"
+  - "spam"
+  - "flood"
+  - "rate limit"
+  - "ban list"
+  - "dry run"
+  - "RCON"
+source:
+  - dev02:godot/gs-server-security/README.md
+---
+
+Regels over gebeurtenissen, straffen die oplopen, en een antwoord als iemand vraagt waarom. Het houdt chat, verbindingen, authenticatie, de externe console en de anti-cheatdetectoren in de gaten, en alles wat het doet is een JSON-document dat een beheerder kan lezen.
+
+Vereist `gs-core` en [`gs-server`](/learn/godot/addons/gs-server). [`gs-moderation`](/learn/godot/addons/gs-moderation), [`gs-chat`](/learn/godot/addons/gs-chat) en [`gs-auth`](/learn/godot/addons/gs-auth) zijn optioneel en worden **nergens in de broncode genoemd**: alle drie worden tijdens het draaien bereikt.
+
+```gdscript
+var guard := GSSecurityManager.new()
+server.add_child(guard)
+
+var watch := GSSecurityWatch.new()      # wires it to everything worth watching
+server.add_child(watch)
+```
+
+## Wordt geleverd in proefstand
+
+Elke regel telt, logt en vult `sec_status`, en straft niemand tot jij het zegt. Laat het een week draaien, lees `sec_status`, en dan `sv_security_dryrun 0`.
+
+<Callout type="warning" title="Een bewaker die straft zodra hij geïnstalleerd is, is een bewaker die wordt verwijderd">
+  Met drempels die niemand heeft gekozen, tegenover een chatcultuur die hij nooit heeft gezien, is de eerste vals-positieve de laatste dag dat hij aanstaat, en dan heeft de server helemaal geen bewaker.
+</Callout>
+
+## De vorm van een regel
+
+**Zoveel van die gebeurtenis, van één onderwerp, binnen dit venster: neem dan de volgende stap op de ladder.**
+
+```json
+{
+  "id": "chat_flood",
+  "event": "chat.message",
+  "threshold": 6,
+  "window_sec": 10,
+  "scope": "uid",
+  "cooldown_sec": 15,
+  "steps": [
+    {"action": "warn", "message": "Slow down, please."},
+    {"action": "gag",  "duration_sec": 300},
+    {"action": "gag",  "duration_sec": 1800},
+    {"action": "kick"}
+  ]
+}
+```
+
+Zes berichten in tien seconden. De eerste keer een waarschuwing, dan vijf minuten, dan een half uur, dan eruit. Overtredingen worden `offence_memory_sec` lang onthouden, dus wie vanochtend spamde begint vanavond niet opnieuw bij “warn”, en wie twee weken geleden spamde wel.
+
+**De ladder is waarom dit meer is dan een rate limiter.** Een platte regel heeft één antwoord voor een eerste en een vijftigste overtreding, dus je kiest uiteindelijk tussen een nieuwe speler straffen omdat hij snel typt en een spammer zijn gang laten gaan.
+
+<Callout type="info" title="`cooldown_sec` is de instelling waar je niet aan had gedacht">
+  Zonder die instelling slaat een regel waarvan de actie het gedrag niet stopt (een waarschuwing) bij het volgende bericht opnieuw aan en loopt zijn hele ladder in één seconde af, zodat iemand om vier regels wordt geband.
+</Callout>
+
+## Wat het in de gaten houdt
+
+| | |
+| --- | --- |
+| `chat.message` `chat.duplicate` `chat.caps` `chat.link` `chat.refused` `chat.command` | tekstchat, via het eigen pad van de server en via de router van gs-chat |
+| `connect.attempt` `connect.rejected` `connect.churn` | verbindingen, inclusief de herverbindingslus waarin geen enkele verbinding afzonderlijk verkeerd lijkt |
+| `auth.failed` `auth.rejected` | authenticatie, als gs-auth is geïnstalleerd |
+| `rcon.auth_failed` `rcon.command` | de externe console |
+| `command.denied` | iemand die aftast naar commando's die hij niet heeft |
+| `cheat.*` | de anti-cheatdetectoren |
+
+**De woordenschat is open.** `guard.report_session(&"fc.buy_menu_spam", session)` is één regel, en die gebeurtenis krijgt de hele machinerie: vensters, drempels, ladders, vrijstellingen, het grootboek, de proefstand en `sec_why`. Een gesloten enum had betekend dat elk spel dit moest forken.
+
+## Bereik: een persoon of een verbinding
+
+Tel je tegen een verbinding, dan heb je niets geteld: een peer-id sterft met de socket, dus “vijf berichten in tien seconden” wordt ontweken door opnieuw te verbinden.
+
+| | |
+| --- | --- |
+| `uid` | gedrag dat van een persoon is: chat, commando's, stemmingen. Volgt hem naar een nieuw adres; straft niet de broer of zus op dezelfde verbinding. |
+| `address` | alles wat gebeurt *voordat* er een identiteit is, en dat is het grootste deel van een aanval: verbindingsfloods, foute RCON-wachtwoorden, authenticatie die nooit is afgerond. |
+| `both` | telt twee keer, apart: de ene regel vangt “dit account spamt” en de andere “dit adres spamt telkens vanaf een nieuw account”. |
+
+## Anti-cheat, en de scheiding die ertoe doet
+
+Detecties zijn gewone gebeurtenissen, dus alle regelmachinerie geldt ervoor. **Er zijn twee soorten, en ze door elkaar halen is de fout die elke zelfgebouwde anti-cheat maakt.**
+
+- **Onmogelijk**: de server heeft opnieuw gesimuleerd wat de client beweerde en de bewering past niet: in een tick verder bewegen dan de bewegingscode kan produceren, sneller vuren dan het wapen toestaat, meer gesimuleerde tijd claimen dan er is verstreken. Dit zijn rekenkundige feiten, en een regel mag erop handelen.
+- **Verdacht**: richten dat vastklikt, richten dat te vloeiend is voor een hand, vuren binnen de menselijke reactietijd, een headshotpercentage drie standaarddeviaties erbuiten. Elk daarvan beschrijft ook een heel goede speler op een heel goede dag. Ze stapelen zich op, ze waarschuwen, ze melden het de admins.
+
+**De meegeleverde gedragsregels straffen nooit**, en de detector weigert bij het opstarten je er een te laten instellen die op één enkele detectie straft, omdat een community een ten onrechte gebande goede speler veel langer onthoudt dan een cheat.
+
+De sterkste controle is opnieuw simuleren:
+
+```gdscript
+ac.movement_reference = func(session, from, velocity, command, delta) -> Vector3:
+    return my_controller.simulate(from, velocity, command, delta)
+```
+
+Gegeven het commando dat een client stuurde en de toestand waaruit het vertrok, zegt deterministische beweging precies waar hij had moeten uitkomen; al het andere is een bewering die de server kan afwijzen. De first-personhelft van [`gs-player-controller`](/learn/godot/addons/gs-player-controller) is juist commandogestuurd en deterministisch zodat een server haar kan verzoenen. Zonder zoiets zijn de envelopdrempels de terugval, en ze worden geleverd op `0`, dus uit, omdat je ze eerlijk instelt door na een week van je eigen spel de pieken uit `sec_ac_status` af te lezen.
+
+<Callout type="warning" title="Wat het niet kan, gewoon gezegd">
+  Er is geen component aan de clientkant en die komt er niet: een Godot-spel levert zijn scriptcode aan de speler, dus alles wat op diens machine draait kan worden gelezen, gepatcht of opnieuw afgespeeld. Geheugenscans en attestatie op stuurprogrammaniveau vragen een ondertekende native anti-cheat en zijn hier niet eerlijk te bouwen.
+
+  Het detecteert geen goed geschreven wallhack; niets aan de serverkant doet dat betrouwbaar. **De maatregel daartegen is niet detectie, maar de gegevens niet sturen**: interessebeheer, in [gs-net](/learn/godot/addons/gs-net). Een client die nooit te horen krijgt waar de vijand is, kan er geen kader omheen tekenen.
+</Callout>
+
+## Externe banlijsten
+
+Elk aantal endpoints, samengevoegd, gecachet en bij elke deelname geraadpleegd.
+
+```json
+{
+  "id": "network",
+  "url": "https://bans.example.net/api/v1/active",
+  "auth": "bearer",
+  "token_file": "user://cfg/network.token",
+  "list_path": "data.bans",
+  "on_failure": "keep_last"
+}
+```
+
+- **Authenticatie**: openbaar, bearer (een vaste sleutel of een JWT), basic, een eigen header, een queryparameter, of een tijdstempel-nonce-HMAC die niets herbruikbaars verstuurt.
+- **Formaten**: een kale array van strings, een array van objecten met een van meerdere veldnamen, een wrapperobject, of `{"uids": [...], "ips": [...]}`. Een blokkeerlijst waar je dit niet op kunt richten, kopieer je met de hand in een bestand, en dan is hij verouderd.
+- **Id's, adressen en CIDR-bereiken.** Een `/24` wordt vergeleken, niet uitgeschreven: een `/16` uitschrijven is vijfenzestigduizend vermeldingen voor één regel van iemands lijst.
+- **Verlooptijden worden nageleefd.** Een lijst die ze publiceert en een afnemer die ze negeert, zo blijft iemand een week geband nadat zijn dag voorbij was.
+- **Het cachet op schijf**, dus een herstart tijdens een storing handhaaft nog steeds.
+- **`on_failure`** is `keep_last` (standaard), `ignore` of `refuse_all`: open of dicht falen, jouw keuze.
+
+**Het schakelt door in plaats van te vervangen.** gs-moderation registreert zich onder dezelfde naam `gs_ban_source`, en wie als tweede klaar was zou anders stilletjes winnen, zodat een uitrol met beide er precies één handhaaft. Beide worden gevraagd, en beide moeten ja zeggen.
+
+<Callout type="info" title="Inloggegevens komen uit een bestand">
+  `token_file`, niet de omgeving en niet de opdrachtregel. Beide zijn leesbaar voor andere processen en belanden in de uitvoer van `ps` en in geplakte bugmeldingen: dezelfde regel die [`GSConfig.sensitive_keys`](/learn/godot/conventions) overal elders toepast.
+</Callout>
+
+## Met en zonder gs-moderation
+
+Ermee is een muilkorf een record: opgeslagen, verlopend, herroepbaar, bestand tegen herverbinden en herstarten, en zichtbaar in de lijst van die addon naast de door mensen uitgedeelde.
+
+Zonder is een muilkorf twee booleans op een sessieobject: echt, voelbaar en weg zodra ze opnieuw verbinden. Beide worden ondersteund, want weigeren te handelen zonder gs-moderation zou deze addon afhankelijk maken van een andere optionele, en een muilkorf van vijf minuten is nog steeds de moeite waard tegen de negenennegentig procent die niet bedenkt om eruit te herverbinden.
+
+## Zichzelf uitleggen
+
+```
+] sec_why Someone
+2 record(s) matching 'Someone':
+  2026-09-12T14:02:11  chat_flood  account u-8813  offence 2: 7 x chat.message in 10s -> gag 5m
+  2026-09-12T14:39:40  chat_repeat account u-8813  offence 1: 3 x chat.duplicate in 30s -> warn
+```
+
+Een automatische straf die niemand kan uitleggen wordt blind opgeheven of blind geweigerd, en na de tweede keer zet de beheerder de bewaker uit. `sec_forget` is de andere helft: wis iemands tellers nadat je met de hand een straf hebt opgeheven, anders loopt de volgende gebeurtenis op vanaf waar de ladder was gebleven en wordt de persoon die je net vergaf voor één bericht opnieuw gemuilkorfd.
+
+Verder `sec_status`, `sec_rules`, `sec_rule <id>`, `sec_log`, `sec_enable` / `sec_disable`, `sec_reload`, `sec_dump`, `sec_test` (voer het synthetische gebeurtenissen om te bewijzen dat een regel aanslaat), `sec_bans`, `sec_bans_refresh`, `sec_bans_check`, `sec_ac_status`, `sec_ac_dryrun`, plus `sv_security` en `sv_security_dryrun`, beide live.
+
+<Related>
+- [gs-server](/learn/godot/addons/gs-server) — waaraan het zich koppelt
+- [gs-moderation](/learn/godot/addons/gs-moderation) — waar een straf een record wordt
+- [gs-server-query](/learn/godot/addons/gs-server-query) — het andere dat een open poort nodig heeft
+- [Een server hosten](/learn/godot/hosting) — het aanzetten in een echte uitrol
+</Related>

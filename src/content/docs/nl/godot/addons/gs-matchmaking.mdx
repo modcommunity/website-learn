@@ -1,0 +1,171 @@
+---
+title: gs-matchmaking
+description: "Wie speelt tegen wie — Glicko-2-ratings per wachtrij, playlists waarvan de toleranties streng beginnen en ruimer worden naarmate je wacht, parties die in hun geheel geplaatst worden, gebalanceerde kanten, een accepteerstap die ieders plek behoudt, en ratings die de website berekent."
+navTitle: gs-matchmaking
+order: 196
+badge: new
+keywords:
+  - "matchmaking"
+  - "matchmaker"
+  - "queue"
+  - "playlist"
+  - "skill rating"
+  - "mmr"
+  - "elo"
+  - "glicko"
+  - "glicko-2"
+  - "ranked"
+  - "team balance"
+source:
+  - dev02:godot/gs-matchmaking/README.md
+  - dev02:godot/gs-matchmaking/CLAUDE.md
+  - dev02:godot/gs-matchmaking/docs/design.md
+  - dev02:godot/gs-matchmaking/docs/backbone-contract.md
+  - ../website-city/docs/api/integration-api.md
+---
+
+De [matchmaking](/learn/parties/matchmaking) van de website zoekt een **server**
+voor een party. Er zit geen spelerswachtrij in, en er was helemaal geen
+vaardigheidsrating tot de ratingroutes voor deze addon werden toegevoegd. Dus
+`gs-matchmaking` is de hele helft met de spelerswachtrij: wie tegen wie speelt,
+op welke server, en hoe het resultaat ieders rating verschuift.
+
+Vereist `gs-core`. [gs-party](/learn/godot/addons/gs-party) is geen
+afhankelijkheid — een party is gewoon een ticket met meerdere id's — en de
+backbone-client van gs-auth wordt via duck typing bereikt.
+
+```gdscript
+var fives := GSMmPlaylist.of(&"ranked5", 2, 5)     # two sides of five
+fives.max_party_size = 3                             # no full five-stacks against strangers
+
+var mm := GSMatchmaker.new()
+mm.playlists = [GSMmPlaylist.of(&"duel", 2, 1), fives]
+mm.allocator = my_servers                            # anything with allocate(match)
+add_child(mm)
+
+mm.enqueue("t-81", &"ranked5", PackedStringArray(["ada", "bo"]),
+        [{"eu": 31, "na": 110}, {"eu": 44}], party_id)
+mm.match_found.connect(func(m, deadline): show_accept_prompt(m, deadline))
+mm.match_ready.connect(func(m): send_everyone_to(m.allocation["address"]))
+```
+
+`GSMatchmaker` houdt geen socket vast, dus hij kan draaien in een lobbyserver,
+een hubproces of iets anders dat clients kan horen.
+
+## Ratings: Glicko-2, per wachtrij
+
+Eén getal zegt dat een nieuwkomer en een veteraan van duizend potjes met dat
+getal dezelfde speler zijn. Glicko-2 houdt er drie bij — een **rating**, een
+**deviatie** (hoe zeker we zijn) en een **volatiliteit** — en de deviatie krimpt
+met elk potje en groeit weer bij afwezigheid, zodat nieuwkomers en terugkerende
+spelers snel bewegen en vaste spelers langzaam.
+
+- **Het gepubliceerde algoritme, stap voor stap**, gecontroleerd tegen het
+  uitgewerkte voorbeeld in Glickmans paper, tot op 0,001 van de exacte cijfers
+  (de paper drukt ze af op basis van afgeronde tussenwaarden).
+- **Een rating hoort bij één wachtrij.** Vaardigheid bij twee tegen twee en in
+  een free-for-all met twaalf spelers zijn verschillende feiten.
+- **Een ranglijst toont de rating min twee deviaties**
+  (`GSMmRating.conservative()`), zodat twee gelukswinsten niet bovenaan staan.
+- **Teamgames verschuiven de tegenstander, niet de speler.** Elke speler wordt
+  beoordeeld tegen `other_mean - (own_mean - player)`: iedereen aan een kant ziet
+  de verwachting die de twee gemiddelden voorspellen en beweegt volgens zijn
+  eigen deviatie. Een 2000 in een team van 1000 verliest bij een verwachte
+  nederlaag ongeveer 6 punten, niet de naïeve 20.
+- **Een vertrekker telt als verliezer**, volledig. Anders is een verloren potje
+  verlaten gratis. Een speler die minder dan een kwart van de match meedeed,
+  wordt helemaal niet beoordeeld.
+
+## De wachtrij wordt ruimer met het wachten
+
+<Params>
+  <Param name="Oudste ticket eerst">
+    Elke ronde bouwt een match rond degene die het langst wacht — de enige
+    volgorde die niemand kan laten verhongeren. Zijn vaardigheidsvenster
+    (`skill_window`, `skill_window_growth`, `skill_window_max`) en
+    kwaliteitsondergrens (`min_quality`, `min_quality_decay`) zijn de versoepelde.
+  </Param>
+  <Param name="De eigen latency van elk ticket">
+    Een kandidaat wordt beoordeeld tegen **zijn eigen** latencyplafond
+    (`max_latency_ms`, oplopend tot `max_latency_cap_ms`). Lang wachten maakt dat
+    de wachtende een slechtere match accepteert; het geeft een nieuwkomer geen
+    tachtig extra milliseconden.
+  </Param>
+  <Param name="Parties worden nooit gesplitst">
+    Een party is één ticket. De latency naar een regio is die van het slechtste
+    lid, en de matchingrating neigt van het gemiddelde naar de beste speler
+    (`party_skill_blend`, `premade_bonus`), omdat een sterke speler draagt.
+  </Param>
+  <Param name="Gebalanceerde kanten">
+    `GSMmBalance` probeert bij twee kanten elke verdeling tot zestien tickets, en
+    daarboven greedy plus wisselen, en verplaatst altijd hele parties.
+    Deterministisch.
+  </Param>
+  <Param name="De accepteerstap">
+    Een weigering of time-out geeft alleen de verantwoordelijke persoon een
+    cooldown (`decline_cooldown_sec`) en laat zijn ticket vallen — de hele party,
+    want de rest opnieuw in de wachtrij zetten zou haar splitsen. **Alle anderen
+    gaan terug in de wachtrij met het tijdstip waarop ze er voor het eerst in
+    kwamen.** Een match zonder vrije server gaat niet door, zonder dat iemand een
+    cooldown krijgt.
+  </Param>
+</Params>
+
+## De website bepaalt de ratings
+
+Ratings bepalen tegen wie andere mensen moeten spelen, dus bij TMC **berekent de
+website ze, niet de gameserver**. `GSMmBackbone` stuurt de
+[routes voor vaardigheidsratings](/learn/api/integration/ratings) het *resultaat*
+— kanten, plaatsen, deelname, vertrekkers — en bewaart de ratings die
+terugkomen:
+
+```gdscript
+var bb := GSMmBackbone.new()
+bb.client = backbone     # gs-auth's GSBackboneClient: get_integration / post_integration
+bb.store = mm.store
+await bb.define(mm.playlists, mm.config)               # POST rating/define, once at boot
+await bb.submit(&"ranked5", match_id, sides, placements)  # POST rating/submit, per match
+```
+
+Het algoritme staat expres dubbel in de site, net als de samenvoegregel van
+gs-stats, en beide helften testen dezelfde twee cijfers. Zonder de routes — en
+permanent bij een zelfgehoste server — berekent de matchmaker de ratings lokaal
+in `user://matchmaking/ratings.json`.
+
+<Callout type="warning" title="Ratings komen uit de opslag, nooit van een client">
+`enqueue` neemt speler-id's aan, geen ratings. Een client die zijn eigen rating
+kon sturen, kon elke rating sturen. Om dezelfde reden is een speler-id die naar de
+site gaat een pseudoniem per scope: een id in de vorm `backbone:…` wordt
+geweigerd voordat hij de server verlaat.
+</Callout>
+
+<Callout type="warning" title="Een resultaat dat de site zou weigeren gaat verloren, dus wordt het hier geweigerd">
+Een body die de site afwijst, komt terug als `400`, en een `400` wordt niet
+opnieuw geprobeerd — de match is gewoon weg. Daarom past
+`GSMmPlaylist.validate()` de id-regel van de site toe (1-64 tekens uit
+`A-Za-z0-9._:-`, beginnend met een letter of cijfer) voordat er ooit een match in
+die wachtrij wordt gespeeld, en controleert `submit` de grenzen van de site (2-64
+kanten, één plaats per kant, geen speler dubbel, hoogstens 128 spelers) en faalt
+met de reden. `define` stuurt wachtrijen per 25 en `refresh` leest 100 spelers
+tegelijk, want één te veel laat het hele verzoek weigeren.
+</Callout>
+
+<Callout type="info" title="De site beoordeelt volgens dezelfde regels die jij instelt">
+`define(playlists, config)` stuurt van elke wachtrij τ, de inactiviteitsperiode, de deelnameondergrens en vertrekker-verliest (`tau`, `ratingPeriodDays`, `minParticipation`, `leaverTakesLoss`), en weigert vóór het verzenden een `GSMatchmakingConfig` buiten de grenzen van de site — zo wordt een ranked wachtrij offline en online volgens één regel beoordeeld. Een site van vóór die wijziging negeert de vier sleutels.
+</Callout>
+
+Een resultaat voor een wachtrij waar de site nooit van gehoord heeft — haar `404` "No playlist" — declareert die ene wachtrij opnieuw en dient het resultaat nog eens in. Een resultaat dat de site om zijn vorm weigert, wordt **niet bewaard**: `flush` laat het met een waarschuwing vallen, telt het in `refused` en gaat door, zodat één slecht resultaat niet vooraan in de wachtrij alles erachter kan tegenhouden. Een ontbrekende credential of route stopt het flushen nog steeds en bewaart alles.
+
+<Callout type="info" title="Nog niet aanwezig">
+Aanvullen van een lopende match, matches met te weinig spelers na lang wachten,
+rolwachtrijen en een orkestrator die op aanvraag servers start. `allocator` is één
+methode; `GSMmAllocatorList` is de vaste serverlijst van een kleine installatie.
+</Callout>
+
+<Related>
+- [Matchmaking op de website](/learn/parties/matchmaking)
+- [Integratie-API: ratings](/learn/api/integration/ratings)
+- [`gs-party`](/learn/godot/addons/gs-party)
+- [`gs-stats`](/learn/godot/addons/gs-stats)
+- [`gs-leaderboard`](/learn/godot/addons/gs-leaderboard)
+</Related>

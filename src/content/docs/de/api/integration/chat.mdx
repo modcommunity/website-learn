@@ -1,0 +1,132 @@
+---
+title: "Chat-Relay"
+description: "Den Ingame-Chat an die Website weiterleiten, den Chat der Website zurück ins Spiel einspeisen und der Website mitteilen, welche Konsolenbefehle dein Server annimmt."
+order: 20
+badge: updated
+keywords:
+  - "relay"
+  - "chat"
+  - "commands"
+  - "slash commands"
+  - "composer"
+source:
+  - docs/api/integration-api.md
+  - src/app/api/integration/v1/chat/commands
+  - src/types/integration/ingest.ts
+---
+
+Ohne Relay liegt die Unterhaltung einer Party in einem Raum, den keiner der Spieler im Match sehen kann. Diese beiden Endpunkte schließen diese Lücke.
+
+## Ingame-Chat → die Website
+
+<Endpoint method="POST" path="/api/integration/v1/chat" auth="Integration" scope="CHAT_WRITE">
+Eine Zeile Ingame-Chat weiterleiten.
+</Endpoint>
+
+```json
+{
+  "partyId": "4471",
+  "player": { "name": "Ashley", "steamId": "76561198000000000" },
+  "body": "nice shot",
+  "ts": 1753822850
+}
+```
+
+`player.name` ist Pflicht (1 bis 128 Zeichen), `steamId` und `gameId` sind optional, und `body` hat mindestens ein Zeichen und höchstens das Chatnachrichten-Limit der Website (standardmäßig 4.000). Die Antwort ist `{ "ok": true, "id": "8815" }`, die ID der geposteten Zeile.
+
+Lass `partyId` weg, um stattdessen in den **eigenen** Ingame-Relay-Raum des Servers zu posten. Diese Form erfordert Zugangsdaten mit Server-Scope; jede andere Art wird mit `403` abgelehnt. Eine `serverId` ist nicht nötig und muss, falls du sie sendest, der Server deiner Zugangsdaten sein. Mit `partyId` gelten die üblichen Party-Prüfungen (`403` außerhalb deines Servers oder deiner App, `404`, `409`, sobald die Party beendet ist).
+
+<Callout type="warning" title="Der Text ist reiner Text und wird beim Eingang maskiert">
+Er wird durch dieselbe Markdown-Pipeline wie der Rest der Website gerendert, und jeder auf deinem Server kann in deine Chatbox tippen – ein Spieler darf also nicht durch Tippen im Spiel hier ein Bild, eine Einbettung oder eine Überschrift posten können.
+</Callout>
+
+Ein Autor, den wir nicht zuordnen können, behält seinen Ingame-Namen und verlinkt nirgendwohin. **Eine Nachricht wird nie so dargestellt, als hätte ein Website-Mitglied sie gesagt, solange wir nicht tatsächlich eines aufgelöst haben.**
+
+## Die Website → ins Spiel
+
+<Endpoint method="GET" path="/api/integration/v1/chat/outbound" auth="Integration" scope="CHAT_READ">
+Auf der Website getippte Zeilen, die ins Spiel eingespeist werden sollen.
+</Endpoint>
+
+```
+GET /api/integration/v1/chat/outbound?since=8813&limit=50
+```
+
+`since` ist eine Nachrichten-ID und `limit` liegt zwischen 1 und 100 (Standard 50). Nachrichten kommen älteste zuerst zurück, und `newest` ist die ID, die du beim nächsten Mal als `since` sendest, oder `null`, wenn es keine gibt (auch wenn der Server noch keinen Relay-Raum hat).
+
+```json
+{
+  "ok": true,
+  "messages": [
+    {
+      "id": "8814",
+      "at": "2026-07-29T20:41:02.000Z",
+      "author": "Ashley",
+      "authorId": "clx…",
+      "body": "rotating to B",
+      "muted": false
+    }
+  ],
+  "newest": "8814"
+}
+```
+
+**Nur Zugangsdaten mit Server-Scope**; jede andere Art erhält `403`. Ausgeliefert wird der eigene Relay-Raum des Servers **plus** der Raum jeder laufenden Party auf diesem Server.
+
+### Der Cursor ist eine ID, kein Zeitstempel
+
+Frage mit der höchsten `id` ab, die du bereits eingespeist hast. Zwei Nachrichten können dieselbe Millisekunde teilen, und ein Zeitstempel-Cursor würde eine Zeile überspringen oder erneut liefern.
+
+Eine Seite enthält die **neuesten** `limit` Zeilen nach `since`, nicht die ältesten. Sind seit deiner letzten Abfrage mehr als `limit` Zeilen angekommen, werden die älteren übersprungen. Frage also oft genug ab, dass eine Seite die Lücke abdeckt, oder erhöhe `limit` auf 100.
+
+Ein Aufruf **ohne** `since` liefert die neueste Seite, sodass eine frisch neu gestartete Mod nicht den ganzen Verlauf ins Spiel abspielt.
+
+### Was zurückkommt
+
+Nur auf der Website verfasste Nachrichten. Zeilen, die *aus* dem Spiel kamen, sind ausgeschlossen – sie zurückzuspiegeln würde eine Schleife erzeugen – ebenso Systemzeilen, die nur unsere eigene Buchführung sind und im Spiel nichts bedeuten. Gelöschte und ausgeblendete Nachrichten sind ebenfalls ausgeschlossen.
+
+`author` ist der **Website**-Name des Verfassers, damit du die Zeile im Spiel als von der Website kommend kennzeichnen kannst statt als von einem Spieler, der daneben steht.
+
+`muted: true` bedeutet, dass der Autor beim Schreiben nicht in der Party war. Die Website stellt solche Nachrichten abgedunkelt dar, und du möchtest sie vielleicht ebenfalls überspringen oder zurücknehmen.
+
+## Der Website mitteilen, welche Befehle du annimmst
+
+<Endpoint method="POST" path="/api/integration/v1/chat/commands" auth="Integration" scope="CHAT_WRITE">
+Was dieser Server als Konsolenbefehle annimmt, damit der Chat-Editor der Website sie anbieten kann, wenn ein Mitglied `/` tippt. **Nur Zugangsdaten mit Server-Scope.**
+</Endpoint>
+
+Die Liste kommt vom Server, weil nur der Server sie hat. Ein Mitglied, das in einen weitergeleiteten Spielchat `/` tippt, tippt an einer Maschine, die wir nicht kontrollieren und deren Befehlstabelle davon abhängt, welches Spiel geladen ist und welche Module ein Betreiber installiert hat – eine fest einprogrammierte Liste wäre beim ersten Wechsel veraltet.
+
+<Params>
+  <Param name="commands" type="array" required>
+    Bis zu 256, und das Feld muss vorhanden sein. Jeder Eintrag hat einen `name` (ein Wort aus Buchstaben, Ziffern und `_ . + -`, höchstens 64 Zeichen, ohne Präfix) sowie optional `usage` (`<map_id>`, `[reason]`, höchstens 128), eine einzeilige `description` (höchstens 256), `chatAllowed` (ein Boolean, `false`, wenn weggelassen) und `permission` (höchstens 64).
+  </Param>
+  <Param name="prefix" type="string">
+    Das Präfix, das Mitglieder davor tippen, höchstens 4 Zeichen – **nur für die Beschriftung des Menüs**. Der eigene Auslöser der Website ist `/` und bleibt `/`, was auch immer hier steht: Es geht darum, was die Tastatur eines Mitglieds tut, nicht was dein Server parst. Ein Server mit dem Präfix `!` bekommt hier trotzdem ein `/`-Menü und erhält die erwartete Zeile, weil das Relay das Präfix beim Eingang schreibt.
+  </Param>
+</Params>
+
+<Callout type="warning" title="Nichts, was du hier sendest, ist eine Berechtigung">
+Dein Server entscheidet jedes Mal anhand seiner eigenen Admin-Datei, was ein bestimmtes Mitglied ausführen darf. `permission` und `chatAllowed` sind **Text für das Menü**. Eine Meldung, die behauptet, ein Befehl brauche nichts, gewährt daher nichts – und genau diese Eigenschaft macht es überhaupt sicher, diese Liste von einem externen Programm anzunehmen.
+</Callout>
+
+Die Nutzlast ist **absolut, nicht inkrementell**: Sie ersetzt, was wir gespeichert haben. Ein Befehl, den ein Betreiber entfernt hat, muss aus dem Menü verschwinden, und eine Zusammenführung kann das nicht ausdrücken. Mit einer leeren Liste schaltet ein Server das Menü ab.
+
+Zwei Dinge auf unserer Seite sind wissenswert. Namen werden vor dem Schreiben ohne Beachtung der Groß-/Kleinschreibung dedupliziert, sodass eine Nutzlast mit `map` und `Map` nicht den ganzen Stapel scheitern lässt – sonst würde es für einen Betreiber wie „die Website lehnt meine Befehlsliste ab“ statt „du hast einen doppelt aufgeführt“ aussehen. Und das Ersetzen ist eine einzige Transaktion, sodass ein Server, der meldet, während ein Mitglied das Menü offen hat, ihm nie erst eine leere und dann eine volle Liste zeigen kann.
+
+Zugangsdaten mit App-Scope werden mit `403` abgelehnt: Sie decken jeden Server der App ab, und eine darunter gepostete Befehlsliste gehörte zu keinem Server. Die Antwort ist `{ "ok": true, "count": 12 }`, die Zahl der Befehle, die nach dem Entfernen der Duplikate übrig sind.
+
+## Aufbewahrung
+
+Weitergeleiteter Chat hat **keine Obergrenze pro Meldung**, und das ist kein Versehen: Weiterleiten ist der Zweck des Endpunkts, die einzige ehrliche Grenze ist also deine Anfragerate.
+
+Begrenzt wird er stattdessen vom anderen Ende: Ein Aufräumjob kürzt weitergeleitete Zeilen nach einem Aufbewahrungsfenster, standardmäßig 30 Tage.
+
+<Callout type="warning" title="Behandle das Chat-Relay nicht als dauerhaften Speicher">
+Ist eine Zeile über den Raum hinaus wichtig, in dem sie gesagt wurde, behalte deine eigene Kopie.
+</Callout>
+
+<Related>
+- [Parties](/learn/api/integration/parties)
+- [Ein Spiel integrieren](/learn/parties/integration)
+</Related>

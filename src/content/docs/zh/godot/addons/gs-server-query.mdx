@@ -1,0 +1,204 @@
+---
+title: gs-server-query
+description: "服务器查询的服务端：带质询、分区段、可条件轮询、浏览器也能访问的 DQP，以及完整的 A2S，两者都由同一份快照在一个或两个套接字上应答。"
+navTitle: gs-server-query
+order: 152
+badge: new
+keywords:
+  - "query"
+  - "A2S"
+  - "DQP"
+  - "server browser"
+  - "challenge"
+  - "amplification"
+  - "tracker"
+  - "WebSocket"
+source:
+  - dev02:godot/gs-server-query/README.md
+---
+
+服务器回答“谁在里面、你在跑什么、值不值得加入”——既用追踪器早已会说的协议，也用一个真正能说出游戏所知内容的协议。
+
+需要 `gs-core` 和 [`gs-server`](/learn/godot/addons/gs-server)。
+[`gs-stats`](/learn/godot/addons/gs-stats) 是可选的，源码中从不点名它；与它的桥接采用鸭子类型。
+
+## 五分钟上手
+
+```gdscript
+var host := GSQueryHost.new()
+host.app_url = "your-app-url"   # the app's URL segment on the website
+server.add_child(host)          # finds the server and plugs itself in
+```
+
+这就是全部的接入工作。gs-server 有一个挂钩
+`attach_query_host`，这里把它填上。没有挂接查询主机的服务器
+在查询端口上什么都不回答，而且 **gs-server 不点名本插件中的任何东西**
+——正因如此，部署时可以不带它。
+
+## 两种协议，一个答案
+
+两者读取同一份快照，因此在服务器人数上永远
+不会不一致。
+
+| | **DQP**（GS 查询协议） | **A2S** |
+| --- | --- | --- |
+| 默认 | 开启 | 关闭 |
+| 传输 | UDP，启用时还有 WebSocket | 仅 UDP |
+| 主体 | JSON | 按位置排列的打包字节 |
+| 可扩展 | 加一个字段 | 弄坏所有解析器 |
+| 质询 | 总是，绑定地址 | 自 2020 年起 |
+| 游戏状态 | 一整个区段 | `keywords` 里的子字符串 |
+| 条件轮询 | 支持（`if_rev`） | 不支持 |
+| 浏览器可访问 | 可以 | 永远不行 |
+| 现有工具 | 没有 | 二十年的积累 |
+
+最后一行是这里保留 A2S 的唯一理由，而这个理由足够好。
+每个服务器列表站点、聊天机器人和可用性监控都只会说 A2S，
+别的不会——所以**这里实现了完整的 A2S**，每一种请求和每一个附加数据字段，
+而不是子集。
+
+## 一个套接字，还是两个
+
+两种协议靠前四个字节区分（`FF FF FF FF` 是
+A2S，`DQP1` 不是），所以两者可以在**同一个** UDP 端口上应答。这很重要，
+因为游戏端口是追踪器唯一会尝试的端口。
+
+```gdscript
+config.query_enabled = true
+config.a2s_enabled = true
+config.query_port = 0      # 0 -> the A2S port, so one socket serves both
+config.a2s_port = 0        # 0 -> the game port
+```
+
+给它们不同的端口，它们就分别绑定。给它们同一个，
+DQP 绑定它，并把属于 A2S 的数据报交给 A2S。两种安排都不会
+改变任何一种协议的任何一个字节。
+
+<Callout type="warning" title="不共享游戏端口的 UDP 传输会独占端口">
+在 gs-server 的默认传输（`GSTransportDual`）之后，两种协议共享传输层的 UDP 套接字：`share_udp_port` 把它们注册到其分发器上，不会绑定第二个套接字。只有没有分发器的 UDP 传输（纯 ENet）或另一个进程仍会占用端口，因此绑定失败，日志会说明。把 `query_port` 设为空闲端口——同时要知道多数追踪器不会去那里查。
+</Callout>
+
+A2S 版本字段在已知时携带运行中游戏的版本（`game_version`），否则回退到框架的 `version`。以前无论服务器是哪个发布版本，它回答的都是框架常量。
+
+## 为什么每个查询都要质询
+
+UDP 源地址极易伪造，而查询是一个小请求换来
+大响应：正是放大器的形状。把受害者地址填进源字段发一个 30
+字节的包，没有防护的服务器就会
+给受害者寄去一千字节。
+
+所以未经质询的请求只得到一个 cookie，别无其他，而且这个
+回复**比引发它的请求还小**。该 cookie 是
+`HMAC(secret, address|port|bucket|width)`，绑定在它寄往的地址和端口上，
+因此伪造者永远收不到，也就永远无法出示。
+
+**不存储任何东西。** 质询表本身就是耗尽内存的攻击目标——
+从一百万个伪造地址索要一百万个质询，服务器就得全部
+留着。这里无论如何只保存一个 32 字节的密钥，原理与
+SYN cookie 相同。
+
+质询之前的速率限制同理，它只能以一个无人证明过的地址作键。`GSQueryLimiter` 在桶重新填满后丢弃它，并且超过 `max_tracked` 个地址后把所有未知地址放进一个共享的溢出桶——这样来自一百万个伪造地址的洪水就无法让它的表无限增长，而简单的按地址令牌桶会任其增长。
+
+## 查询可以要什么
+
+按名称指定区段，随意挑选：
+
+| | |
+| --- | --- |
+| `info` | 身份、人数、地址——服务器浏览器用它列出服务器 |
+| `players` | 每个玩家一行，由 `query_player_detail` 控制 |
+| `rules` | 允许查询者查看的服务器变量 |
+| `game` | 游戏通过 `GSQueryProvider` 提供的任何内容 |
+| `teams` | 各阵营及其人数（存在队伍名单时） |
+| `rotation` | 当前内容、下一项，以及本服务器还运行什么 |
+| `perf` | tick、帧时间、内存、运行时长 |
+| `build` | 引擎、服务器和平台版本 |
+| `stats` | 已声明的统计、其结构和全服总计 |
+| `player_stats` | 按玩家的统计——除非运营者配置，否则关闭 |
+
+`info.connecting` 是 A2S 没有位置容纳的字段，它区分了
+“空服务器”和“没人能顺利加入的服务器”。
+
+## 轮询几乎免费
+
+每个响应都带一个修订号，**只有当有意义的内容发生变化时**
+它才改变。追踪器发送自己持有的修订号，若
+什么都没变，只收到四十个字节。
+
+```json
+{"sections": ["info", "players"], "if_rev": 41}
+```
+
+运行时长和整个 `perf` 区段被排除在推导修订号的哈希之外。
+它们每次重建都会变化，若纳入哈希，
+修订号就连一个字节也省不下来。
+
+## 浏览器也能用
+
+开启 `query_websocket` 后，同一协议以普通 JSON 文本帧
+提供：
+
+```js
+const ws = new WebSocket("ws://example.com:27018");
+ws.onopen = () => ws.send(JSON.stringify({ sections: ["info", "players"] }));
+ws.onmessage = e => console.log(JSON.parse(e.data));
+```
+
+网页无法打开 UDP 套接字，所以无论如何都说不了 A2S——
+而“点链接即玩”需要一个能产生链接的服务器列表。
+
+## 贡献你的游戏状态
+
+A2S 只有四个固定问题。放不进去的东西——回合号、
+各队比分、下一张地图、大厅的准备人数——历来都是
+以 `r3,t1:8,t2:5` 的形式偷偷塞进关键字字符串，然后听天由命。在这里它是
+独立的区段。
+
+```gdscript
+class FcQuery extends GSQueryProvider:
+    func _provider_name() -> String:
+        return "fc"
+
+    func _contribute(snapshot: GSQuerySnapshot) -> void:
+        snapshot.info["bots"] = match_state.bot_count()
+        snapshot.contribute_game({
+            "phase": match_state.phase_name(),
+            "round": match_state.round_number,
+            "time_left": match_state.seconds_remaining(),
+        })
+
+GSRegistry.get_service(&"gs_query_source").add_provider(FcQuery.new())
+```
+
+**最能说明问题的是机器人数量。** 服务器框架
+无从知道它——机器人是游戏概念，服务器从未见过它连接
+——所以它只能通过提供者进入 A2S 的机器人字节、DQP 的 `info.bots`
+和给 backbone 的统计报告。
+
+**地图也由游戏来说。** `info.map` 和 A2S 的地图字段是 gs-server 的 `GSGameManager.reported_map()`：运行中的游戏用 `set_current_map` 上报的地图，未上报时则为游戏的显示名称。上报地图会对查询源调用 `invalidate()`，丢弃缓存的快照，使下一个响应用新地图重建。
+
+## 统计（可选）
+
+`GSQueryStats` 在不点名 [gs-stats](/learn/godot/addons/gs-stats) 的情况下
+与它桥接。三类问题：这台机器启动以来做了什么、
+把机器上所有人加总的公开统计，以及每个玩家一行。
+
+前两类默认开启，不识别任何人。**第三类默认关闭，而且
+只靠一个布尔值无法开启**：游戏自行选择统计玩家的键，
+而没有任何地方记录是哪一个，所以发布行数据还需要 `player_key_format`
+（或解析器）。键本身绝不发布——行里携带的是
+玩家列表本来就带有的显示名称和 userid。
+
+## 线路协议规范
+
+`addons/gs_server_query/PROTOCOL.md` 足以让人用任何语言
+编写客户端，文末附一个约三十行的 Python 实现。
+[gs-browser](/learn/godot/addons/gs-browser) 是面向 Godot 项目的
+客户端部分。
+
+<Related>
+- [gs-server](/learn/godot/addons/gs-server)：它挂接的对象
+- [gs-browser](/learn/godot/addons/gs-browser)：发起查询的一端
+- [gs-server-security](/learn/godot/addons/gs-server-security)：暴露端口需要的另一样东西
+- [进入列表](/learn/servers/listing)：本站自带的浏览器及其查询方式
+</Related>

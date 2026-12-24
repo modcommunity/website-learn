@@ -1,0 +1,101 @@
+---
+title: Matchmaking
+description: De filters die een host instelt, hoe de zoektocht breder wordt als niets past, en waarom hij in rondes draait in plaats van in één keer.
+order: 40
+keywords:
+  - "lobby"
+  - "wachtrij"
+  - "game zoeken"
+  - "filters"
+  - "deelnemen"
+  - "groep"
+  - "sessiebrowser"
+source:
+  - prisma/models/party.prisma
+  - prisma/models/party-search.prisma
+---
+
+"Zoek ons een server" is een filter over de servertabel. De criteria staan op de **party**, niet op elke zoekopdracht: de host stelt ze één keer in, de leden zien tijdens het zoeken waarnaar wordt gezocht, en opnieuw proberen na een mislukte zoektocht dwingt niemand alles opnieuw te typen.
+
+## Een zoektocht starten
+
+1. Selecteer als host **Party starten**. Het venster zegt "We'll find the best server for everyone here."
+2. Kies **Een server zoeken** om te zoeken, of **De huidige server gebruiken** als je er al een hebt ingesteld.
+3. Onder **Waar zoeken we naar?** kun je instellen: continenten, landen, categorieën, tags, servernaam bevat, voorkeursmap, voorkeursmodus, benodigde vrije plekken, maximaal aantal spelers, alleen lege servers, alleen officiële servers, servers met wachtwoord overslaan, automatisch bij de winnaar aansluiten, rustige servers verkiezen, alleen recent gecontroleerde servers.
+4. Volg de fases. **Stoppen met zoeken** annuleert. **Hier spelen** neemt de gevonden server.
+
+De getoonde fases zijn, in volgorde: alles wat je vroeg; tags en naamfilter negeren; verder dan je gekozen landen; elke regio, elke categorie; de bezettingsfilters laten vallen; overal waar nog plek is voor één meer.
+
+![Het venster Start the party met filters voor continenten, landen, categorieën, tags, map, modus en spelersaantal](/learn/img/parties/start-party-dialog.webp)
+
+## Harde filters
+
+Deze **sluiten** servers die niet passen **uit**.
+
+| Criterium | Leeg betekent |
+| --- | --- |
+| `matchRegions` | Overal |
+| `matchCountryIds` | Elk land binnen de gekozen regio's |
+| `matchCategoryIds` | De eigen categorie van de party, als die er is; anders elke |
+| `matchTags` | Geen tagfilter. De server moet **alle** vermelde tags dragen |
+| `matchKeyword` | Geen naamfilter |
+| `matchMinSlots` | `0` betekent "genoeg voor deze party" — op zoekmoment omgezet naar het actuele aantal leden, dus het blijft kloppen als mensen aansluiten |
+| `matchMaxPlayers` | Geen bovengrens voor de huidige bezetting |
+| `matchEmptyOnly` | Uit. Aan: alleen servers met niemand erop |
+| `matchOfficialOnly` | Uit |
+| `matchNoPassword` | Standaard **aan** — een party kan niet binnenlopen op een server waarvoor hij geen inloggegevens heeft, en de host kan die nergens invullen |
+| `matchFreshOnly` | Standaard **aan** — de querygegevens van de kandidaat moeten recent zijn |
+
+De app is geen criterium, omdat een party er al een heeft die onveranderlijk is. De categorie is standaard die van de party; `matchCategoryIds` bestaat zodat een host daarbuiten kan **verbreden**.
+
+<Callout type="info" title="Tags worden op naam vergeleken, niet op id">
+Dat is wat een host typt en waarmee het tagsysteem werkt. Een id zou hier breken zodra twee apps een tag hetzelfde spellen.
+</Callout>
+
+`matchFreshOnly` staat aan omdat het hele punt van een server kiezen is dat er plek is wanneer de party aankomt, en een spelersaantal van vier uur geleden zegt daar niets over.
+
+## Zachte voorkeuren
+
+Deze **rangschikken** in plaats van uit te sluiten.
+
+<Params>
+  <Param name="matchPreferEmpty" type="boolean" default="true">
+    Rustige servers boven drukke plaatsen.
+
+    Standaard aan, omdat een party een groep is die **samen** wil spelen, en acht mensen op een server met veertig vreemden zetten is dat niet. Uitzetten herstelt de omgekeerde voorkeur — het juiste antwoord voor een host die een game zoekt om bij *aan te sluiten* in plaats van een ruimte om te vullen.
+
+    Anders dan `matchEmptyOnly`, dat alles met een speler erop **weigert** en regelmatig helemaal niets vindt.
+  </Param>
+  <Param name="matchMapName">
+    Voorkeursmap, vergeleken met de laatst gemelde waarde van de server. Zacht, want een server tussen twee maps is nog steeds de juiste server.
+  </Param>
+  <Param name="matchGameMode">
+    Voorkeursspelmodus. Zacht, om dezelfde reden.
+  </Param>
+  <Param name="matchAutoAssign" type="boolean" default="true">
+    De winnende server automatisch toewijzen. Uit betekent dat de zoektocht toch draait en meldt wat hij vond, en de host kiest.
+  </Param>
+</Params>
+
+## De zoektocht draait in rondes
+
+Een zoektocht is niet één query. Hij draait in **rondes**, en elke ronde versoepelt de criteria van de host een stap.
+
+Dat is geen opvulling om een spinner druk te laten lijken. Een host die een lege officiële server in één land met drie tags vraagt, krijgt meestal niets, en het eerlijke antwoord is niet "geen servers" maar *"geen die aan alles voldoet; dit komt het dichtst in de buurt"*. Stap voor stap door de ladder maakt de verbreding **zichtbaar** in plaats van stilletjes te negeren wat is ingetypt.
+
+Elk comfortfilter, ook `matchFreshOnly`, wordt door de ladder versoepeld en is niet absoluut. Een game waarvan de servers zelden worden gescand, krijgt dus toch een antwoord; alleen met een waarschuwing erbij.
+
+## Waarom een zoektocht een rij is
+
+Een zoektocht heeft een verstreken tijd en een status, die beide zichtbaar moeten zijn voor **elk lid** van de party en de browsertab moeten overleven die hem startte. Daarom wordt hij opgeslagen en niet in componentstatus bijgehouden.
+
+De rondes worden aangedreven door de **polling die het venster al doet**, niet door een achtergrondtaak. Een achtergrondtaak zou een herstart van het proces moeten overleven, en een party waarvan de zoektocht stil was gestorven, zou eeuwig in de zoekfase blijven zonder iets om hem te herstarten. Een ronde die door polling wordt aangedreven, kan niet langer leven dan wat ernaar kijkt, en de opschoning van inactieve sessies sluit alles wat is achtergelaten.
+
+## Terwijl de zoektocht loopt
+
+De fase van de party is `SEARCHING`. Is hij klaar, dan gaat de party naar `READY` met een toegewezen server, of terug naar `LOBBY` met een bericht over wat er is gevonden.
+
+<Related>
+- [Levenscyclus](/learn/parties/lifecycle)
+- [Hoe scannen werkt](/learn/servers/scanning) — waar de actualiteit vandaan komt
+</Related>

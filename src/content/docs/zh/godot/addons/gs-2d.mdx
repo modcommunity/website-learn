@@ -1,0 +1,110 @@
+---
+title: "gs-2d"
+description: "确定性、命令驱动的 2D 移动与世界层：三种移动手感、支撑数千实体的空间哈希、确定性撒布场和 Vector2 复制规格。"
+navTitle: "gs-2d"
+order: 310
+keywords:
+  - "2D"
+  - "top-down"
+  - "twin stick"
+  - "grow by eating"
+  - "blob"
+  - "mass"
+  - "spatial hash"
+  - "grid"
+  - "scatter"
+  - "arena"
+source:
+  - dev02:godot/gs-2d/README.md
+  - dev02:godot/gs-2d/CLAUDE.md
+  - dev02:godot/gs-2d/docs/design.md
+---
+
+[`gs-player-controller`](/learn/godot/addons/gs-player-controller) 的 2D 对应物，遵循同一约定：**模拟是 `GS2DCommand` 的纯函数。** 没有设备、时钟、节点或随机性。预测移动的客户端、重新执行的服务器和对账回放都到达同一位置。
+
+需要 `gs-core`。
+
+```gdscript
+var arena := GS2DArena.new()
+arena.bounds = Rect2(Vector2(-2000, -2000), Vector2(4000, 4000))
+add_child(arena)
+
+var player := GS2DController.new()
+player.tunables = GS2DTunables.blob()
+add_child(player)
+player.attach(arena, session_id)
+
+player.simulate_tick(tick, 1.0 / 60.0)
+arena.sync_grid()
+
+for id in arena.overlapping(state.position, state.radius, my_id):
+    ...
+```
+
+<Callout type="info" title="指针在上网络之前先解析">
+在没有窗口和摄像机的服务器上，屏幕坐标毫无意义，因此 `GS2DSampler` 把它变成**方向和世界距离**。正是这一决定让吃了就长大的游戏可预测；发送*点*而非方向，让分裂玩家的各部分能朝彼此靠拢并合并，仅靠方向做不到。
+</Callout>
+
+## 包含内容
+
+| | |
+| --- | --- |
+| `GS2DCommand` | 玩家的请求。针对恶意客户端发来的一切做了清洗。 |
+| `GS2DState` | 位置、速度、朝向、半径、质量。可快照、可回放。 |
+| `GS2DTunables` | 怎么移动。`topdown()`、`thrust()` 或 `blob()`。 |
+| `GS2DMassRules` | 质量如何变成大小、速度和吃掉别人的权利。 |
+| `GS2DAdminModifiers` | 穿墙、冻结和速度档位，存于状态中，客户端同样预测。 |
+| `GS2DMotor` | 模拟本身。纯函数、确定性、无节点。 |
+| `GS2DBody` | 碰撞对象。有界场地用 `Flat`，其余用 `Physics`。 |
+| `GS2DGrid` | 均匀空间哈希。两千个实体，局部查询。 |
+| `GS2DScatter` | 按种子布置的豆粒场，每 tick 按预算补充。 |
+| `GS2DArena` | 世界：边界、网格、兴趣矩形、出生点。 |
+| `GS2DController` | 驱动一个实体。本地、命令或远程。 |
+| `GS2DSampler` | 设备转命令。唯一读取输入之处。 |
+| `GS2DCameraRig` | 跟随、随大小缩放、不出世界。 |
+| `GS2DNetSync` | 复制什么，且不点名任何 `gs-net` 类型。 |
+| `GS2DConfig` | 全部分层配置，带 `apply_to_controller` / `apply_to_scatter`。 |
+
+## 吞噬类游戏赖以平衡的三个关系
+
+`GS2DMassRules` 把三者放在一处，因为它们必须一致：绘制半径与吞食半径来自不同公式的球，会肉眼可见地压住吃不掉的东西。
+
+- **半径按 质量^0.5 增长。** 面积是半径平方，质量翻倍则宽度为 √2 倍，所以两个小球等于一个大球。
+- **速度按 质量^-0.44 下降，有下限。** 没有下限，长时间运行的服务器上最大的球几乎静止，那不是挑战，而是一个已经不玩的玩家。
+- **吃需要比例*和*重叠。** `can_eat` 一次调用同时检查，因为分开检查的游戏终会只查一个，通常漏掉距离，结果任意距离都能吃。
+
+## 游戏接入点
+
+<Params>
+  <Param name="GS2DTunables">
+    三个预设及其背后的全部数值。加速度、阻力、转向速率、最大速度，以及马达运行哪种手感。
+  </Param>
+  <Param name="GS2DMassRules">
+    成长、速度衰减、吞食比例、衰减、分裂与合并规则。喷射质量是命令按钮（`BUTTON_EJECT`）；其作用由游戏决定。吃了就长大的预设是 `GS2DMassRules.cell_eating()`；旧名仍可作为弃用别名使用。
+  </Param>
+  <Param name="GS2DBody 子类">
+    `move`、`overlaps`、`describe`。**`GS2DBodyFlat` 是生产后端**：场地是矩形，解析计算比物理服务器便宜，且客户端与服务器结果逐位一致，物理查询永远做不到。`GS2DBodyPhysics` 用于不做预测的实体和单机，并如此注明。
+  </Param>
+  <Param name="GS2DSampler">
+    也可以自己构造 `GS2DCommand`，供机器人或回放使用。
+  </Param>
+  <Param name="GS2DScatter.adopt()">
+    接收端必须**沿用**收到的索引而不是自行分配，否则两台机器会布置出不同的场。`reseed()` 分配单调递增索引，新场的 id 排在旧场*旁边*，调用方需移除旧的。
+  </Param>
+  <Param name="GS2DConfig">
+    `apply_to_controller` 和 `apply_to_scatter` 把文档中的字段放到应在位置。
+  </Param>
+  <Param name="信号">
+    `simulated`, `collided`, `mass_changed`, `entity_registered`, `entity_forgotten`.
+  </Param>
+</Params>
+
+<Callout type="warning" title="长大也是移动">
+贴墙的细胞吃到豆粒会变宽，边缘伸出场地，因为马达只限制*正在移动*的细胞。实测超出墙 2.8 个单位。
+</Callout>
+
+<Related>
+- [`gs-player-controller`](/learn/godot/addons/gs-player-controller)
+- [`gs-net`](/learn/godot/addons/gs-net)
+- [game-hungario](/learn/godot/games#game-hungario)：本插件为它而建
+</Related>

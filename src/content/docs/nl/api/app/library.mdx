@@ -1,0 +1,117 @@
+---
+title: "Bibliotheek"
+description: "Abonnementen, installaties en downloadmomentopnamen: wat de app synchroon houdt en wat ze bewust nooit verstuurt."
+order: 30
+source:
+  - src/types/app-api/contract.ts
+  - src/app/api/app/v1
+---
+
+## Abonnementen
+
+<Endpoint method="GET" path="/api/app/v1/subscriptions" auth="Token">
+De bibliotheek, als delta of als volledige lijst. Beperkt tot 120 per minuut.
+</Endpoint>
+
+Query: `since` (de laatste `revision` die je kreeg) en `limit` (1 tot 200, standaard 200). Het antwoord is `{ items, removed, revision, full }`. `removed` somt de ids op van abonnementen die je moet verwijderen. Elk item bevat `kind`, `itemId`, `name`, `description`, `image`, `webUrl`, `app`, de schakelaars `autoUpdate`, `notifyUpdates` en `paused`, `viaCollectionId` (gezet wanneer een collectie het heeft aangemaakt), `installable` en `release` met de `version` en het `file` (`url`, `size`, `sha256`, `name`) van de nieuwste release.
+
+Drie soorten kun je je op abonneren, en de gesloten lijst is wezenlijk: `asset`, `mod`, `collection`. Een server installeer je niet; van een artikel bewaart een apparaat geen kopie.
+
+### Synchroniseren met een revisiemarkering
+
+Het antwoord bevat een monotone **revisie**, die de app bij de volgende poll terugstuurt. De server antwoordt met alles wat sindsdien is veranderd.
+
+Daardoor kan een apparaat elke minuut pollen zonder de hele bibliotheek over te zetten, en verschijnt een abonnement dat in de **browser** is aangemaakt binnen één poll op de desktop.
+
+Een antwoord kan zich ook **volledig** noemen in plaats van een delta, wat de app vertelt dat ze alles mag weggooien wat ze heeft en niet in de lijst staat.
+
+<Callout type="info" title="Een abonnement kan naar niets installeerbaars wijzen">
+Het bestand waarnaar een abonnement verwijst is **nullable**, omdat een abonnement de release waarvoor het is gemaakt overleeft: een item waarvan de enige release later wordt verborgen, heeft nog steeds een actief abonnement, en de app moet het tonen als ‘nog niets om te installeren’ in plaats van de hele lijst niet te kunnen verwerken.
+</Callout>
+
+<Endpoint method="POST" path="/api/app/v1/subscriptions" auth="Token">
+Abonneren of afmelden. Beperkt tot 60 per minuut, duurzaam.
+</Endpoint>
+
+```json
+{ "kind": "mod", "itemId": 123, "subscribed": true }
+```
+
+`subscribed` is optioneel en schakelt om wanneer je het weglaat. Het antwoord is `{ subscribed, propagated, skipped }`: bij een collectie is `propagated` het aantal itemabonnementen dat is aangemaakt (of bij afmelden verwijderd) en `skipped` het aantal dat niet lukte. Een item waarop je je niet kunt abonneren geeft `400 not_installable` met een bericht dat de app ongewijzigd kan tonen; een ontbrekend of verborgen item geeft `404 not_found`.
+
+<Endpoint method="POST" path="/api/app/v1/subscriptions/prefs" auth="Token">
+Voorkeuren per abonnement. Beperkt tot 60 per minuut, duurzaam.
+</Endpoint>
+
+Stuur `kind`, `itemId` en een of meer van de booleans `autoUpdate`, `notifyUpdates` en `paused`; het antwoord is `{ "ok": true }`. Voorkeuren voor een item waarop je niet bent geabonneerd geven `404 not_found`.
+
+Je abonneren op een collectie maakt namens jou itemabonnementen aan; die onthouden welke collectie ze heeft gemaakt, zodat het opruimen klopt. Een item kan zich met `subDisabled` volledig onttrekken aan installaties met één klik; zie [Abonnementen](/learn/account/subscriptions).
+
+## Installaties
+
+<Endpoint method="GET" path="/api/app/v1/installs" auth="Token">
+De sandboxen op de machines van dit account, als `{ installs: [...] }`. Een optionele query `appId` beperkt het tot één game. Beperkt tot 120 per minuut.
+</Endpoint>
+
+<Endpoint method="POST" path="/api/app/v1/installs" auth="Token">
+Maak een sandbox aan. Antwoordt `201` met de installatie. Beperkt tot 20 per 5 minuten, duurzaam.
+</Endpoint>
+
+`PATCH` op hetzelfde pad werkt er een bij (60 per minuut, duurzaam) en `DELETE` verwijdert haar (30 per 5 minuten, duurzaam) met `{ "deleted": true }`. De body van `POST` neemt `appId`, `name` (1 tot 64 tekens) en optioneel `description`, `gameVersion`, `loader`, `isDefault`, `strategy`, `environment` en een `launch`-blok met `args`, `env` en `options`. `PATCH` en `DELETE` identificeren de sandbox via `id` in de body; `PATCH` kan ook `description`, `gameVersion` en `loader` leegmaken met `null`, en neemt `playedSeconds` (tot een dag) om bij de speeltijd van de installatie op te tellen. Een game die de officiële app niet kan beheren geeft `400 app_unsupported`, meer dan 50 installaties voor één game `400 too_many`, en een installatie die niet van jou is of niet bestaat `404 not_found`.
+
+<Endpoint method="POST" path="/api/app/v1/installs/items" auth="Token">
+Voeg een item toe aan een installatie.
+</Endpoint>
+
+De body is `installId`, `kind` (`asset`, `mod` of `collection`), `itemId` en optioneel `enabled` en `order`. `PATCH` op hetzelfde pad wijzigt `enabled` of `order` (240 per minuut) en `DELETE` verwijdert het item (120 per minuut); `POST` is 120 per minuut, allemaal duurzaam. Elk antwoordt met de volledige bijgewerkte installatie. Een ontbrekend item of ontbrekende installatie geeft `404 not_found`, en een installatie bevat hoogstens 1.000 items (`400 too_many`).
+
+Een installatie is een game, een set uitgerolde items en startopties.
+
+### Uitrolstrategie
+
+Hoe de app de bestanden van een sandbox voor de game zet:
+
+| Strategie | |
+| --- | --- |
+| `direct` | Kopieert naar de gamemap en maakt een back-up van wat is verdrongen |
+| `hardlink`, `symlink` | Laten de gamemap uit verwijzingen bestaan |
+| `usvfs` | API-hooking tijdens runtime: gedeclareerd, nog niet geïmplementeerd |
+
+De server accepteert `direct`, `hardlink`, `symlink` en `usvfs` en gebruikt standaard `hardlink`; een waarde die hij niet herkent is **niet fataal voor de app**: die valt terug op haar eigen standaard. Zo kan een nieuwe strategie in de app verschijnen voordat ze hier verschijnt.
+
+### Omgeving
+
+`client`, `server` of `shared` (standaard `client`). Geen versiering: ze bepaalt welke mods voor de sandbox worden aangeboden en welke eigen opties van de game worden getoond. Een dedicated server en de game van een speler zijn dezelfde bestanden anders gerangschikt, en een beheerder die ze niet kan onderscheiden biedt iedereen beide helften van elke lijst aan.
+
+`shared` accepteert beide, wat de omgeving `ALL` van een mod betekent.
+
+### Startopties
+
+Elk veld is optioneel en elk heeft een ‘laat zoals het is’-betekenis. Het zijn `graphics` (`default`, `low`, `medium`, `high`, `ultra`), `windowMode` (`default`, `windowed`, `borderless`, `fullscreen`), `width`, `height`, `monitor`, `fpsLimit` (0 voor geen), `vsync`, `memoryMb`, `hideOnLaunch` en `confirmUpdates`, elk op bereik gecontroleerd, naast `launch.args` (tot 64) en `launch.env`. De verreweg meest voorkomende installatie overschrijft niets, en een launcher die iemand die er nooit om vroeg stilzwijgend 1920×1080 opdringt, is erger dan een zonder enige instelling.
+
+Wat elke sleutel voor een bepaalde game **betekent**, bepaalt de startplugin van die game, niet deze API.
+
+## Downloads
+
+<Endpoint method="GET" path="/api/app/v1/downloads" auth="Token">
+Wat elk apparaat van deze gebruiker aan het downloaden is, als `{ devices: [...] }`, het laatst gehoorde eerst en hoogstens 25. Elk apparaat heeft een `deviceName`, `isThisDevice`, de aantallen `active`, `queued`, `paused`, `failed` en `finished`, `speedBps`, `remainingBytes`, tot 25 `items` (`id`, `label`, `status`, `done`, `total`, `speedBps`) en `updatedAt`. Beperkt tot 120 per minuut.
+</Endpoint>
+
+<Endpoint method="POST" path="/api/app/v1/downloads" auth="Token">
+De app meldt haar wachtrij (antwoordt `{ "ok": true }`). Beperkt tot 600 per 5 minuten.
+</Endpoint>
+
+De rij is gekoppeld aan het token, dus twee machines zijn twee rijen en uitloggen op één machine verwijdert haar rij. Een sessie die niet aan een apparaat is gekoppeld geeft `400 no_device`, en een inmiddels uitgelogd apparaat `401 no_device`. `DELETE` op hetzelfde pad wist de rijen van het account (`{ "cleared": true }`, 60 per 5 minuten).
+
+Iemand start een modpack van 40 GB op de desktop en wil daarna op de telefoon weten of het klaar is. Er is geen andere manier om dat te beantwoorden: alleen de app weet het, en ze is niet bereikbaar van buiten de machine waarop ze draait. Dus meldt ze het, en hier staat het laatste wat ze heeft gezegd.
+
+<Callout type="warning" title="Dit is een weergavemomentopname, geen wachtrij">
+Ze stuurt nooit een download aan. De wachtrij leeft op het apparaat en is voor alles leidend; dit wordt bij elke melding overschreven en mag verloren gaan.
+</Callout>
+
+Let op wat een downloadrij **niet** bevat: geen URL, geen bestandssysteempad, geen apparaat-ID behalve het eigen label van de gebruiker voor de machine. Een pad zou iemands gebruikersnaam en schijfindeling in een rij zetten.
+
+<Related>
+- [Abonnementen en de app](/learn/account/subscriptions)
+- [Collecties](/learn/content/collections)
+</Related>

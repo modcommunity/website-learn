@@ -1,0 +1,147 @@
+---
+title: "Releases y actualizaciones"
+description: "Cómo la aplicación de escritorio sabe que hay una versión más nueva de sí misma, cómo resuelve una compilación instalable para la máquina en la que está y cómo la CI publica una release."
+navTitle: "Releases y actualizaciones"
+order: 50
+badge: updated
+keywords:
+  - "updater"
+  - "update"
+  - "tauri"
+  - "manifest"
+  - "signature"
+  - "native build"
+  - "install"
+  - "CI"
+  - "release"
+source:
+  - src/app/api/app/v1/version
+  - src/app/api/app/v1/update/[target]/[arch]/[current]
+  - src/app/api/app/v1/apps/[id]/build
+  - src/app/api/app/v1/releases
+  - src/types/app-api/contract.ts
+---
+
+Cuatro endpoints, que responden a cuatro preguntas distintas fáciles de confundir:
+
+| | Pregunta |
+| --- | --- |
+| [`/version`](#hay-una-aplicación-más-nueva) | ¿Hay una aplicación más nueva? — para un banner. |
+| [`/update/…`](#dame-la-aplicación-más-nueva) | Dame la aplicación más nueva. — para el actualizador. |
+| [`/apps/:id/build`](#dónde-está-la-compilación-de-este-juego) | ¿Dónde está la compilación de *este juego* para esta máquina? |
+| [`/releases`](#publicar-una-release) | Aquí hay una nueva release de la app. — para la CI, no para clientes. |
+
+## ¿Hay una aplicación más nueva?
+
+<Endpoint method="GET" path="/api/app/v1/version">
+La aplicación de escritorio más reciente que existe. **Sin autenticación**, porque una app sin sesión iniciada es el estado normal de una recién instalada; limitado a 60 por minuto.
+</Endpoint>
+
+La respuesta es `{ "latest": "1.4.0", "download": "https://…" }`. `latest` es `null` hasta que se haya publicado una release, y `download` es `null` salvo que la URL del operador sea `https`, ya que se entrega al abridor del sistema operativo. Una cadena de versión y una página de descarga. Sin URL de artefacto, sin firma y sin suma de comprobación: este es el endpoint que hay detrás de un *banner*, y la app compara su propia versión con `latest` para decidir si lo muestra.
+
+## Dame la aplicación más nueva
+
+<Endpoint method="GET" path="/api/app/v1/update/{target}/{arch}/{current}">
+El manifiesto del actualizador. **Sin autenticación.**
+</Endpoint>
+
+La app se actualiza sola, y esta es la ruta que se lo permite. Los segmentos de la ruta son los marcadores que sustituye `tauri-plugin-updater` (`{{target}}`, `{{arch}}` y `{{current_version}}`), y el cuerpo es el manifiesto que ese plugin analiza.
+
+<Callout type="info" title="Las compilaciones actuales consultan primero el bucket de descargas">
+Las compilaciones de release de la app se compilan con un endpoint de actualización que apunta a un `latest.json` firmado (o, en el canal beta, `latest-beta.json`) en el bucket de descargas, que la CI escribe al final, después de cada artefacto que nombra. Esta ruta es la **alternativa** para una compilación sin endpoint incorporado (una compilación cuyo bucket no se puede alcanzar recurre a [`/version`](#hay-una-aplicación-más-nueva) para su banner, no a esta ruta), y responde con la misma forma de Tauri, así que cualquiera de las fuentes instala pasando la misma comprobación de firma. Lo que ve un lector se describe en [Actualizaciones](/learn/app/updates).
+</Callout>
+
+<Callout type="info" title="La forma es la de Tauri, no la nuestra">
+Inventar aquí una forma significaría escribir a mano la mitad del cliente, y la mitad del cliente es la de los fallos silenciosos: un actualizador que deja de comprobar sin avisar tiene exactamente el mismo aspecto que uno sin nada que comunicar.
+</Callout>
+
+<Params>
+  <Param name="El manifiesto">
+    `{ version, notes, pub_date, platforms }`, donde `platforms` se indexa por objetivo (por ejemplo `linux-x86_64`) y contiene la `url` y la `signature` del artefacto. `target` y `arch` proceden de los marcadores del plugin, y `current` va codificado como URL. Un objetivo desconocido, una versión que no se puede ordenar o la ausencia de un artefacto activado para la máquina dan el mismo `204` que estar al día. La respuesta tiene la forma propia de Tauri, no el sobre `{ ok, data }`.
+  </Param>
+  <Param name="204 significa que estás al día">
+    No un `200` con la versión que ya tienes. El plugin trata todo lo que no sea un `204` como un manifiesto sobre el que actuar, así que responder a un cliente al día con un manifiesto que nombra una compilación anterior es la forma de degradar a alguien que ya va por delante.
+  </Param>
+  <Param name="Sin autenticación, a propósito">
+    La respuesta es la misma para todos y es pública en cuanto se publica una release, y el estado normal de una app recién instalada es *sin sesión iniciada*. Lo que acota la ruta no es un token: nada de lo que nombra es instalable sin una firma, y la clave que la genera no está en esta base de datos.
+  </Param>
+  <Param name="Sin límite de frecuencia, también a propósito">
+    Todas las demás rutas de esta familia tienen uno. El plugin comprueba una vez por arranque, y un tope alcanzado por una oficina detrás de una sola dirección respondería a un cliente real con un `429` que este muestra como «falló la comprobación de actualizaciones»: un fallo cuyo remedio es invisible para quien lo sufre. La ruta lee una fila indexada y un ajuste en caché.
+  </Param>
+  <Param name="Nunca se almacena en caché">
+    `Cache-Control: no-store`. La ventana entre publicar una release y ofrecerla debe ser cero, y un nodo de borde con un manifiesto obsoleto es una release que nadie recibe sin que haya nada que mirar.
+  </Param>
+</Params>
+
+## ¿Dónde está la compilación de este juego?
+
+<Endpoint method="GET" path="/api/app/v1/apps/{id}/build?platform=LINUX_X64">
+Resuelve **una** compilación instalable para la máquina que pregunta. La autenticación es **opcional** y está limitado a 120 por minuto.
+</Endpoint>
+
+La mitad de instalación de [`/play/launch`](/learn/api/app/play#resolver-un-lanzamiento), construida del mismo modo por las mismas razones.
+
+<Params>
+  <Param name="platform" type="enum" required>
+    Uno de `WINDOWS_X64`, `WINDOWS_ARM64`, `LINUX_X64`, `LINUX_ARM64`, `MACOS_UNIVERSAL`, `ANDROID_ARM64` o `IOS_ARM64`. La máquina que pregunta. Deliberadamente no hay un «todas»: toda la razón de que sea una segunda petición es que un dispositivo recibe una sola dirección de descarga, para sí mismo.
+  </Param>
+  <Param name="`null` es todo el vocabulario de rechazo">
+    La app está oculta, la compilación desactivada, no hay nada publicado para esa plataforma o la fila está mal formada. Nada de eso cambia lo que hace el dispositivo a continuación, y decir cuál es le indicaría a quien llama qué columna sondear.
+  </Param>
+  <Param name="Todas las decisiones se toman en el servidor">
+    La app envía un id y su propia plataforma. Nunca envía una URL y nunca elige un archivo.
+  </Param>
+</Params>
+
+La respuesta es `data: null` o `{ appId, platform, version, url, sha256, sizeBytes, format, entry, args, minClientVersion, notes }`, donde `format` es `ZIP`, `TAR_GZ` o `RAW` y `entry` es el archivo que arrancar. Un id que no es un entero positivo también es `null`, no un error. Un `platform` ausente o no válido es `400 bad_request`.
+
+El catálogo de [`/apps`](/learn/api/app/play#el-catálogo-de-la-app) dice que una compilación *existe*; esto dice dónde está. Un dispositivo que recorre la lista de apps no debe marcharse con las direcciones de descarga de todos los juegos en todas las máquinas que no es.
+
+<Callout type="info" title="`installable` reduce el catálogo">
+`/apps?installable=true` pide solo los juegos que esta app podría realmente instalar en disco, para que un lanzador no dibuje un botón de instalar que luego tendría que retirar.
+</Callout>
+
+## Publicar una release
+
+<Endpoint method="POST" path="/api/app/v1/releases" auth="Shared secret">
+Publica una release de escritorio, todas las plataformas a la vez. **La llama la CI, no los clientes.**
+</Endpoint>
+
+El paso que antes era una persona ejecutando un script por plataforma y acordándose luego de promocionar. El flujo de release llama a esto una vez, después de haber subido los artefactos al bucket de descargas y a GitHub, con las URL del bucket, y la propia ruta de actualización del sitio puede ofrecer la release en cuanto retorna. El paso es opcional: una release de la que nunca se informó al sitio igualmente llega a toda app que lee el manifiesto del bucket.
+
+<Params>
+  <Param name="version" type="string" required>
+    Numérico con puntos, opcionalmente con un sufijo `-pre` o `+build`. La app **compara** esto, y una que no puede ordenar es una que nunca ofrece.
+  </Param>
+  <Param name="notes" type="string">
+    Se muestra en la app antes de instalar. Texto sin formato.
+  </Param>
+  <Param name="artifacts" type="array" required>
+    De uno a dieciséis, cada uno `{ target, url, signature }`. `target` es uno de `DARWIN_X86_64`, `DARWIN_AARCH64`, `DARWIN_UNIVERSAL`, `LINUX_X86_64`, `LINUX_AARCH64`, `WINDOWS_X86_64` o `WINDOWS_AARCH64`; la URL debe ser `https` sin credenciales; la firma es la del actualizador (al menos 64 caracteres). Un objetivo puede aparecer una sola vez.
+  </Param>
+  <Param name="promote" type="boolean" default="false">
+    Mueve también el ajuste `app.version.latest`, que es lo que realmente ofrece la release a alguien. `false` publica los artefactos y los deja inalcanzables: la forma correcta para una versión preliminar que alguien quiere preparar.
+  </Param>
+</Params>
+
+El secreto va en una cabecera `Authorization: Bearer`. La respuesta es `{ "ok": true, "data": { "version", "published", "promoted" } }`, donde `published` lista los objetivos escritos. Un cuerpo que no es JSON, no pasa la validación, repite un objetivo o nombra una URL que no es `https` da `400` con `code: "invalid"`. No hay límite de frecuencia; el secreto compartido es la barrera. `notes` se limita a 20 000 caracteres y `version` a 64.
+
+### Por qué un secreto compartido, y por qué da 404
+
+Quien llama es un trabajo de CI en internet. No puede ser una ruta `/api/internal/` (nginx las rechaza en ambos bloques de servidor públicos, lo cual está bien para un hook de contenedor a contenedor y es fatal para uno llamado desde GitHub), ni puede ser una sesión de miembro, porque no hay miembro.
+
+<Callout type="warning" title="Sin configurar significa que la ruta no existe">
+`404`, no `401`, y **falla en cerrado**. Un hook de publicación sin configurar cuesta una release manual; uno abierto permite a cualquiera apuntar cada copia instalada de la app a un binario de su elección. Un token incorrecto recibe el mismo `404`: la existencia de esta ruta no es algo que haya que confirmar a quien llama sin autenticar.
+</Callout>
+
+La comparación con el secreto es en tiempo constante. Usar `===` con un secreto filtra su longitud y su prefijo coincidente a través del tiempo.
+
+### Todos los artefactos se mueven a la vez
+
+Todos los artefactos y el ajuste `app.version.latest` se escriben en **una sola transacción**. Publicar plataforma por plataforma y promocionar después tiene una ventana en la que el ajuste nombra una versión para la que algunas máquinas no tienen artefacto, y a esos usuarios se les dice que hay una actualización y luego se les entrega un `404`.
+
+<Related>
+- [Juego y avatares](/learn/api/app/play): resolver un arranque y el catálogo de apps
+- [Publicar packs](/learn/api/app/publishing): la *otra* publicación: contenido de juego, no la app
+- [Releases y archivos](/learn/content/relations/releases): las versiones propias de un elemento
+</Related>

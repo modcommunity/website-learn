@@ -1,0 +1,103 @@
+---
+title: "Ficheiros"
+description: "Carregar ficheiros pela API: as duas formas de pedido, os limites de tamanho e anexar a uma versão no momento do carregamento."
+order: 40
+source:
+  - docs/api/public-content-api.md
+---
+
+```
+POST   /api/content/file        upload
+GET    /api/content/file/{id}   metadata + CDN URL
+PUT    /api/content/file/{id}   update title / description
+PATCH  /api/content/file/{id}   same as PUT
+DELETE /api/content/file/{id}   delete the object and its row
+```
+
+Os ficheiros pertencem sempre ao utilizador da chave e ficam num espaço de nomes por utilizador.
+
+| Limite | Conta padrão | Supporter e superior |
+| --- | --- | --- |
+| Por ficheiro | 20 MB | 1 GB |
+| Ficheiros por pedido | 20 | 20 |
+
+É a mesma quota aplicada pelo carregador do navegador. O mecanismo difere: o navegador pré-assina um carregamento direto para o armazenamento, enquanto **a API recebe ela própria os bytes**, pelo que nunca é entregue qualquer credencial de carregamento.
+
+## multipart/form-data
+
+O caso normal. Qualquer parte de ficheiro é aceite, seja qual for o nome do campo:
+
+```bash
+curl -X POST https://api.moddingcommunity.com/api/content/file \
+  -H "Authorization: Bearer $TMC_TOKEN" \
+  -F "file=@dist/mod.zip" \
+  -F "file=@dist/readme.txt"
+```
+
+O multipart **responde sempre com um array**, mesmo para um só ficheiro:
+
+```json
+{
+  "data": [
+    {
+      "id": "…",
+      "key": "uploads/public/…/mod.zip",
+      "type": "FILE_ZIP",
+      "size": 1024,
+      "title": "mod.zip",
+      "description": null
+    }
+  ]
+}
+```
+
+Com exatamente uma parte de ficheiro pode também enviar os campos `title` e `description`. Com várias, cada ficheiro mantém o seu nome como título (os campos seriam ambíguos) e define-os depois com `PUT /api/content/file/{id}`.
+
+## Bytes em bruto
+
+O corpo **é** o ficheiro. A forma mais barata de chamar a partir de um script de shell:
+
+```bash
+curl -X POST "https://api.moddingcommunity.com/api/content/file?name=mod.zip" \
+  -H "Authorization: Bearer $TMC_TOKEN" \
+  -H "Content-Type: application/zip" \
+  --data-binary @dist/mod.zip
+```
+
+O nome vem do cabeçalho `x-file-name` ou de `?name=`; `?title=` e `?description=` são opcionais.
+
+Esta forma responde com **um único objeto**, não um array. Essa diferença não é uma incoerência a contornar: é o que permite a quem chama saber que forma usou.
+
+## Anexar a uma versão
+
+Passe `releaseId` (como parâmetro de consulta em qualquer das codificações, ou como campo de formulário em multipart) para anexar o carregamento a uma versão no momento da criação:
+
+```bash
+curl -X POST "https://api.moddingcommunity.com/api/content/file?releaseId=42" \
+  -H "Authorization: Bearer $TMC_TOKEN" -F "file=@dist/mod.zip"
+```
+
+<Callout type="warning" title="Anexar a uma versão é editar o item principal">
+Uma versão pertence a um item de conteúdo, pelo que precisa de **acesso de escrita ao asset, mod ou servidor principal**: não basta ter criado a versão. O acesso é verificado *antes* de algo chegar ao armazenamento.
+</Callout>
+
+A alternativa é carregar primeiro e referenciar os ids a partir da relação de versão, o que se ajusta melhor quando substitui todo o conjunto de ficheiros de uma versão:
+
+```bash
+curl -X PUT https://api.moddingcommunity.com/api/content/asset/10/releases \
+  -H "Authorization: Bearer $TMC_TOKEN" -H "Content-Type: application/json" \
+  -d '[{ "id": 5, "version": "1.0.1", "files": ["<file-id>"] }]'
+```
+
+## Ler um ficheiro
+
+`GET /api/content/file/{id}` devolve a linha mais um `url` construído a partir do CDN: `null` quando não há CDN configurado.
+
+## Armazenamento indisponível
+
+Um `503` significa que não há armazenamento de objetos configurado nesta instalação. O problema não está no seu pedido.
+
+<Related>
+- [Versões e ficheiros](/learn/content/relations/releases)
+- [Relações](/learn/api/content/relations)
+</Related>

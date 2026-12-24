@@ -1,0 +1,97 @@
+---
+title: "接入游戏"
+description: "服务器插件或游戏模组要上报什么、队伍能从中得到什么，以及让每个编写者都意外的两条规则。"
+navTitle: "接入游戏"
+order: 50
+source:
+  - docs/api/integration-api.md
+---
+
+从游戏内部上报队伍状态，能让游戏从 [`THIRD_PARTY` 升级为 `THIRD_PARTY_SUPPORTED`](/learn/parties/tech-levels)。本页讲概念部分；接口参考见[集成 API](/learn/api/integration/parties)。
+
+## 你能得到什么
+
+| | 未接入 | 已接入 |
+| --- | --- | --- |
+| 服务器上的名单 | 靠名称匹配猜测 | 权威数据 |
+| 在线状态 | 处处标记为推断 | 已确认 |
+| 比分 | 事后询问成员 | 按回合上报 |
+| 会话时长 | 按扫描间隔取整 | 精确 |
+| 聊天 | 分开的房间 | 双向转发 |
+| 扫描频率 | 队伍队列，约 15 秒 | 不需要——你就是数据来源 |
+
+## 上报方发送什么
+
+```
+# Once, at start-up: check the credential and the clock.
+GET  /me
+
+# Whenever a player joins or leaves the game.
+POST /party/session { partyId, event, player, ts, nonce }
+
+# Every 10-30 seconds, unconditionally.
+POST /party/state   { partyId, mapName, gameMode, players[], ts, nonce }
+
+# On round transitions.
+POST /party/match   { partyId, event: "start", mapName, gameMode, ts, nonce }
+POST /party/match   { partyId, event: "end",   players[], ts, nonce }
+
+# Optionally, per line of in-game chat.
+POST /chat          { partyId, player, body, ts, nonce }
+
+# And the other direction: inject what was typed on the site.
+GET  /chat/outbound?since=<last injected id>
+```
+
+要得到正确的名单，你**不**需要会话事件，仅状态上报就能保持准确。会话让*时长*精确。
+
+## 让所有人意外的两条规则
+
+### 1. 你无法让某人成为队伍成员
+
+上报方发送它知道的信息：显示名称，以及（如果有）平台 ID。我们将其与**已在网站上自行加入队伍**的成员进行匹配。匹配不上的玩家会成为计分板上的未关联条目，绝不会成为成员。
+
+如果允许游戏服务器断言*“玩家 X 就是用户 Y”*，它就能把任意账户塞进任意队伍并给它记上游戏时间。
+
+匹配按可信度依次为：平台 ID → 记住的游戏内名称 → 网站显示名称。**匹配到多名成员的名称不会归给任何人。**
+
+### 2. 状态是全量的，不是增量的
+
+每个周期发送**完整**的玩家列表。我们来对账：上报中的玩家视为在场，不在其中的视为不在场。
+
+增量协议要求你保证每一次加入和离开都送达，丢一个包就会让某人永远“在”队伍里。
+
+<Callout type="warning" title="在队伍里和在游戏里是两回事">
+此 API 只上报后者。状态上报中缺席的玩家会被标记为不在游戏中；他**不会**被移出队伍。
+</Callout>
+
+## 从游戏端创建队伍
+
+拥有 `PARTY_WRITE` 的凭据可以创建队伍。由机器所能承担的责任出发，有两条限制：
+
+- **主持人是凭据的所有者**，绝不是你指定的玩家。集成以创建它的成员身份行事——只有这个账户能被追责，也只有它能撤销该集成。
+- 类型仅限 `PUBLIC` 或 `FRIENDS`。机器创建的密码队伍，密码只有机器知道；私密队伍则有一份无人能管理的邀请名单。
+
+服务器范围的凭据在自己的服务器上创建队伍。应用范围的凭据可以指定一台服务器，并对照该应用校验。
+
+## 时钟与重放
+
+每个写入接口都接受时间戳和 nonce。时间戳必须与我们的时钟相差不超过五分钟，这限制了被截获请求的有效时长；nonce 在该时间窗内会被记住，因此窗口内也无法重放被截获的请求。
+
+`GET /me` 返回我们的服务器时间——启动时先用它核对你的时钟，再发送任何内容。
+
+还应为凭据设置 **IP 允许列表**。这是应对令牌泄露最省事的措施，而且插件本来就运行在一台已知主机上。
+
+## 出问题时看哪里
+
+认证和授权失败都返回同样含糊的 `Unauthorized.`——加以区分会让盗取凭据的人摸清它能做什么。
+
+**具体**原因记录在你自己的请求日志中，位于 **账户 → 集成 → 请求日志**。答案就在那里。
+
+状态响应中 `matched: 0` 持续偏高是名称匹配有问题的标志，相同的数字也会写入该日志，无需任何埋点即可看到。
+
+<Related>
+- [集成 API：队伍](/learn/api/integration/parties)
+- [技术级别](/learn/parties/tech-levels)
+- [上报服务器统计](/learn/servers/reporting)
+</Related>

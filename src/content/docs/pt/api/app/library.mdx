@@ -1,0 +1,117 @@
+---
+title: "Biblioteca"
+description: "Subscrições, instalações e instantâneos de transferências — o que a aplicação mantém sincronizado e o que deliberadamente nunca envia."
+order: 30
+source:
+  - src/types/app-api/contract.ts
+  - src/app/api/app/v1
+---
+
+## Subscrições
+
+<Endpoint method="GET" path="/api/app/v1/subscriptions" auth="Token">
+A biblioteca, como delta ou como lista completa. Limitado a 120 por minuto.
+</Endpoint>
+
+Query: `since` (a última `revision` que recebeu) e `limit` (1 a 200, predefinição 200). A resposta é `{ items, removed, revision, full }`. `removed` lista os ids das subscrições a eliminar. Cada item traz `kind`, `itemId`, `name`, `description`, `image`, `webUrl`, `app`, os interruptores `autoUpdate`, `notifyUpdates` e `paused`, `viaCollectionId` (definido quando uma coleção a criou), `installable` e `release` com a `version` e o `file` (`url`, `size`, `sha256`, `name`) da versão mais recente.
+
+Há três tipos que se podem subscrever, e a lista fechada é essencial: `asset`, `mod`, `collection`. Um servidor não é algo que se instale; um artigo não é algo de que um dispositivo guarde uma cópia.
+
+### Sincronizar com uma marca de revisão
+
+A resposta transporta uma **revisão** monótona, que a aplicação devolve na consulta seguinte. O servidor responde com tudo o que mudou desde então.
+
+É isso que permite a um dispositivo consultar a cada minuto sem transferir toda a biblioteca, e que faz com que uma subscrição criada no **navegador** apareça no computador numa única consulta.
+
+Uma resposta também se pode declarar **completa** em vez de delta, o que indica à aplicação que pode descartar tudo o que tem e não está na lista.
+
+<Callout type="info" title="Uma subscrição pode não apontar para nada instalável">
+O ficheiro a que uma subscrição se resolve é **nullable**, porque uma subscrição sobrevive à versão contra a qual foi feita: um item cuja única versão é depois ocultada continua a ter uma subscrição ativa, e a aplicação tem de a apresentar como «ainda não há nada para instalar» em vez de falhar a análise de toda a lista.
+</Callout>
+
+<Endpoint method="POST" path="/api/app/v1/subscriptions" auth="Token">
+Subscrever ou anular a subscrição. Limitado a 60 por minuto, durável.
+</Endpoint>
+
+```json
+{ "kind": "mod", "itemId": 123, "subscribed": true }
+```
+
+`subscribed` é opcional e alterna o estado quando é omitido. A resposta é `{ subscribed, propagated, skipped }`: para uma coleção, `propagated` é o número de subscrições de itens que criou (ou, ao anular, eliminou) e `skipped` o número que não conseguiu. Um item que não se pode subscrever é `400 not_installable` com uma mensagem que a aplicação pode mostrar tal como está; um item inexistente ou oculto é `404 not_found`.
+
+<Endpoint method="POST" path="/api/app/v1/subscriptions/prefs" auth="Token">
+Preferências por subscrição. Limitado a 60 por minuto, durável.
+</Endpoint>
+
+Envie `kind`, `itemId` e quaisquer dos booleanos `autoUpdate`, `notifyUpdates` e `paused`; a resposta é `{ "ok": true }`. Preferências para um item que não subscreveu são `404 not_found`.
+
+Subscrever uma coleção cria subscrições de itens em seu nome; estas lembram-se da coleção que as criou, pelo que a limpeza é correta. Um item pode eliminar-se por completo das instalações com um clique com `subDisabled` — consulte [Subscrições](/learn/account/subscriptions).
+
+## Instalações
+
+<Endpoint method="GET" path="/api/app/v1/installs" auth="Token">
+As sandboxes nas máquinas desta conta, como `{ installs: [...] }`. Uma query opcional `appId` restringe a um jogo. Limitado a 120 por minuto.
+</Endpoint>
+
+<Endpoint method="POST" path="/api/app/v1/installs" auth="Token">
+Cria uma sandbox. Responde `201` com a instalação. Limitado a 20 por 5 minutos, durável.
+</Endpoint>
+
+`PATCH` no mesmo caminho atualiza uma (60 por minuto, durável) e `DELETE` remove-a (30 por 5 minutos, durável) com `{ "deleted": true }`. O corpo de `POST` aceita `appId`, `name` (1 a 64 caracteres) e, opcionalmente, `description`, `gameVersion`, `loader`, `isDefault`, `strategy`, `environment` e um bloco `launch` com `args`, `env` e `options`. `PATCH` e `DELETE` identificam a sandbox por `id` no corpo; `PATCH` também pode limpar `description`, `gameVersion` e `loader` com `null`, e aceita `playedSeconds` (até um dia) para somar ao tempo de jogo da instalação. Um jogo que a aplicação oficial não consegue gerir é `400 app_unsupported`, mais de 50 instalações de um jogo `400 too_many`, e uma instalação que não é sua ou não existe `404 not_found`.
+
+<Endpoint method="POST" path="/api/app/v1/installs/items" auth="Token">
+Adiciona um item a uma instalação.
+</Endpoint>
+
+O corpo é `installId`, `kind` (`asset`, `mod` ou `collection`), `itemId` e, opcionalmente, `enabled` e `order`. `PATCH` no mesmo caminho altera `enabled` ou `order` (240 por minuto) e `DELETE` remove o item (120 por minuto); `POST` é 120 por minuto, todos duráveis. Cada um responde com a instalação completa atualizada. Um item ou instalação em falta é `404 not_found`, e uma instalação contém no máximo 1000 itens (`400 too_many`).
+
+Uma instalação é um jogo, um conjunto de itens implementados e opções de arranque.
+
+### Estratégia de implementação
+
+A forma como a aplicação coloca os ficheiros de uma sandbox à frente do jogo:
+
+| Estratégia | |
+| --- | --- |
+| `direct` | Copia para a pasta do jogo, fazendo cópia de segurança do que deslocou |
+| `hardlink`, `symlink` | Deixam a pasta do jogo feita de apontadores |
+| `usvfs` | Interceção de API em tempo de execução — declarada, ainda não implementada |
+
+O servidor aceita `direct`, `hardlink`, `symlink` e `usvfs` e usa `hardlink` por predefinição; um valor que não reconheça **não é fatal para a aplicação** — esta recorre à sua própria predefinição. É o que permite que uma nova estratégia chegue à aplicação antes de chegar aqui.
+
+### Ambiente
+
+`client`, `server` ou `shared` (predefinição `client`). Não é decoração: decide que mods são propostos para a sandbox e que opções próprias do jogo são apresentadas. Um servidor dedicado e o jogo de um jogador são os mesmos ficheiros dispostos de forma diferente, e um gestor incapaz de os distinguir propõe a todos as duas metades de cada lista.
+
+`shared` aceita ambos, que é o que significa o ambiente `ALL` de um mod.
+
+### Opções de arranque
+
+Todos os campos são opcionais e todos têm um significado de «deixar como está». São `graphics` (`default`, `low`, `medium`, `high`, `ultra`), `windowMode` (`default`, `windowed`, `borderless`, `fullscreen`), `width`, `height`, `monitor`, `fpsLimit` (0 para nenhum), `vsync`, `memoryMb`, `hideOnLaunch` e `confirmUpdates`, cada um com verificação de intervalo, a par de `launch.args` (até 64) e `launch.env`. A instalação esmagadoramente comum não substitui nada, e um lançador que impõe em silêncio 1920×1080 a quem nunca o pediu é pior do que um sem quaisquer definições.
+
+O que cada chave **significa** para um determinado jogo é decidido pelo plugin de arranque desse jogo, não por esta API.
+
+## Transferências
+
+<Endpoint method="GET" path="/api/app/v1/downloads" auth="Token">
+O que cada dispositivo deste utilizador está a transferir, como `{ devices: [...] }`, os ouvidos mais recentemente primeiro e no máximo 25. Cada dispositivo tem um `deviceName`, `isThisDevice`, as contagens `active`, `queued`, `paused`, `failed` e `finished`, `speedBps`, `remainingBytes`, até 25 `items` (`id`, `label`, `status`, `done`, `total`, `speedBps`) e `updatedAt`. Limitado a 120 por minuto.
+</Endpoint>
+
+<Endpoint method="POST" path="/api/app/v1/downloads" auth="Token">
+A aplicação comunica a sua fila (responde `{ "ok": true }`). Limitado a 600 por 5 minutos.
+</Endpoint>
+
+A linha é indexada pelo token, pelo que duas máquinas são duas linhas e terminar sessão numa elimina a sua linha. Uma sessão não associada a um dispositivo é `400 no_device`, e um dispositivo cuja sessão entretanto terminou `401 no_device`. `DELETE` no mesmo caminho limpa as linhas da conta (`{ "cleared": true }`, 60 por 5 minutos).
+
+Alguém inicia um modpack de 40 GB no computador e depois quer saber, pelo telemóvel, se já terminou. Não há outra forma de responder a isso: só a aplicação sabe, e não é alcançável fora da máquina onde corre. Por isso comunica, e aqui fica a última coisa que disse.
+
+<Callout type="warning" title="Isto é um instantâneo para apresentação, não uma fila">
+Nunca comanda uma transferência. A fila vive no dispositivo e é a autoridade em tudo; isto é substituído a cada comunicação e pode perder-se sem problema.
+</Callout>
+
+Repare no que uma linha de transferência **não** traz: nenhum URL, nenhum caminho do sistema de ficheiros, nenhum identificador de dispositivo além do nome que o próprio utilizador deu à máquina. Um caminho colocaria numa linha o nome de utilizador e a disposição das unidades de alguém.
+
+<Related>
+- [Subscrições e a aplicação](/learn/account/subscriptions)
+- [Coleções](/learn/content/collections)
+</Related>

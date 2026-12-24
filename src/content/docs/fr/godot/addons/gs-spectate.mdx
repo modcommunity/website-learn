@@ -1,0 +1,72 @@
+---
+title: "gs-spectate"
+description: "Qui regarde qui, ce que le serveur le laisse voir et où se trouve la caméra : modes d'observation, politique de caméra forcée, enchaînement de la caméra de mort et délai de diffusion."
+navTitle: "gs-spectate"
+order: 210
+badge: new
+keywords:
+  - "spectate"
+  - "spectator"
+  - "observer"
+  - "camera"
+  - "death cam"
+  - "freeze cam"
+  - "broadcast delay"
+source:
+  - dev02:godot/gs-spectate/README.md
+---
+
+`gs-spectate` décide qui un spectateur peut observer et calcule où sa caméra doit se trouver. C'est un système d'intégrité compétitive avant d'être une caméra : la caméra tient en quatre lignes de calcul vectoriel, et le reste existe parce que les vues spectateur servent à tricher.
+
+Nécessite `gs-core`.
+
+## Utilisation
+
+```gdscript
+var spectate := GSSpectatorManager.new()
+spectate.participants_fn = roster.keys
+spectate.team_fn = match_node.team_of
+spectate.alive_fn = world.is_alive
+spectate.pose_fn = world.eye_transform_of     # eyes, not the body's origin
+spectate.setup()
+add_child(spectate)
+
+spectate.next_target(me)
+spectate.set_mode(me, GSSpectatorView.Mode.CHASE)
+```
+
+Puis, séparément, une fois par tick et une fois par image :
+
+```gdscript
+spectate.advance(tick)
+camera.global_transform = spectate.camera_of(me)
+```
+
+Il calcule une transformation et ne touche à aucune caméra, ce qui permet à un seul gestionnaire de servir un rig 3D, un rig 2D (`camera_2d_of` donne une position et un angle) et une suite headless.
+
+Un client construit sa liste de rotation à partir de `targets_for(me)` et grise des entrées avec `may_watch(me, them)`, il n'affiche donc jamais un nom que le serveur refuserait.
+
+## Les deux règles côté serveur
+
+| | |
+| --- | --- |
+| **Caméra forcée** | `all`, sa propre équipe seulement, ou personne, avec la numérotation que les opérateurs tapent déjà de mémoire. « Sa propre équipe » impose aussi la première personne, car une caméra de poursuite derrière un coéquipier voit des angles que ce coéquipier ne voit pas. |
+| **Délai de diffusion** | La caméra échantillonne un tick passé, pour qu'un spectateur ne soit pas une source de renseignement en direct. Quatre-vingt-dix secondes est la valeur habituelle en diffusion ; celle d'un serveur compétitif est de quelques secondes. |
+
+## L'enchaînement de la caméra de mort
+
+```gdscript
+spectate.on_death("ada", where_they_fell, "bob", tick)
+```
+
+Caméra de mort sur le corps, arrêt sur image sur le tueur, puis une vraie cible : trois minuteries qui se passent le relais. Le dernier relais est celui qu'un jeu qui écrit cela lui-même oublie souvent, laissant le joueur regarder son tueur jusqu'à sa réapparition.
+
+Une caméra de poursuite ou de mort calculée à l'aveugle peut finir dans un mur. Définissez `camera_world` (et `camera_mask` sur les couches de collision du niveau) sur tout client qui dessine une caméra spectateur 3D : les deux sont alors sorties du niveau via la `GSCameraProbe` de gs-core, la caméra de poursuite vers l'œil de la cible, la caméra de mort vers un point au-dessus de l'endroit de la chute, puis réorientée vers le tueur. Si le niveau se trouve entre la caméra de mort et le tueur, elle recule du corps du côté opposé au tueur et regarde le corps, choix fait une fois par mort pour qu'un tueur franchissant une porte ne fasse pas sauter la caméra entre deux endroits. Il y a une sonde par spectateur, conservée jusqu'à `forget`. Son lissage ne sert qu'à éviter d'entrer dans un mur ; ce n'est pas un lissage de caméra. Non défini, la transformation reste exactement ce qu'elle était, ce que veulent un serveur ou un jeu 2D.
+
+Appelez-le là où tournent les minuteries : sur l'autorité. Un client miroir n'exécute aucune minuterie, `on_death` y est donc refusé ; la chaîne est communiquée au client par la forme réseau de la vue, qui porte la position de la mort pour qu'une caméra de mort ne soit pas dessinée depuis l'origine du monde.
+
+<Related>
+- [gs-team](/learn/godot/addons/gs-team) : la politique par camp superposée à celle-ci
+- [gs-player](/learn/godot/addons/gs-player) : un spectateur est un participant sans corps
+- [gs-match](/learn/godot/addons/gs-match) : d'où vient « la manche est terminée »
+</Related>

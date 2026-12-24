@@ -1,0 +1,103 @@
+---
+title: "Dateien"
+description: "Dateien über die API hochladen – die zwei Anfrageformen, Größenlimits und das Anhängen an ein Release beim Hochladen."
+order: 40
+source:
+  - docs/api/public-content-api.md
+---
+
+```
+POST   /api/content/file        upload
+GET    /api/content/file/{id}   metadata + CDN URL
+PUT    /api/content/file/{id}   update title / description
+PATCH  /api/content/file/{id}   same as PUT
+DELETE /api/content/file/{id}   delete the object and its row
+```
+
+Dateien gehören immer dem Benutzer des Schlüssels und liegen in einem Namensraum pro Benutzer.
+
+| Limit | Standardkonto | Supporter und höher |
+| --- | --- | --- |
+| Pro Datei | 20 MB | 1 GB |
+| Dateien pro Anfrage | 20 | 20 |
+
+Das ist dasselbe Kontingent wie beim Uploader im Browser. Der Mechanismus unterscheidet sich: Der Browser signiert vorab einen direkten Upload in den Speicher, während **die API die Bytes selbst entgegennimmt**, sodass nie eine Upload-Berechtigung ausgegeben wird.
+
+## multipart/form-data
+
+Der Normalfall. Jeder Datei-Teil wird übernommen, egal wie das Feld heißt:
+
+```bash
+curl -X POST https://api.moddingcommunity.com/api/content/file \
+  -H "Authorization: Bearer $TMC_TOKEN" \
+  -F "file=@dist/mod.zip" \
+  -F "file=@dist/readme.txt"
+```
+
+Multipart **antwortet immer mit einem Array**, auch bei einer Datei:
+
+```json
+{
+  "data": [
+    {
+      "id": "…",
+      "key": "uploads/public/…/mod.zip",
+      "type": "FILE_ZIP",
+      "size": 1024,
+      "title": "mod.zip",
+      "description": null
+    }
+  ]
+}
+```
+
+Bei genau einem Datei-Teil kannst du zusätzlich die Felder `title` und `description` senden. Bei mehreren behält jede Datei ihren Dateinamen als Titel – die Felder wären mehrdeutig – und du setzt sie danach mit `PUT /api/content/file/{id}`.
+
+## Rohe Bytes
+
+Der Body **ist** die Datei. Am günstigsten aus einem Shell-Skript aufzurufen:
+
+```bash
+curl -X POST "https://api.moddingcommunity.com/api/content/file?name=mod.zip" \
+  -H "Authorization: Bearer $TMC_TOKEN" \
+  -H "Content-Type: application/zip" \
+  --data-binary @dist/mod.zip
+```
+
+Der Name kommt aus dem Header `x-file-name` oder `?name=`; `?title=` und `?description=` sind optional.
+
+Diese Form antwortet mit **einem einzelnen Objekt**, nicht mit einem Array. Dieser Unterschied ist keine Inkonsistenz, die man umgehen müsste – er lässt den Aufrufer erkennen, welche Form er benutzt hat.
+
+## An ein Release anhängen
+
+Übergib `releaseId` – in beiden Kodierungen als Query-Parameter oder bei Multipart als Formularfeld –, um den Upload beim Anlegen an ein Release anzuhängen:
+
+```bash
+curl -X POST "https://api.moddingcommunity.com/api/content/file?releaseId=42" \
+  -H "Authorization: Bearer $TMC_TOKEN" -F "file=@dist/mod.zip"
+```
+
+<Callout type="warning" title="An ein Release anhängen ist eine Bearbeitung des übergeordneten Eintrags">
+Ein Release gehört zu einem Content-Eintrag, daher brauchst du **Schreibzugriff auf das übergeordnete Asset, die Mod oder den Server** – es reicht nicht, das Release angelegt zu haben. Der Zugriff wird geprüft, *bevor* irgendetwas den Speicher erreicht.
+</Callout>
+
+Die Alternative ist, erst hochzuladen und die IDs aus der Release-Relation zu referenzieren. Das passt besser, wenn du den gesamten Dateisatz eines Releases ersetzt:
+
+```bash
+curl -X PUT https://api.moddingcommunity.com/api/content/asset/10/releases \
+  -H "Authorization: Bearer $TMC_TOKEN" -H "Content-Type: application/json" \
+  -d '[{ "id": 5, "version": "1.0.1", "files": ["<file-id>"] }]'
+```
+
+## Eine Datei lesen
+
+`GET /api/content/file/{id}` liefert die Zeile plus eine aus dem CDN gebaute `url` – `null`, wenn kein CDN konfiguriert ist.
+
+## Speicher nicht verfügbar
+
+Ein `503` bedeutet, dass auf dieser Installation kein Objektspeicher konfiguriert ist. Das ist kein Problem deiner Anfrage.
+
+<Related>
+- [Releases und Dateien](/learn/content/relations/releases)
+- [Relationen](/learn/api/content/relations)
+</Related>

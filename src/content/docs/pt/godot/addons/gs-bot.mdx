@@ -1,0 +1,101 @@
+---
+title: "gs-bot"
+description: "Bots jogadores que jogam como uma pessoa — um cérebro que só vê o que um jogador veria, reage tarde e erra no começo, quatro predefinições de dificuldade feitas de ajustes bot_* que podem ser sobrescritos um a um, um conjunto de nomes e um roster que preenche as vagas."
+navTitle: "gs-bot"
+order: 345
+badge: new
+keywords:
+  - "bot"
+  - "bots"
+  - "ai"
+  - "difficulty"
+  - "bot_difficulty"
+  - "aim"
+  - "roster"
+  - "hide and seek"
+source:
+  - dev02:godot/gs-bot/README.md
+  - dev02:godot/gs-bot/CLAUDE.md
+---
+
+**O que é.** O `gs-bot` cria um **jogador** controlado pelo computador. A cada tick o cérebro decide o que uma pessoa apertaria — para onde olhar, como se mover, se deve atirar, agachar, pular ou arremessar — e seu jogo transforma isso nos mesmos comandos de movimento e arma que um cliente envia. Um bot anda pelo seu código de movimento e atira pelas suas armas, então não faz nada que um jogador não faria.
+
+**Quando usar.** Seu jogo não deve parecer vazio com duas pessoas, ou quer adversários de treino. Para criaturas que *não* são jogadores (zumbis, animais, uma horda), use [gs-npc](/learn/godot/addons/gs-npc) e [gs-npc-ai](/learn/godot/addons/gs-npc-ai).
+
+Requer `gs-core` e mais nada.
+
+## Exemplo mínimo
+
+Descreve o mundo por callables, cria um cérebro por bot e a cada tick pergunta o que ele apertaria.
+
+```gdscript
+var world := GSBotWorld.new()
+world.contacts_fn = func() -> Array: return my_players_as_contacts()   # Array of GSBotContact
+world.line_of_sight_fn = func(a: Vector3, b: Vector3) -> bool: return trace.line_of_sight(a, b)
+world.waypoints_fn = func() -> PackedVector3Array: return spawn_points
+
+var brain := GSBotBrain.new(bot_id, GSBotSettings.of(game))
+
+# Each tick:
+var intent := brain.think(me_as_contact, world, now)
+intent.write_move(move_command)     # yaw, pitch, move, crouch, jump
+intent.write_fire(fire_command)     # yaw, pitch, attack
+
+world.emit_sound(shooter_position, 1.0, shooter_id, now)   # on every gunshot, so bots hear it
+brain.hurt(attacker_eye_position, now)                      # when a bot is hit
+```
+
+`write_move` e `write_fire` leem os bits de botão das constantes do seu próprio comando, então `GSFpsCommand` do [gs-player-controller](/learn/godot/addons/gs-player-controller) e `GSWeaponCommand` do [gs-weapon](/learn/godot/addons/gs-weapon) funcionam como estão. Sem `route_fn` um bot anda em linha reta, e sem `projectile_speed_fn` mira toda arma como hitscan; forneça-os se o mapa tem paredes entre waypoints ou suas armas disparam foguetes.
+
+## O que um bot sabe e faz
+
+O cérebro vê só o que está dentro do cone de visão e em linha de visão, e ouve tiros dentro do alcance auditivo. Reage com atraso, os primeiros tiros erram por alguns graus e melhoram conforme a luta avança, e a visão gira a velocidade limitada. Mantém uma distância preferida, faz strafe, atira em rajadas à distância, recua quando muito ferido, pré-mira e espia de novo a esquina por onde o alvo sumiu, joga uma granada em quem acabou de se proteger e vagueia até onde soube de um inimigo pela última vez.
+
+## Dificuldade é uma predefinição, e todo número é um cvar
+
+Quão bem um bot faz tudo isso é um perfil de cerca de trinta números. `bot_difficulty` escolhe uma de quatro predefinições — `easy`, `medium` (padrão), `hard`, `nightmare` — e cada número é seu próprio cvar (`bot_reaction`, `bot_fov`, `bot_aim_error`, `bot_turn_rate`, `bot_grenades` e assim por diante). O dono do servidor escolhe uma predefinição e depois muda qualquer ajuste isolado. Um ajuste definido permanece quando a predefinição muda, `bot_settings` lista todos os valores e marca os que definiu, e `bot_settings_reset` restaura os valores da predefinição.
+
+Hard pretende jogar como um bom humano. Nightmare é melhor que um humano, mas sua reação nunca chega a zero e sua mira nunca é exata. `bot_through_walls` existe para testes e fica desligado em todas as predefinições.
+
+```gdscript
+GSBotSettings.of(game).bind_cvars(add_cvar, GSConVar.FLAG_NOTIFY, add_command)   # on a gs-server module
+GSBotSettings.of(game).bind_console(local_console)                                 # solo, on gs-console's GSConsoleLocal
+```
+
+## Nomes e quantidade de bots
+
+Um conjunto de nomes de bots faz com que o placar nunca mostre "Bot 2". `GSBotRoster` adiciona ou remove bots para chegar a uma quantidade; `GSBotQuota` do [gs-server](/learn/godot/addons/gs-server) diz qual deve ser conforme os humanos presentes.
+
+```gdscript
+var roster := GSBotRoster.new()
+roster.keep(quota.wanted(humans, max_players), bot_ids,
+    func(name: String) -> int: return add_bot(name),
+    func(id: int) -> void: remove_bot(id),
+    names_in_use)
+```
+
+## Só a mira, ou esconder e procurar
+
+Um jogo que já decide o que seus bots fazem pode usar só `GSBotAim`, e os bots continuam girando, errando e reagindo como a predefinição manda. Para jogos em que bots se escondem e procuram em vez de lutar, `GSBotNav` gera uma malha de navegação a partir dos colisores do mapa, `GSBotHiding` pontua esconderijos por quantas linhas de visão do mapa os alcançam, e `GSBotSearch` é a memória de quem procura: lugares prováveis primeiro, riscados depois de vistos, e os próximos de um som de volta à lista. O `game/hs_bots.gd` do game-hide-n-seek é o exemplo completo.
+
+Um mapa grande demais para gerar num tick (segundos, não milissegundos) usa `GSBotNav.bake_in_background`, que gera numa thread de trabalho; `is_baking()` diz se ainda está rodando. Ele abre mão do determinismo de `bake`, então um teste que compara malhas usa `bake`.
+
+## Surf
+
+Bots conseguem andar em rampas de surf. Uma rampa é aprendida só pelo mapa: uma busca offline no código de movimento real encontra percursos, eles são guardados em cache e, em execução, o bot faz o que fez o estado em cache mais próximo enquanto confere o próximo segundo e meio no mesmo motor. `GSBotSurfCourse` descreve um percurso (largada, objetivos e poços), `GSBotSurfPlanner.build` roda numa ferramenta e nunca no carregamento do mapa, `GSBotSurfPilot` é a política em execução, e `GSBotSurfRide` escreve os trechos do piloto na intenção do cérebro enquanto ele mantém a visão e o gatilho, para o bot lutar na rampa. O simulador usa duck typing, então o gs-bot não nomeia outro addon; o `GSFpsSimulator` do [gs-player-controller](/learn/godot/addons/gs-player-controller) serve.
+
+`GSBotNav` deixa as rampas de surf fora da malha (uma face mais íngreme que o limite de inclinação não é chão), então um mapa de surf é gerado como ilhas. `add_ride(from, to, id)` é um link de mão única entre duas ilhas, `route` retorna o percurso que começa em cada canto, e `islands()`, `island_at()` e `on_island()` são a base para uma ferramenta montar suas arestas. Defina `GSBotWorld.route_detail_fn` para o cérebro ver esses percursos. Um cache é tão atual quanto o movimento e a colisão em que foi planeado: replaneje quando qualquer um mudar.
+
+## Testes
+
+O repositório do addon tem um autoteste headless, `examples/bot_selftest.tscn`, rodado após a passada `--import` como toda suíte ([Instalação](/learn/godot/installing#a-verificação-em-dois-passos)). Ele mede, para cada predefinição, tempo de reação, erro de mira do primeiro tiro, mira estabilizada, velocidade de giro e relação abates/mortes contra um adversário roteirizado.
+
+## Testes de resistência
+
+`GSBotSoak` roda os bots de um jogo em headless por N minutos simulados e avalia a execução quanto a movimentadores presos, caídos e inalcançáveis, abates, custo de tick e crescimento de memória. Num jogo de referência é `./game.sh soak`; veja [Testes de resistência de bots](/learn/godot/soak-testing).
+
+<Related>
+- [Jogos de referência](/learn/godot/games) — nove jogos preenchem vagas com estes bots
+- [gs-npc-ai](/learn/godot/addons/gs-npc-ai) — decisões para criaturas que não são jogadores
+- [gs-console](/learn/godot/addons/gs-console) — onde os cvars `bot_*` são digitados
+</Related>

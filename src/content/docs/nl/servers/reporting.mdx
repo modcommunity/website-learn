@@ -1,0 +1,223 @@
+---
+title: Je eigen statistieken melden
+description: Waarom je je eigen spelersaantal niet kunt intypen, de twee manieren om daarvoor vertrouwd te worden en de endpoints die een serverplugin gebruikt.
+navTitle: Statistieken melden
+order: 30
+source:
+  - prisma/models/spy-info-override.prisma
+  - docs/api/integration-api.md
+---
+
+Spelersaantallen, de online-vlag, de huidige map, de spelmodus, de versie en
+de platformvlaggen zijn dingen die wij **meten**, niet dingen die een eigenaar mag beweren.
+
+De openbare content-API weigert ze te schrijven voor **iedereen**, ook voor de
+eigenaar en het team. Een server die zijn eigen `curUsers` kon intypen, zou zonder reden bovenaan
+elke "populairste"-lijst staan.
+
+## De twee manieren om met een veld vertrouwd te worden
+
+### 1. Een query-override
+
+Het bewerkformulier van de server heeft een sectie **Query overrides**. Er een aanzetten doet twee
+dingen tegelijk, omdat het één beslissing is:
+
+1. de scanner **stopt met schrijven** van dat veld, en
+2. de content-API **begint het te accepteren**.
+
+Je hebt de verantwoordelijkheid voor de waarde genomen. Als scanner en API het oneens waren over wie
+eigenaar is van een kolom, zou het veld bij elke scan tussen twee bronnen flikkeren; daarom is het
+één schakelaar.
+
+| Override | Omvat |
+| --- | --- |
+| `LIVE_STATS` | `online`, `curUsers`, `maxUsers`, `bots` |
+| `MAP` | De huidige map |
+| `GAME_MODE` | De gemelde spelmodus |
+| `VERSION` | De gemelde versie |
+| `PLATFORM` | `password`, `secure`, `os`, `dedicated` |
+| `PLAYERS` | De spelerslijst in het spel |
+| `NAME`, `APP`, `QUERY_PORT`, `CATEGORY`, `TAGS`, `LOCATION` | De redactionele velden die de scanner ook invult |
+
+### 2. Een integratie
+
+Een plugin **op de machine**, die uit eerste hand meldt, intrekbaar, met een
+auditspoor. Maak er een onder **Dashboard → Integraties**, beperkt tot de server, met
+`SERVER_STATS` en/of `SERVER_USERS`.
+
+Dit is de betere keuze als je een plugin hebt, omdat die doorlopend en eerlijk meldt in plaats van je
+verantwoordelijk te maken voor een veld dat je daarna handmatig actueel moet houden.
+
+#### De inloggegevens krijgen zonder plakken (inschrijving)
+
+Een server die de site al vermeldt en die iemand heeft [geclaimd](/learn/servers/listing)
+kan zijn eigen integratiegegevens ophalen, zonder dat iemand een token naar de machine kopieert:
+
+1. `POST /api/integration/v1/server/enroll` (zonder inloggegevens; iedereen mag er een
+   openen) met `{ "host", "ports": [1 to 4 ports] }`; `host` is optioneel en maximaal 253 tekens. Het antwoord bevat een openbare
+   `challenge`, een geheime `enrollment`, `rule` (`tmc_enroll`), `server_id`,
+   `query_address` en `expires_at` (tien minuten geldig).
+2. De server publiceert de challenge als de A2S-regel `tmc_enroll`.
+3. `POST /api/integration/v1/server/enroll/complete` met `{ "enrollment" }`.
+   De site bevraagt het adres **dat hij al heeft opgeslagen** voor die server, nooit
+   een adres uit het verzoek, en alleen als de challenge daar staat antwoordt hij met
+   `token`, `scopes` en `server_id`. Een `202` betekent dat hij de regel nog niet heeft gezien:
+   vraag het zo weer.
+
+Antwoorden op het opgeslagen adres bewijst dat je de server beheert, en het geheim hebben
+bewijst dat jij het proces bent dat het vroeg; geen van beide alleen voltooit. Een server
+die niemand heeft geclaimd kan zich niet inschrijven. De inloggegevens hebben de scopes die een GameSpice-gameserver
+aanroept en niet meer: `SERVER_STATS`, `SERVER_USERS`, `USER_LOOKUP`, `AVATAR_READ`, `PARTY_READ`, `PARTY_STATE`, `PARTY_SESSION`, `PARTY_STATS`, `STATS_READ`, `STATS_WRITE`, `LEADERBOARD_WRITE`, `RATING_READ`, `RATING_WRITE`, `ACHIEVEMENTS_WRITE`, `PROFILE_READ`, `PROFILE_WRITE`, `SAVES_READ`, `SAVES_WRITE`, `STORE_READ`, `CHAT_READ`, `CHAT_WRITE`, `POINTS_WRITE`, `MODERATION_READ`, `MODERATION_WRITE` en `MAP_DATA_READ`. Opnieuw voltooien **roteert**: de gegevens van de vorige inschrijving van deze server worden ingetrokken, en een handmatig gemaakt exemplaar blijft ongemoeid.
+
+Geen van beide routes neemt inloggegevens aan, dus is elk per bronadres beperkt, en de telling is blijvend: `enroll` 10 per minuut en `enroll/complete` 30. Daarboven volgt een `429` met `code: "rate_limited"` en een `Retry-After`-header. Een body boven 4 KB is een `413`, en een body die geen JSON is of niet in de vorm past een `400`. Elke fout draagt een machineleesbare `code`:
+
+| Status | `code` | Betekenis |
+| --- | --- | --- |
+| `400` | `no_port` | Het verzoek noemde geen poort |
+| `403` | `foreign_listing` | Het verzoek kwam niet van het adres dat de vermelding bevraagt |
+| `404` | `unknown_server` | De site heeft geen server op dat adres; voeg hem toe en laat hem eerst scannen |
+| `409` | `unclaimed` | Niemand heeft de server geclaimd (ook door `complete` als de claim intussen is vervallen) |
+| `409` | `no_address` | De site heeft geen adres dat hij voor deze server kan bevragen |
+| `404` | `unknown_enrollment` | `complete` kreeg een `enrollment` die niet bestaat |
+| `409` | `already_completed` | Die inschrijving heeft haar gegevens al opgeleverd; begin een nieuwe |
+| `410` | `expired` | De tien minuten zijn verstreken |
+| `202` | `challenge_not_seen` of `no_answer` | Geen fout: de site heeft de regel nog niet gezien, `pending` is `true`; vraag het zo weer |
+
+Beide routes zijn **bewuste handelingen die bij de server worden vastgelegd**, waardoor
+"deze server heeft valse cijfers gemeld" een beantwoordbare vraag wordt.
+
+## De twee endpoints
+
+Ze staan **buiten** `/api/integration/v1` (op
+`/api/content/server/integration/*`) omdat een server er over **zichzelf** mee meldt,
+niet over een party die erop draait. Authenticatie, scopes,
+replaybescherming en rate limiting zijn gelijk aan de rest van de [integratie-API](/learn/api/integration).
+
+Beide accepteren `POST` en `PUT` en bedoelen met elk hetzelfde: de bewerking is
+idempotent, en welk werkwoord de HTTP-client van een gameserver toevallig ondersteunt, mag
+niet bepalen of hij kan melden.
+
+De inloggegevens zijn aan **één** server gebonden, dus **geen payload noemt een server**. Een
+uitgelekt token kan niet op andermans vermelding worden gericht. Gegevens die aan iets anders zijn gebonden geven `400`, en gegevens waarvan de server intussen is verwijderd `404`. Elke andere methode geeft `405` met een header `Allow: POST, PUT`. Authenticatiefouten zijn de gebruikelijke vage `401` en `403` van de integratie-API; een body is maximaal 512 KB en onbekende velden worden genegeerd in plaats van geweigerd.
+
+### Statistieken
+
+<Endpoint method="POST" path="/api/content/server/integration/stats" auth="Integration" scope="SERVER_STATS">
+Een **patch**: ontbrekende velden blijven ongemoeid, zodat een plugin de twee getallen die
+elke tick veranderen kan sturen zonder de rest opnieuw te sturen.
+</Endpoint>
+
+```json
+{
+  "online": true,
+  "curUsers": 18,
+  "maxUsers": 32,
+  "bots": 2,
+  "map": "de_dust2",
+  "gameMode": "competitive",
+  "version": "1.39.5.4",
+  "password": false,
+  "secure": true,
+  "dedicated": true,
+  "os": "LINUX",
+  "vars": { "sv_gravity": "800" },
+  "ts": 1767225600,
+  "nonce": "b6f1c2"
+}
+```
+
+- `map` wordt omgezet naar (of aangemaakt als) een maprij van de app van deze server, net zoals een
+  scan dat doet, zodat een zelf gemelde map in de mapbrowser verschijnt als elke andere.
+- `vars` vervangt de hele regelset. `{}` wist die; weglaten laat hem
+  onaangeroerd.
+- `online: true` werkt ook `lastOnline` bij, zodat een server met alleen zijn eigen plugin als bron
+  niet als dood wordt behandeld door de filters "recent online".
+- `lastScanned` wordt bewust **niet** aangeraakt. Dat is de cursor van de scanwachtrij:
+  hem hier schrijven zou de volgende scan uitstellen, zodat een melder die later stilvalt
+  een server achterlaat die door niets wordt gecontroleerd.
+
+Een payload zonder meldbaar veld is een `400`, geen stille no-op.
+
+Grenzen: `curUsers`, `maxUsers` en `bots` zijn gehele getallen van 0 tot 10.000 (een cijfer daarboven is duidelijk gelogen en wordt met `400` geweigerd in plaats van afgekapt); `map` is 1 tot 128 tekens; `gameMode` en `version` maximaal 64; `os` is `WINDOWS`, `LINUX` of `MAC`; `vars` bevat maximaal 1.000 regels, elke sleutel maximaal 128 tekens en elke waarde maximaal 1.024.
+
+```json
+{ "ok": true, "applied": ["curUsers", "maxUsers"] }
+```
+
+### De spelerslijst
+
+<Endpoint method="POST" path="/api/content/server/integration/users" auth="Integration" scope="SERVER_USERS">
+De **hele huidige lijst**, absoluut in plaats van incrementeel.
+</Endpoint>
+
+```json
+{
+  "users": [
+    { "name": "Player One", "steamId": "76561198000000000", "score": 24, "seconds": 930 },
+    { "name": "Player Two", "score": 11, "seconds": 300 }
+  ],
+  "setCount": true,
+  "ts": 1767225600,
+  "nonce": "9ad3e1"
+}
+```
+
+<Callout type="warning" title="Een lege lijst betekent dat de server leeg is">
+Wie niet in de lijst staat, is losgekoppeld. Ken je je lijst op dit moment niet,
+**roep dit endpoint dan niet aan**: "ik weet het niet" en "er is niemand" zijn
+verschillende antwoorden, en ze verwarren logt een hele server uit en weer
+in.
+</Callout>
+
+Anders dan bij de scan is er **geen respijtperiode**. Een scan tolereert één ontbrekende
+speler omdat het queryprotocol die op een drukke server laat vallen; een plugin die
+de echte spelerslijst opsomt, heeft zo'n faalwijze niet.
+
+Een lijst bevat maximaal **512** spelers per melding. Elk heeft een `name` nodig (1 tot 128 tekens) en mag `steamId` (maximaal 32), `score` (binnen een miljoen naar beide kanten) en `seconds` (hele seconden, tot een jaar) dragen. Het antwoord is `{ "ok": true, "users": 2, "applied": true }`, waarbij `users` het aantal geregistreerde spelers is, en een afgeremde of begrensde melding verandert het zoals de tabel hieronder zegt.
+
+`setCount` zet ook `curUsers` op de lengte van de lijst. Het staat **standaard uit**,
+omdat een protocol dat zijn spelerslijst afkapt het aantal anders elke tick te laag
+zou tellen.
+
+`SERVER_USERS` is bewust een andere scope dan `SERVER_STATS`: een spelerslijst
+bevat persoonsgegevens van derden, en een plugin die een spelers*aantal* meldt,
+mag ze niet als bijeffect kunnen noemen.
+
+## Rijbudgetten
+
+Ze begrenzen hoeveel elke melding achterlaat, en **elk ervan degradeert
+in plaats van te weigeren**: een echte, langlevende server overschrijdt er ooit
+enkele, en daar een fout van maken zou een werkende opstelling breken precies
+wanneer niemand kijkt.
+
+| Limiet | Standaard | Aan het plafond |
+| --- | --- | --- |
+| Gevolgde spelers per server | 100.000 voor een geclaimde server (ingesteld per eigenaarsrol), 50.000 voor een niet-geclaimde | Al geregistreerde spelers blijven bijgewerkt; **nieuwe** namen worden niet geregistreerd. Het antwoord bevat `dropped` |
+| Maps per game | 2.000 | Een melding met een onbekende map laat de server op de map waar hij al op stond; die wordt **niet** gewist. Het antwoord bevat `mapSkipped: true` |
+| Tijd tussen lijstmeldingen | 5s | Geaccepteerd (`200`) en nergens toegepast: `applied: false`, `throttled: true`, `retryAfter`, `users: 0` |
+
+<Callout type="info" title="De lijstpauze is geen rate limit">
+Elke lijstmelding opent en sluit sessierijen, dus een melder die zijn spelerslijst elke 100 ms
+wisselt, schrijft tienduizenden rijen per minuut en gebruikt maar een fractie van zijn
+verzoekbudget. Het verzoekbudget telt verzoeken; dit begrenst wat één verzoek
+kost.
+
+**Stuur je lijst om de paar seconden, niet elke tick.**
+</Callout>
+
+Server-**vars** hebben geen plafond nodig: ze worden bij elke schrijfactie gelijkgetrokken met de
+gemelde set, dus hun aantal wordt begrensd door de payloadlimiet en kan niet groeien.
+
+<Callout type="danger" title="Meld eerlijk">
+Deze cijfers voeden openbare ranglijsten. Stellen we vast dat een integratie valse of
+opgeblazen statistieken heeft gemeld, dan trekken we de inloggegevens in en bestraffen we
+het item: een gameserver wordt gemarkeerd, uit de serverlijst gehaald en voor een door ons
+bepaalde periode, tot en met permanent, uitgesloten van statistieken.
+Zie de gebruiksvoorwaarden.
+</Callout>
+
+<Related>
+- [Integratie-API](/learn/api/integration)
+- [Hoe scannen werkt](/learn/servers/scanning)
+- [Straffen](/learn/community/penalties)
+</Related>

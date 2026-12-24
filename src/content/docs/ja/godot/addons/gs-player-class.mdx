@@ -1,0 +1,99 @@
+---
+title: "gs-player-class"
+description: "コンテンツを読み込まずにサーバーが検査できる、範囲の限られた文書としてのクラス。体力、アーマー、移動倍率、チームごとの上限、利用権を扱い、拒否には理由が付きます。クラス変更は次のスポーンで反映されます。"
+navTitle: "gs-player-class"
+order: 50
+badge: new
+keywords:
+  - "class"
+  - "classes"
+  - "loadout"
+  - "armour"
+  - "armor"
+  - "limits"
+  - "entitlement"
+  - "team shooter"
+  - "respawn"
+source:
+  - dev02:godot/gs-player-class/README.md
+---
+
+`gs-player-class` はプレイヤーが*何であるか*（体力、アーマー、移動倍率、能力とロードアウトの ID、チーム制限と上限）を、メッシュもアニメーションセットも武器も読み込まずに専用サーバーが検証できる文書として記述します。
+
+`gs-core` と `gs-player` が必要です。
+
+## 使い方
+
+```gdscript
+var classes := GSPlayerClassManager.new()
+classes.catalogue = GSPlayerClassCatalogue.team_shooter()
+classes.rules     = GSPlayerClassRules.standard()
+classes.team_fn   = func(key): return teams.team_of(key)
+classes.alive_fn  = func(key): return roster.get_record(key).alive
+add_child(classes)
+classes.setup()
+
+var res := classes.request("ada", &"sniper")
+if not res.ok:
+    hud.say(res.error.message)   # "Your side already has 2 Sniper."
+```
+
+## 変更は次のスポーンで反映されます
+
+撃たれている最中にクラスを変えると、戦闘中に体力、速度、武器が変わります。代わりに要求を記録し、次のスポーンで適用します。
+
+```gdscript
+classes.request("ada", &"medic")     # accepted, but not yet
+classes.pending_of("ada")            # &"medic"
+classes.class_of("ada")              # still &"assault"
+
+var spawning_as := classes.apply_pending("ada")   # on spawn: &"medic"
+```
+
+すでに死んでいるプレイヤーにはすぐに変更を反映します。悪用できるものはなく、もう一度死ぬまで待たせるのは混乱のもとです。
+
+## 中身
+
+| | |
+| --- | --- |
+| `GSPlayerClassDef` | 1 つのクラス。体力、アーマーとその吸収率、移動倍率、質量、コンテンツ ID、能力、チーム制限、上限、利用権。 |
+| `GSPlayerClassCatalogue` | クラスの集合。3 つのプリセット `single`、`team_shooter`（相互の関係で調整した 6 クラス）、`asymmetric`。 |
+| `GSPlayerClassRules` | いつ選べて、いつ反映されるか。4 つのプリセットと `GSConfig`。 |
+| `GSPlayerClassManager` | 現在のクラス、保留中のクラス、上限、利用権、クライアント向けのミラー。 |
+| `GSPlayerClassApply` | クラスの数値を使う側に書き込みます（`to_health(def, health)`、`to_movement(def, tunables)`、`knockback_scale(def)`）。ダックタイピングなので、gs-combat も gs-player-controller も名指ししません。これがない頃は、マネージャーが誰が何かを決めても、文書の数値はどこにも届きませんでした。 |
+
+`single()` は、クラスのないゲームにも 1 つのクラスを持たせるためにあります。*カタログなし*として扱うと、利用側がすべてクラスの有無で分岐することになります。
+
+## すべては数値か ID です
+
+クラスはロードアウト、モデル、アニメーションセット、能力を**名前で指す**だけで、含みません。解決はクライアントで、カタログを通じ、[gs-cloud](/learn/godot/addons/gs-cloud) を通じて行います。アドオンのセルフテストはコンテンツを読み込まず、それがこの約束の確認です。
+
+## 拒否には理由が付きます
+
+すべての入口は `GSResult` を返します。どの拒否にも、プレイヤーが読むべき一文があるからです。
+
+| | |
+| --- | --- |
+| `limit_per_team` | 「あなたの陣営にはすでに Sniper が 2 人います。」 |
+| `teams` | 「Breacher はあなたの陣営では使えません。」 |
+| `requires_entitlement` | 「Heavy を持っていません。」判定そのものはゲームの役目です。利用権を判定するアドオンは、クライアントが改変できてしまいます。 |
+| `allow_midround_change` | 「ラウンド開始後はクラスを変更できません。」 |
+
+`options_for(key)` は各クラスを `available`、`why`、`taken`、`limit` とともに返します。灰色のボタンと、ツールチップ付きの灰色のボタンの違いです。
+
+## アーマーの計算
+
+```gdscript
+var hit := def.absorb(50.0, current_armour)
+health -= hit["health_damage"]
+armour  = hit["armour_left"]
+```
+
+[gs-combat](/learn/godot/addons/gs-combat) ではなくここにあるのは、計算を決める数値がここにあるからです。ゲームが自分で計算すると、クラス画面とダメージモデルで「アーマー 150」の意味が食い違います。
+
+<Related>
+- [gs-player](/learn/godot/addons/gs-player) · [gs-player-char](/learn/godot/addons/gs-player-char)
+- [gs-loadout](/learn/godot/addons/gs-loadout): 持ち込むもの
+- [gs-team](/learn/godot/addons/gs-team): 上限を数える対象の陣営
+- [gs-combat](/learn/godot/addons/gs-combat): アーマーが消費される先
+</Related>

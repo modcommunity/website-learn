@@ -1,0 +1,118 @@
+---
+title: gs-replay
+description: "観戦、レビュー、モデレーションの証拠に使う試合デモ。名前付きチャンネルのティック付きレコードを、チャンク化・圧縮・ハッシュチェーン化したファイルに保存します。キーフレームでシークでき、クラッシュに耐え、編集を拒否します。"
+navTitle: gs-replay
+order: 215
+badge: new
+keywords:
+  - "replay"
+  - "demo"
+  - "recording"
+  - "playback"
+  - "seek"
+  - "keyframe"
+  - "evidence"
+  - "clip"
+  - "save that"
+  - "hmac"
+source:
+  - dev02:godot/gs-replay/README.md
+  - dev02:godot/gs-replay/CLAUDE.md
+  - dev02:godot/gs-replay/docs/design.md
+  - dev02:godot/gs-server-deploy/host/tmc_replay.gd
+---
+
+専用サーバーが試合中に確定した内容（スナップショット、イベント、チャット、コマンド）を記録し、後から試合を再生できるようにします。観るため、レビューするため、あるいは**誰かが通報されたときの証拠**にするためです。
+
+`gs-core` が必要です。ほかには何も不要で、`gs-server` と `gs-net` への橋渡しはダックタイピングです。
+
+```gdscript
+var rec := GSReplayRecorder.new()
+rec.configure(GSReplayConfig.new(), 64)                  # 64 ticks per second
+rec.keyframe_fn = func(_tick: int) -> Variant: return game.capture_state()
+var header := GSReplayHeader.make("fc", "dm_box", 64, players)
+rec.start(header, "user://replays/match.dreplay")
+
+# every server tick, before anything of that tick is recorded:
+rec.advance(tick)
+rec.record_value(tick, &"events", {"kill": [attacker, victim]})
+rec.record(tick, &"snapshot", snapshot_bytes)
+
+var evidence: Dictionary = rec.stop().value               # path, final hash, tick range
+```
+
+## 中心となる考え方
+
+**レコードはティック、チャンネル、ペイロードの組で、ペイロードはあなたのものです。**生のバイト列でも任意の単純な値でもよく、gs-replay は一切解釈しません。そのため同じ形式でシューター、レースタイマー、ロビーを扱え、`GSReplayPlayer` はレコードを適用せず*発行*します。レコードを状態に反映できるのは、それを書いたゲームだけです。
+
+`gs-timer` のランリプレイは意図的に分けています。記録走行には、マップの読み込み前にブラウザーが取得するファイルに、1 体分の量子化した移動が必要です。試合デモには中身を問わないチャンネルが必要です。
+
+## できること
+
+| | |
+| --- | --- |
+| **キーフレーム** | 数秒ごとにレコーダーが `keyframe_fn` にゲームの全状態を問い合わせます。キーフレームは必ずチャンクの先頭になるため、シークは索引を一度たどって 1 回展開するだけです。 |
+| **再生** | `GSReplayPlayer` は `state_reset`、`record_played`、`seeked`、`finished` を持つノードです。0.25 倍から 8 倍、一時停止、`step_ticks`、一部のチャンネルだけを再生する `set_channels([...])` があります。 |
+| **シーク** | `seek(tick)` は `tick` 以前の最も近いキーフレームへ飛び、早送りします。最初から再生した場合とまったく同じ状態になることを、すべてのキーフレーム境界を含む多数のティックで確認しています。 |
+| **クラッシュ** | チャンク単位（デフォルトは 1 秒）で書き込み、完了するたびにフラッシュし、Web では IndexedDB にも同期します。試合中にサーバーが落ちても、最後の完全なチャンクまで再生できるファイルが残ります。 |
+| **完全性** | 各チャンクのハッシュは直前のチャンクを含むため、編集されたチャンクだけでなく、別の録画から移植したチャンクも拒否されます。レコーダーにキーを渡すと、すべてのハッシュが HMAC になります。 |
+| **サイズ** | チャンクごとに zstd（繰り返しの多いスナップショット列は 10 分の 1 以下になります）。圧縮で大きくなる場合は生のまま保存します。レコードごと、ファイルごとに上限があり、上限に達したファイルは正しく閉じられます。 |
+| **「今のを保存」** | `GSReplayRing` は直近 N 秒をメモリに保持します。`rec.save_clip(path, 30.0)` はそれを通常のリプレイとして書き出し、ほかと同じように再生、シーク、検証できます。 |
+
+## ゲームとの接続点
+
+<Params>
+  <Param name="keyframe_fn">
+    ゲームの全状態を返します。`advance(tick)` の中でティックの先頭に呼ばれます。
+    実際の状態とストリームが一致するのはこの瞬間だけだからです。ティックの途中で
+    取ったキーフレームは、シーク時に二重に適用されます。
+  </Param>
+  <Param name="GSReplayHeader">
+    ゲーム、マップ、ティックレート、開始時刻、開始時にいたプレイヤー、自由な
+    `meta`。ストリーミングするファイルはヘッダーを書き換えられないため、参加と
+    退出はゲームが選ぶチャンネルのレコードになります。
+  </Param>
+  <Param name="GSReplayEventTap">
+    `gs-server` のイベントバスの `event_fired` を記録します。キャンセルされた
+    イベントも含み、オブジェクトは `describe()` に置き換えます。
+  </Param>
+  <Param name="GSReplayNetTap">
+    `gs-net` マネージャーの `send_fn` をラップし、**1 つの**ピアの送信ストリームを
+    記録します。これらのペイロードは差分なので、そこから作ったデモのシーク性能は
+    ゲームが提供するキーフレーム次第です。
+  </Param>
+  <Param name="GSReplayConfig">
+    ディレクトリ、チャンクの秒数と KiB、キーフレーム間隔、圧縮、上限、リングの
+    秒数と MiB。階層化されているため `--replay-ring-seconds 300` が使えます。
+  </Param>
+  <Param name="evidence()">
+    `gs-moderation` の処罰レコードの形をした Dictionary。パス、最終ハッシュ、
+    ティック範囲です。
+  </Param>
+</Params>
+
+## すべての TMC サーバーで
+
+[TMC のサーバーツール](/learn/godot/tooling#tmc-のサーバーツール)は、稼働するすべてのサーバーでリングを保持します。設定は `cfg/replay.yml` で、失敗しても致命的にはなりません。サーバーのイベントバス（接続、スポーン、チャット、コマンド、キック、ゲーム変更、投票、管理者操作）と名簿のキーフレームを記録します。誰がいて何をしたか、つまり通報を確認するモデレーターが知りたいことです。コンソールの `replay save` でクリップを書き出せます。そして**すべてのキックと BAN には、クリップの最終ハッシュが添えて保存されます**。ゲームのスナップショットは意図的に記録しません。どのピアの視点を残すかはゲームが決めることです。
+
+<Callout type="warning" title="キーなしのチェーンは改ざんを検知できるが、防げるわけではない">
+SHA-256 チェーンは事故や不注意な編集は捕まえますが、再計算する相手は防げません。
+対策はキーを使うか、`evidence()` の最終ハッシュをファイルの持ち主が書き込めない
+場所に保存することです。それがまさに処罰の証拠欄です。どちらも、途中で切られて
+フッターを失ったファイルとクラッシュは区別できません。区別できるのは、別の場所に
+保存したハッシュです。
+</Callout>
+
+<Callout type="info" title="実際のネットコードのストリームではまだ未検証">
+イベントタップは、サーバーツール内の実際の `gs-server` バスで動いています。
+ネットタップは同じ形の代役に対してしか確認していません。これで分かるのは
+ダックタイピングと記録が働くことであり、`gs-net` のペイロードが役に立つ形で
+再生できることではありません。
+</Callout>
+
+<Related>
+- [`gs-spectate`](/learn/godot/addons/gs-spectate)
+- [`gs-moderation`](/learn/godot/addons/gs-moderation)
+- [`gs-timer`](/learn/godot/addons/gs-timer)
+- [`gs-server`](/learn/godot/addons/gs-server)
+</Related>

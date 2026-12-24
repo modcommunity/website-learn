@@ -1,0 +1,101 @@
+---
+title: "gs-leaderboard"
+description: "Ranglijsten (een volgorde over één getal per speler, afgebakend met stringsleutels) plus statistieken per speler, rankingpunten, een store-interface en een gebundelde rapporteur voor de TMC-backbone."
+navTitle: "gs-leaderboard"
+order: 390
+keywords:
+  - "leaderboard"
+  - "board"
+  - "ranking"
+  - "rank"
+  - "top"
+  - "scores"
+  - "points"
+  - "statistics"
+source:
+  - dev02:godot/gs-leaderboard/README.md
+  - dev02:godot/gs-leaderboard/CLAUDE.md
+  - dev02:godot/gs-leaderboard/docs/backbone.md
+---
+
+Een bord is **een volgorde over één getal per speler, afgebakend met stringsleutels**: ‘snelste tijd op surf_beginner, hoofdbaan, normale stijl’, ‘meeste kills deze week’ en ‘hoogste arenascore’ zijn dus hetzelfde met drie configuraties.
+
+Vereist `gs-core`. `gs-auth` is optioneel en wordt nooit geïmporteerd.
+
+```gdscript
+var boards := GSLeaderboardManager.new()
+boards.store = GSLeaderboardStoreMemory.new()
+add_child(boards)
+
+var fastest := GSLeaderboardDef.make(&"fastest", GSLeaderboardDef.Kind.TIME)
+fastest.display_name = "Fastest time"
+fastest.publish = true                # opt in to the site leaderboard
+boards.define(fastest)
+
+# one definition, one board per (map, track, style)
+await boards.submit(&"fastest",
+    {"map": "surf_beginner", "track": "0", "style": "normal"},
+    player_id, player_name, run.time())
+
+var page := await boards.page(&"fastest", {"map": "surf_beginner", ...})
+```
+
+Vier volgordes (`TIME`, `SCORE`, `POINTS`, `PENALTY`) en weergave die een tijd van een score onderscheidt. **De in-memory store materialiseert rangen bij het schrijven**, omdat ‘sta ik eerste’ veel vaker wordt gevraagd dan er wordt geschreven; de SQL-store berekent ze bij het lezen (gelijke standen delen een rang), want een opgeslagen rang kost per inzending een schrijfactie per speler op het bord.
+
+## Statistieken
+
+```gdscript
+var session := GSStatSet.new()
+session.add(&"jumps", stats.jumps)
+session.add(&"distance", metres)
+session.set_best(&"top_speed", stats.max_speed)
+
+await boards.add_stats(player_id, session)
+await boards.publish_stat(&"most_jumps", {}, player_id, player_name, &"jumps")
+```
+
+Elke teller kan een bord worden. Borden en statistieken zijn verschillende problemen (één geordend getal tegenover veel opgetelde), daarom bestaat [`gs-stats`](/learn/godot/addons/gs-stats) ernaast voor het tweede.
+
+## Waar een game inplugt
+
+<Params>
+  <Param name="Subklasse van GSLeaderboardStore">
+    `put`, `page`, `entry_for`, `count_on`, `remove`, `add_stats`, `stats_for`. Er zijn twee implementaties: `GSLeaderboardStoreMemory` en `GSLeaderboardStoreSql`, die borden en statistieken in echte tabellen bewaart via een `gs-sql`-driver (duck-typed vastgehouden, dus `gs-leaderboard` hangt niet af van `gs-sql`). Elke SQL-aanroep pauzeert, gebruik dan `submit_async`, `page_async` en `entry_for_async`; de gewone vormen weigeren hem. Wissel ertussen en daarboven verandert niets. **De manager sorteert, de store hoeft dat niet.**
+  </Param>
+  <Param name="GSLeaderboardDef">
+    Soort, weergavenaam, scopesleutels, waardeopmaak en `publish`, de aanmelding voor de ranglijst van de site.
+  </Param>
+  <Param name="GSLeaderboardReporter">
+    Bundelt inzendingen naar de backbone, houdt zijn wachtrij tijdens een storing en is begrensd zodat een dag onbereikbare backbone de server niet uitput. `boards.reporter.client` neemt de `GSBackboneClient` van `gs-auth`.
+  </Param>
+  <Param name="Signalen">
+    `entry_accepted`, `entry_refused`, `stats_changed`.
+  </Param>
+</Params>
+
+## Rapporteren aan de site
+
+```gdscript
+boards.report_to_backbone = true
+boards.reporter.client = backbone_client
+```
+
+Vereist de scope `LEADERBOARD_WRITE` op een server- of app-gebonden integratie. Er wordt niets per gebeurtenis verzonden: items gaan in de wachtrij en worden in batches verstuurd.
+
+<Callout type="info" title="Bewust pseudoniem">
+Een server die beweert ‘deze speler is dat lid’ kan iedereens naam op iedereens score zetten, dus de koppeling moet door de *speler* worden bewezen; daarvoor zijn de device-code- en ticketstromen in [`gs-auth`](/learn/godot/addons/gs-auth).
+</Callout>
+
+<Callout type="warning" title="`to_dictionary()` mag niet zijn eigen dictionary uitdelen">
+Een `Dictionary` is in GDScript een referentie, en `GSLeaderboardDef.scoped()` gaat via zo'n exemplaar, dus elk afgebakend bord en zijn sjabloon waren **één object**, en elk bord op de server kreeg de laatst gevraagde scope. Dezelfde aliasing werd daarna op drie andere plekken gevonden.
+</Callout>
+
+<Callout type="warning" title="Scopesleutels sorteren op tekst">
+`scope_key()` bouwt het adres van het bord uit de sleutels van de scope op volgorde. `Array.sort()` ordent StringNames op waar ze zijn geïnterneerd, niet op tekst, waardoor dezelfde scope in elk proces een ander bord (storerij, siteadres) kon aanwijzen. Nu wordt op tekst gesorteerd, en `StringName`- en gemengde `String`- / `StringName`-sleutels geven hetzelfde bord.
+</Callout>
+
+<Related>
+- [`gs-stats`](/learn/godot/addons/gs-stats)
+- [`gs-timer`](/learn/godot/addons/gs-timer)
+- [Integratie-API](/learn/api/integration/leaderboards)
+</Related>

@@ -1,0 +1,189 @@
+---
+title: gs-weapon
+description: "Ce qu'un joueur tient et utilise — un catalogue de documents désignant un script de comportement par son chemin, cinq modes de tir, des munitions mutualisées et des ponts duck-typed vers le joueur, l'équipement et le sac."
+navTitle: gs-weapon
+order: 240
+badge: new
+keywords:
+  - "weapon"
+  - "weapons"
+  - "arsenal"
+  - "fire mode"
+  - "ammo"
+  - "ammunition"
+  - "reload"
+  - "hitscan"
+  - "projectile"
+  - "melee"
+  - "beam"
+source:
+  - dev02:godot/gs-weapon/README.md
+---
+
+`gs-weapon` est l'arsenal : ce qu'un joueur transporte, ce qui est sorti, ce que
+coûte une utilisation et quand elle a lieu. Ce que *fait* une utilisation est un
+script de comportement que le jeu écrit.
+
+Nécessite `gs-core`. Les ponts vers gs-player, gs-loadout et gs-inventory sont
+duck-typed et aucun d'eux n'est nommé dans le code source.
+
+## Ajouter une arme ne demande jamais de modifier l'addon
+
+Une arme était autrefois une seule ressource portant tous les champs qu'une arme
+pourrait vouloir : plombs, ouverture de la dispersion, gravité du projectile, rayon
+d'éclaboussure. Cela décrit neuf sortes de fusils et ne peut pas décrire un arc,
+car les dégâts d'un arc viennent de la durée pendant laquelle on l'a bandé, et
+aucun champ ne le prévoit.
+
+Une définition ne porte donc que ce dont la machine à états a besoin, et désigne un
+comportement par son chemin :
+
+```gdscript
+extends "res://addons/gs_weapon/behaviour/gs_weapon_behaviour.gd"
+
+func _use(ctx: GSWeaponContext) -> GSWeaponOutcome:
+    var out := GSWeaponOutcome.of(GSWeaponOutcome.KIND_SPAWN)
+    var arrow := GSWeaponSpawn.make(&"arrow", ctx.origin, ctx.direction * lerpf(
+        25.0, 90.0, ctx.charge
+    ), ctx.entity)
+    arrow.damage = lerpf(14.0, 70.0, ctx.charge)
+    out.add_spawn(arrow)
+    return out
+```
+
+La définition indique que le mode de tir est `CHARGE` et l'arsenal accumule la
+tension ; le comportement lit `ctx.charge`. Il n'y a pas de classe d'arc, ni de
+branche dans l'arsenal qui sache qu'un arc existe.
+
+<Callout type="warning" title="Le script est un chemin, jamais un `class_name`">
+Un jeu livré sous forme de pack [gs-cloud](/learn/godot/addons/gs-cloud) est monté
+à l'exécution, et les globales `class_name` d'un pack monté ne sont pas
+enregistrées dans l'hôte. Une arme désignée par sa classe ne pourrait être livrée
+qu'à l'intérieur du build.
+</Callout>
+
+## Modes de tir
+
+Il y en a cinq, et ils portent sur le *moment* d'une utilisation plutôt que sur ce
+qu'elle fait.
+
+| | |
+| --- | --- |
+| `SEMI` | Tire à l'appui. |
+| `AUTO` | Se répète tant qu'on maintient. |
+| `BURST` | Tire un nombre fixe par appui. |
+| `CHARGE` | Monte en charge tant qu'on maintient, tire au relâchement. |
+| `HOLD` | S'exécute à chaque tick où le bouton est enfoncé. |
+
+Un rayon et un physics gun sont tous deux en `HOLD` ; qu'ils fassent des choses
+entièrement différentes relève du comportement.
+
+## Utilisation
+
+```gdscript
+var arsenal := GSWeaponArsenal.new()
+arsenal.catalogue = my_catalogue
+arsenal.authority = is_server
+add_child(arsenal)
+arsenal.setup()
+
+arsenal.give(&"rifle")
+```
+
+<Details title="Exemple : la boucle par tick">
+
+```gdscript
+# once a tick
+var ctx := GSWeaponContext.make(player_id, tick, eye_position, aim_direction)
+ctx.speed = state.horizontal_speed()
+ctx.airborne = not state.is_grounded()
+
+var outcome := arsenal.simulate_tick(command, ctx, previous_command)
+
+for shot in outcome.shots:
+    combat.resolve_shot(shot)
+
+for spawn in outcome.spawns:
+    my_projectiles.launch(spawn)
+```
+
+Avec `GSWeaponPlayerBridge`, le contexte tient en un appel au lieu de quatre :
+
+```gdscript
+var ctx := GSWeaponPlayerBridge.context_for(player, tick, index)
+var outcome := arsenal.simulate_tick(command, ctx, previous_command)
+```
+
+</Details>
+
+## Il décide qu'une utilisation a eu lieu, jamais ce qu'elle a touché
+
+Un comportement renvoie un résultat et n'applique rien.
+[gs-combat](/learn/godot/addons/gs-combat) résout les tirs contre un monde ramené
+au tick où la détente a été pressée, et le jeu fait apparaître les objets. Cette
+séparation permet au client propriétaire de prédire une utilisation et au serveur
+de la résoudre avec autorité à partir des mêmes entrées.
+
+## Tout est une fonction pure du contexte
+
+On remet à un comportement une origine et une direction, pas une caméra ; un tick,
+pas une horloge ; un identifiant d'entité, pas un nœud. La même arme fonctionne
+alors sur un client qui prédit, sur un serveur qui résout, dans un rejeu de
+réconciliation, pour un bot sans viewport et dans une suite headless.
+
+<Callout type="warning" title="La dispersion vient d'un hash, pas d'un flux aléatoire">
+Une utilisation prédite est simulée au moins deux fois, et une fois de plus à
+chaque rejeu après une correction ; tout ce qui puise dans un flux aléatoire
+produit donc un motif différent à chaque fois : le client voit les plombs partir
+d'un côté, le serveur les résout partant d'un autre, rien ne signale d'erreur, et
+le rapport dit que l'enregistrement des impacts « donne une mauvaise impression ».
+
+La dispersion est un hash du tireur, du tick, de l'index d'utilisation et de
+l'index du plomb.
+</Callout>
+
+## Où un jeu se branche
+
+<Params>
+  <Param name="Scripts de comportement">
+    Hitscan, projectile, mêlée, rayon et lancer sont livrés. Un sixième, c'est un
+    script, un chemin et une ligne dans un tableau.
+  </Param>
+  <Param name="GSWeaponPlayerBridge">
+    Construit un contexte à partir d'un joueur. L'origine est l'**œil**, pas le
+    corps — un tir depuis l'origine d'une capsule sort des genoux du joueur — et
+    la direction est celle que pointe la **vue**, pas celle que regarde le corps.
+    Les deux sont des bugs qui se manifestent comme un mauvais enregistrement des
+    impacts.
+  </Param>
+  <Param name="GSWeaponLoadoutBridge">
+    Remplit un arsenal à partir de ce que
+    [gs-loadout](/learn/godot/addons/gs-loadout) a résolu.
+  </Param>
+  <Param name="GSWeaponInventoryBridge">
+    Maintient les munitions de réserve en accord avec
+    [gs-inventory](/learn/godot/addons/gs-inventory). Le sac est la vérité et
+    l'arsenal en est une vue ; le sens inverse crée des munitions, car un joueur
+    qui lâche un chargeur, recharge puis le ramasse a plus de cartouches qu'au
+    départ.
+  </Param>
+</Params>
+
+## Armes issues de packs montés
+
+`GSWeaponCatalogue.follow_content()` lit les entrées d'armes d'un `GSContentIndex` (le partagé par défaut, issu de [gs-core](/learn/godot/addons/gs-core)), de sorte qu'un pack d'armes monté à l'exécution apparaît sans que le jeu le nomme. Seuls les packs de la session en cours comptent (solo ou en ligne) : quitter un serveur fait oublier ce qu'il a livré ; les armes écrites en code restent, et **le code l'emporte en cas de conflit d'identifiant**. `listings()`, `listing()` et `categories()` fournissent des lignes `GSWeaponListing` pour un menu, et `weapon_added` et `listings_changed` signalent les changements du tableau. `unfollow_content()` arrête le suivi. L'ordre n'a pas d'importance : un catalogue construit avant le premier montage et un autre construit après voient le même tableau.
+
+## Les nombres de ticks suivent la fréquence d'exécution
+
+Les nombres de ticks d'une définition (intervalle d'utilisation, rechargement, charge) sont écrits pour une certaine fréquence de tick. Réglez `GSWeaponDef.authored_tick_rate` sur cette fréquence et l'arsenal les remet à l'échelle de la fréquence à laquelle tourne le jeu (`ticks_at`, `per_tick_at`) ; zéro, la valeur par défaut, signifie que la ligne a été écrite pour la fréquence d'exécution et que rien ne change. Un nombre supérieur à zéro n'est jamais arrondi à zéro, car zéro signifie « à chaque tick » ou « instantanément », ce qui n'est pas ce qui a été écrit. Un comportement qui compte lui-même les ticks interroge `scaled_ticks` et `running_tick_rate`.
+
+## Les munitions sont mutualisées par nom
+
+Deux armes déclarant le même type de munition puisent dans une seule réserve : un pistolet et une carabine partagent une boîte de cartouches et un carquois sert deux arcs. Une arme qui veut une réserve privée déclare un type que personne d'autre n'utilise. Un ramassage renvoie le nombre de cartouches réellement entrées, car un appelant qui supposerait que tout est rentré créerait des munitions.
+
+<Related>
+- [gs-combat](/learn/godot/addons/gs-combat) : ce qui résout un tir
+- [gs-loadout](/learn/godot/addons/gs-loadout) · [gs-inventory](/learn/godot/addons/gs-inventory)
+- [gs-player-class](/learn/godot/addons/gs-player-class) : quel arsenal une classe désigne
+- [gs-effects](/learn/godot/addons/gs-effects) : ce qu'un impact peut laisser derrière lui
+</Related>

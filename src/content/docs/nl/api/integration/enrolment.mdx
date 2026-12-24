@@ -1,0 +1,89 @@
+---
+title: Serveraanmelding
+description: Hoe een gameserver bij de eerste keer opstarten eigen integratiegegevens krijgt, door te bewijzen dat hij draait op het adres dat zijn vermelding noemt.
+navTitle: Aanmelding
+order: 62
+keywords:
+  - "enrolment"
+  - "enrollment"
+  - "server token"
+  - "tmc_enroll"
+  - "credential"
+source:
+  - dev02:godot/gs-server-deploy/docs/enrollment.md
+---
+
+Aanmelding geeft een server zijn [integratie](/learn/api/integration)-token zonder dat
+iemand er een met de hand kopieert. De server vraagt, de site geeft hem een challenge, de
+server publiceert de challenge in zijn A2S-regels, en de site leest die terug vanaf
+het adres dat hij **al heeft** voor de vermelding.
+
+## Starten
+
+<Endpoint method="POST" path="/api/integration/v1/server/enroll" auth="None">
+`{host?, ports}`, met één tot vier poorten. 10 per minuut per adres.
+</Endpoint>
+
+Het antwoord is `{enrollment, challenge, rule, server_id, query_address,
+expires_at}`. `rule` is `tmc_enroll`, en alles verloopt na tien minuten.
+`enrollment` is het geheim; de challenge is openbaar en zonder dat nutteloos.
+
+| Status | `code` |
+| --- | --- |
+| `400` | `bad_request`, `no_port` |
+| `403` | `foreign_listing` |
+| `404` | `unknown_server` |
+| `409` | `unclaimed`, `no_address` |
+| `413` | Body groter dan 4096 bytes |
+| `429` | `rate_limited` |
+
+## Voltooien
+
+Publiceer `challenge` als de A2S-regel die `rule` noemt, en dan:
+
+<Endpoint method="POST" path="/api/integration/v1/server/enroll/complete" auth="None">
+`{enrollment}`, de 64 hextekens uit de start. 30 per minuut.
+</Endpoint>
+
+Succes is `{token, scopes, server_id}`. `202` met `{pending: true}` en een
+`code` van `in_progress`, `challenge_not_seen` of `no_answer` betekent: probeer opnieuw.
+Elke foutbody is `{error, code}`: `error` is een zin voor een mens en
+`code` is de waarde om op te testen. `404 unknown_enrollment`, `409 already_completed`, `unclaimed` of `no_address`,
+en `410` (verlopen) zijn definitief.
+
+<Callout type="warning" title="Opnieuw aanmelden trekt het laatste token in">
+Het trekt de vorige inloggegevens met de naam „Enrolled by the server” in. Gegevens
+die je met de hand hebt gemaakt blijven ongemoeid, en een token dat je in het bestand van de server hebt gezet,
+wordt nooit vervangen.
+</Callout>
+
+## Wat het token kan
+
+`SERVER_STATS`, `SERVER_USERS`, `USER_LOOKUP`, `AVATAR_READ`, `PARTY_READ`,
+`PARTY_STATE`, `PARTY_SESSION`, `PARTY_STATS`, `STATS_READ`, `STATS_WRITE`,
+`LEADERBOARD_WRITE`, `RATING_READ`, `RATING_WRITE`, `ACHIEVEMENTS_WRITE`,
+`PROFILE_READ`, `PROFILE_WRITE`, `SAVES_READ`, `SAVES_WRITE`, `STORE_READ`, `CHAT_READ`, `CHAT_WRITE`,
+`POINTS_WRITE`, `MODERATION_READ`, `MODERATION_WRITE` en `MAP_DATA_READ`.
+
+Elke route beperkt het token tot zijn eigen server en de game van die server.
+`POINTS_WRITE` levert niets op totdat punten voor de game aanstaan en de
+sleutel van de server is geregistreerd (zie [App-punten](/learn/api/integration/points)). Er is geen
+`ACHIEVEMENTS_READ`, `AVATAR_WRITE` of `LISTING_WRITE`. Voor het importeren van de
+prestatie- of ranglijstdefinities van een game zijn inloggegevens van de game nodig, niet van een server.
+
+## Met de Godot-serverimage
+
+`gs-server-deploy` doet dit allemaal bij het opstarten (`host/tmc_enroll.gd`). A2S moet
+aanstaan. Het wacht tot 30 seconden, gaat dan verder en blijft het op de
+achtergrond proberen; een token dat laat aankomt, wordt meteen gebruikt voor de vermelding en het inloggen,
+en voor het lezen van parties en avatars na de volgende herstart of gamewissel. Het
+resultaat wordt in `listing.json` geschreven, alleen leesbaar voor de gebruiker van de server.
+
+Stel `TMC_ENROLL=off` in om het uit te zetten. Het draait alleen bij een echte serverstart, niet bij
+een zelftest.
+
+<Related>
+- [Integratie-API](/learn/api/integration)
+- [Een server hosten](/learn/godot/hosting)
+- [Rapporteren vanaf een server](/learn/servers/reporting)
+</Related>

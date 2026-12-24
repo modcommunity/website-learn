@@ -1,0 +1,102 @@
+---
+title: gs-team
+description: "Kanten die de match overleven: definities met kleur en friendly-fireregels, een beleid voor deelnemen, wisselen en vergrendelen, deterministische en uitlegbare autobalans, en de toeschouwerskant bovenop een ge-duck-typede gs-spectate."
+navTitle: gs-team
+order: 80
+badge: new
+keywords:
+  - "team"
+  - "teams"
+  - "sides"
+  - "autobalance"
+  - "balance"
+  - "friendly fire"
+  - "spectator"
+  - "switch"
+source:
+  - dev02:godot/gs-team/README.md
+---
+
+`gs-team` houdt de kanten bij die een server heeft, niet de kanten die een match heeft. De teams van [gs-match](/learn/godot/addons/gs-match) horen bij de match en worden ermee gereset. Dat is goed voor een deathmatch en fout voor een server waar iemand bij blauw komt, vier maps speelt en verwacht nog steeds blauw te zijn.
+
+Vereist `gs-core`. [gs-spectate](/learn/godot/addons/gs-spectate) is optioneel en wordt nergens in de broncode genoemd.
+
+## Gebruik
+
+```gdscript
+var teams := GSTeamRoster.new()
+teams.teams  = GSTeamSet.standard_pair()        # blue, red, unassigned, spectator
+teams.policy = GSTeamPolicy.competitive()
+teams.alive_fn = func(key): return roster.get_record(key).alive
+add_child(teams)
+teams.setup()
+
+teams.add("ada")                                  # onto the smaller side
+teams.request_switch("ada", &"red", tick)         # enforces the whole policy
+teams.rebalance(tick)                             # between rounds
+
+if teams.are_enemies(shooter, victim):
+    apply_damage()
+```
+
+Elke weigering bevat een zin en zendt `switch_refused` uit ("You switched recently. 22 seconds to go."), want "er gebeurde niets toen ik klikte" is het slechtst denkbare antwoord.
+
+## Vier vermeldingen, geen twee
+
+`standard_pair()` is blauw, rood, **niet toegewezen en toeschouwer**. Een speler die verbonden is en nog niet gekozen heeft, zit niet in een team en kijkt niet toe, en een set zonder id voor die toestand stelt hem voor als de lege string, die dan met niets of met alles overeenkomt, afhankelijk van welke vergelijking draait.
+
+Ieder-voor-zich is één team met friendly fire aan, niet "geen teams": modelleer je het als geen teams, dan moet elke gebruiker vertakken op het bestaan van teams.
+
+<Callout type="warning" title="`are_enemies` wordt één keer geschreven, hier">
+gs-combat, gs-chat en gs-spectate vragen er allemaal naar, en de voor de hand liggende schrijfwijze ("is hun team niet mijn team") maakt van een **toeschouwer ieders vijand**.
+</Callout>
+
+## Autobalans is deterministisch en uitlegbaar
+
+Verplaatst worden is gestraft worden voor de rekensom van de server, dus is elke functie in `GSTeamBalance` statisch en neemt aantallen in plaats van een spelerslijst:
+
+```gdscript
+GSTeamBalance.moves_to_balance({&"blue": 6, &"red": 2}, order, 1)
+# [ {from: blue, to: red}, {from: blue, to: red}, {from: blue, to: red} ]
+
+GSTeamBalance.explain(&"blue", &"red", "ada", 6)
+# "ada moved from blue to red: the sides were 6 apart"
+```
+
+Een beslissing die uit een dictionary is berekend, kun je afdrukken, loggen, opnieuw afspelen en bediscussiëren. Wie verplaatst wordt is een beleidskeuze (`newest`, `lowest_score`, `random`, `oldest`), en `newest` is de standaard omdat wie het laatst is gekomen het minst in zijn kant heeft geïnvesteerd. Niemand die leeft wordt verplaatst, tenzij de server dat zegt.
+
+## Het stuurt gs-match aan in plaats van ermee te concurreren
+
+```gdscript
+teams.bind_match(match_node.teams)
+```
+
+Met duck typing: het roept `assign(key, index)` aan als het object dat heeft en doet anders niets. **De richting doet ertoe**: dit is de autoriteit en de match krijgt het te horen. Laat koppelen pusht iedereen die al is toegewezen, dus het is geen stille halve configuratie.
+
+## De toeschouwerskant
+
+`GSTeamSpectate` verbindt benoemde kanten met de genummerde van [gs-spectate](/learn/godot/addons/gs-spectate) en houdt het kijkbeleid in rondes en teams bij.
+
+| | |
+| --- | --- |
+| `spectators_see_everybody` | Aan. Wie bewust is gaan kijken, komt deze ronde niet terug. |
+| `dead_see_enemies` | Uit. Een dode speler die posities doorgeeft is het oudste probleem in competitieve multiplayer. |
+| `open_after_round` | Aan. De ronde is beslist; er valt niets meer te verklappen. |
+| `fall_back_when_team_gone` | Aan. Een camera zonder iets om op te richten voelt alsof de game is vastgelopen. |
+
+De index begint bij nul over de *spelende* kanten, zodat de toeschouwerskant en de wachtruimte voor niet toegewezen spelers allebei op nul uitkomen en de force-camera-regel werkt zonder dat een van beide addons de ander kent. Een off-by-one crasht hier niet: hij draait om wie naar wie mag kijken.
+
+De eigen `force_camera` van gs-spectate wordt eerst toegepast en dit kan die niet versoepelen: een addon erbovenop overruled de beheerder niet. `join_spectators` verplaatst de speler **en** laat hem kijken, want een toeschouwer die naar een zwart scherm staart is niet te onderscheiden van een crash.
+
+## Wie deze ronde een rol krijgt
+
+`GSTeamRotation.pick(keys, want, mode, history, seed_value, wishes, may_repeat, rest_first)` kiest wie een rol krijgt (de jagers, de activators, de bestuurders) en geeft terug wie en waarom, zodat een console kan antwoorden op "waarom ben ik weer jager". De functie is puur en statisch. `RANDOM` is een trekking met seed die de houders van de vorige ronde overslaat, `QUEUE` geeft iedereen een gelijk aandeel in de gespeelde rondes en `SWAP` geeft de rol aan wie hem niet had. Een wens gaat in elke modus voor: een speler die om de rol vroeg staat voor iedereen, en wie vroeg erbuiten te blijven wordt alleen gekozen als de ronde anders tekortkomt.
+
+`rest_first` verandert dat voor `RANDOM`: de houders van de vorige ronde rusten zelfs vóór hun wens en komen alleen terug als de ronde anders tekortkomt. Een vallenparcours wil dat, omdat een activator die zich elke ronde aanbiedt anders nooit iemand anders op een knop laat drukken. De trekking komt uit `GSRandomStream` van gs-core (een kindstroom genoemd naar de sleutel), niet uit een hash van de sleutel, zodat dezelfde seed in alle engineversies dezelfde kant geeft.
+
+<Related>
+- [gs-match](/learn/godot/addons/gs-match): de matchgebonden kanten die dit aanstuurt
+- [gs-spectate](/learn/godot/addons/gs-spectate): de camera's
+- [gs-player](/learn/godot/addons/gs-player) · [gs-player-class](/learn/godot/addons/gs-player-class)
+- [gs-chat](/learn/godot/addons/gs-chat): de publieksregel van een teamkanaal
+</Related>

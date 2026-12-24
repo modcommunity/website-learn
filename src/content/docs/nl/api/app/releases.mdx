@@ -1,0 +1,147 @@
+---
+title: "Releases en bijwerken"
+description: "Hoe de desktop-app erachter komt dat er een nieuwere versie van zichzelf is, hoe ze een installeerbare build voor de machine waarop ze draait bepaalt, en hoe CI een release publiceert."
+navTitle: "Releases en bijwerken"
+order: 50
+badge: updated
+keywords:
+  - "updater"
+  - "update"
+  - "tauri"
+  - "manifest"
+  - "signature"
+  - "native build"
+  - "install"
+  - "CI"
+  - "release"
+source:
+  - src/app/api/app/v1/version
+  - src/app/api/app/v1/update/[target]/[arch]/[current]
+  - src/app/api/app/v1/apps/[id]/build
+  - src/app/api/app/v1/releases
+  - src/types/app-api/contract.ts
+---
+
+Vier endpoints, die vier verschillende vragen beantwoorden die makkelijk te verwarren zijn:
+
+| | Vraag |
+| --- | --- |
+| [`/version`](#is-er-een-nieuwere-app) | Is er een nieuwere app? — voor een banner. |
+| [`/update/…`](#geef-me-de-nieuwere-app) | Geef me de nieuwere app. — voor de updater. |
+| [`/apps/:id/build`](#waar-is-de-build-van-deze-game) | Waar is de build van *deze game* voor deze machine? |
+| [`/releases`](#een-release-publiceren) | Hier is een nieuwe app-release. — voor CI, niet voor clients. |
+
+## Is er een nieuwere app?
+
+<Endpoint method="GET" path="/api/app/v1/version">
+De nieuwste desktop-app die er is. **Geen authenticatie**, omdat een uitgelogde app de normale toestand is van een net geïnstalleerde; begrensd tot 60 per minuut.
+</Endpoint>
+
+Het antwoord is `{ "latest": "1.4.0", "download": "https://…" }`. `latest` is `null` tot er een release is gepubliceerd, en `download` is `null` tenzij de URL van de beheerder `https` is, omdat die aan de opener van het besturingssysteem wordt doorgegeven. Een versietekst en een downloadpagina. Geen artefact-URL, geen handtekening en geen checksum — dit is het endpoint achter een *banner*, en de app vergelijkt haar eigen versie met `latest` om te bepalen of ze er een toont.
+
+## Geef me de nieuwere app
+
+<Endpoint method="GET" path="/api/app/v1/update/{target}/{arch}/{current}">
+Het updatermanifest. **Geen authenticatie.**
+</Endpoint>
+
+De app werkt zichzelf bij, en dit is de route die dat mogelijk maakt. De padsegmenten zijn de plaatshouders die `tauri-plugin-updater` vervangt — `{{target}}`, `{{arch}}` en `{{current_version}}` — en de body is het manifest dat die plug-in verwerkt.
+
+<Callout type="info" title="Huidige builds vragen eerst de downloadbucket">
+Releasebuilds van de app worden gecompileerd met een updater-endpoint dat wijst naar een ondertekende `latest.json` (of, op het bètakanaal, `latest-beta.json`) in de downloadbucket, die CI als laatste schrijft, na elk artefact dat erin wordt genoemd. Deze route is de **terugval** voor een build zonder ingecompileerd endpoint (een build waarvan de bucket niet bereikbaar is, valt voor zijn banner terug op [`/version`](#is-er-een-nieuwere-app), niet op deze route), en ze antwoordt in dezelfde Tauri-vorm, zodat beide bronnen via dezelfde handtekeningcontrole installeren. Wat een lezer hiervan ziet, staat beschreven in [Updates](/learn/app/updates).
+</Callout>
+
+<Callout type="info" title="De vorm is van Tauri, niet van ons">
+Hier zelf een vorm verzinnen zou betekenen dat je de clienthelft met de hand schrijft, en de clienthelft is die waarvan de bugs stil zijn: een updater die ongemerkt stopt met controleren, ziet er precies uit als een updater die niets te melden heeft.
+</Callout>
+
+<Params>
+  <Param name="Het manifest">
+    `{ version, notes, pub_date, platforms }`, waarbij `platforms` per doel is ingedeeld (bijvoorbeeld `linux-x86_64`) en de `url` en `signature` van het artefact bevat. `target` en `arch` komen uit de plaatshouders van de plug-in, en `current` is URL-gecodeerd. Een onbekend doel, een versie die niet te ordenen is, of geen ingeschakeld artefact voor de machine geeft dezelfde `204` als actueel zijn. Het antwoord heeft de eigen vorm van Tauri, niet de `{ ok, data }`-envelop.
+  </Param>
+  <Param name="204 betekent dat je up-to-date bent">
+    Geen `200` met de versie die je al hebt. De plug-in behandelt alles wat geen `204` is als een manifest waarop ze moet handelen, dus een actuele client antwoorden met een manifest dat een oudere build noemt, is hoe je iemand die al voorloopt downgradet.
+  </Param>
+  <Param name="Bewust zonder authenticatie">
+    Het antwoord is voor iedereen hetzelfde en openbaar zodra een release is gepubliceerd — en de normale toestand van een net geïnstalleerde app is *uitgelogd*. Wat de route begrenst, is geen token: niets wat ze noemt is zonder handtekening te installeren, en de sleutel die er een maakt, staat niet in deze database.
+  </Param>
+  <Param name="Ook bewust zonder limiet op het aantal verzoeken">
+    Elke andere route in deze familie heeft er een. De plug-in controleert één keer per start, en een plafond dat wordt bereikt door een kantoor achter één adres zou een echte client een `429` geven die deze toont als ‘updatecontrole mislukt’ — een fout waarvan de oplossing onzichtbaar is voor wie het overkomt. De route leest één geïndexeerde rij en één gecachete instelling.
+  </Param>
+  <Param name="Nooit gecachet">
+    `Cache-Control: no-store`. Het venster tussen het publiceren van een release en het aanbieden ervan moet nul zijn, en een edge met een verouderd manifest is een release die niemand ontvangt zonder dat er iets te zien is.
+  </Param>
+</Params>
+
+## Waar is de build van deze game?
+
+<Endpoint method="GET" path="/api/app/v1/apps/{id}/build?platform=LINUX_X64">
+Bepaalt **één** installeerbare build voor de machine die vraagt. Authenticatie is **optioneel**, en de limiet is 120 per minuut.
+</Endpoint>
+
+De installatiehelft van [`/play/launch`](/learn/api/app/play#een-start-afhandelen), om dezelfde redenen op dezelfde manier gebouwd.
+
+<Params>
+  <Param name="platform" type="enum" required>
+    Een van `WINDOWS_X64`, `WINDOWS_ARM64`, `LINUX_X64`, `LINUX_ARM64`, `MACOS_UNIVERSAL`, `ANDROID_ARM64` of `IOS_ARM64`. De machine die vraagt. Er is bewust geen ‘allemaal’ — de hele reden dat dit een tweede aanvraag is, is dat een apparaat één downloadadres ontvangt, voor zichzelf.
+  </Param>
+  <Param name="`null` is het hele vocabulaire voor weigeringen">
+    De app is verborgen, de build is uitgeschakeld, er is niets gepubliceerd voor dat platform, of de rij is misvormd. Geen ervan verandert wat het apparaat daarna doet, en benoemen welke het is, zou een aanroeper vertellen welke kolom hij moet aftasten.
+  </Param>
+  <Param name="Elke beslissing valt op de server">
+    De app stuurt een id en haar eigen platform. Ze stuurt nooit een URL en kiest nooit een bestand.
+  </Param>
+</Params>
+
+Het antwoord is `data: null` of `{ appId, platform, version, url, sha256, sizeBytes, format, entry, args, minClientVersion, notes }`, waarbij `format` `ZIP`, `TAR_GZ` of `RAW` is en `entry` het te starten bestand. Een id die geen positief geheel getal is, geeft ook `null`, geen fout. Een ontbrekend of ongeldig `platform` geeft `400 bad_request`.
+
+De catalogus op [`/apps`](/learn/api/app/play#de-app-catalogus) zegt dat een build *bestaat*; dit zegt waar die staat. Een apparaat dat door de applijst bladert, mag niet vertrekken met downloadadressen van elke game op elke machine die het niet is.
+
+<Callout type="info" title="`installable` beperkt de catalogus">
+`/apps?installable=true` vraagt alleen de games op die deze app daadwerkelijk op schijf kan zetten, zodat een launcher geen installatieknop tekent die hij daarna moet intrekken.
+</Callout>
+
+## Een release publiceren
+
+<Endpoint method="POST" path="/api/app/v1/releases" auth="Shared secret">
+Publiceert één desktoprelease — alle platforms tegelijk. **Aangeroepen door CI, niet door clients.**
+</Endpoint>
+
+De stap die vroeger betekende dat iemand per platform een script draaide en dan moest onthouden om te promoveren. De releaseworkflow roept dit één keer aan, nadat hij de artefacten naar de downloadbucket en GitHub heeft geüpload, met de URL's van de bucket, en de eigen updateroute van de site kan de release aanbieden zodra de aanroep terugkeert. De stap is optioneel — een release waar de site nooit van heeft gehoord, bereikt nog steeds elke app die het manifest van de bucket leest.
+
+<Params>
+  <Param name="version" type="string" required>
+    Numeriek met punten, optioneel met een achtervoegsel `-pre` of `+build`. De app **vergelijkt** dit, en een versie die ze niet kan ordenen, biedt ze nooit aan.
+  </Param>
+  <Param name="notes" type="string">
+    Wordt in de app getoond vóór de installatie. Platte tekst.
+  </Param>
+  <Param name="artifacts" type="array" required>
+    Een tot zestien, elk `{ target, url, signature }`. `target` is een van `DARWIN_X86_64`, `DARWIN_AARCH64`, `DARWIN_UNIVERSAL`, `LINUX_X86_64`, `LINUX_AARCH64`, `WINDOWS_X86_64` of `WINDOWS_AARCH64`; de URL moet `https` zijn zonder inloggegevens erin; de handtekening is die van de updater (minimaal 64 tekens). Een doel mag één keer voorkomen.
+  </Param>
+  <Param name="promote" type="boolean" default="false">
+    Verplaatst ook de instelling `app.version.latest`, die de release daadwerkelijk aan iemand aanbiedt. `false` publiceert de artefacten en laat ze onbereikbaar — de juiste vorm voor een pre-release die iemand klaargezet wil hebben.
+  </Param>
+</Params>
+
+Het geheim gaat in een `Authorization: Bearer`-header. Het antwoord is `{ "ok": true, "data": { "version", "published", "promoted" } }`, waarbij `published` de geschreven doelen opsomt. Een body die geen JSON is, niet door de validatie komt, een doel herhaalt of een URL noemt die niet `https` is, geeft `400` met `code: "invalid"`. Er is geen snelheidslimiet; het gedeelde geheim is de poort. `notes` is beperkt tot 20.000 tekens en `version` tot 64.
+
+### Waarom een gedeeld geheim, en waarom het 404 geeft
+
+De aanroeper is een CI-job op het internet. Het kan geen `/api/internal/`-route zijn — nginx weigert die op beide openbare serverblokken, wat juist is voor een hook van container naar container en fataal voor een hook die vanaf GitHub wordt aangeroepen — en het kan geen ledensessie zijn, omdat er geen lid is.
+
+<Callout type="warning" title="Niet ingesteld betekent dat de route niet bestaat">
+`404`, niet `401`, en het **faalt gesloten**. Een niet-geconfigureerde publicatiehook kost een handmatige release; een open hook laat iedereen elke geïnstalleerde kopie van de app naar een binary naar keuze wijzen. Een verkeerd token krijgt dezelfde `404`: het bestaan van deze route hoeft niet te worden bevestigd aan een niet-geauthenticeerde aanroeper.
+</Callout>
+
+De vergelijking met het geheim gebeurt in constante tijd. `===` op een geheim lekt via timing de lengte en het overeenkomende voorvoegsel.
+
+### Alle artefacten gaan tegelijk
+
+Alle artefacten en de instelling `app.version.latest` worden in **één transactie** geschreven. Per platform publiceren en daarna promoveren heeft een venster waarin de instelling een versie noemt waarvoor sommige machines geen artefact hebben, en die gebruikers krijgen te horen dat er een update is en vervolgens een `404`.
+
+<Related>
+- [Spelen en avatars](/learn/api/app/play) — een start oplossen, en de app-catalogus
+- [Packs publiceren](/learn/api/app/publishing) — de *andere* publicatie: game-inhoud, niet de app
+- [Releases en bestanden](/learn/content/relations/releases) — de eigen versies van een item
+</Related>

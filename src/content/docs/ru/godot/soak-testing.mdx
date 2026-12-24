@@ -1,0 +1,74 @@
+---
+title: "Длительные прогоны с ботами"
+description: "Запустите ботов игры в headless-режиме на N модельных минут и получите оценку прогона (застрявшие, выпавшие и недостижимые боты, убийства, стоимость тика и рост памяти) через ./game.sh soak и GSBotSoak из gs-bot."
+navTitle: "Длительные прогоны с ботами"
+order: 55
+badge: new
+keywords:
+  - "soak"
+  - "bot soak"
+  - "GSBotSoak"
+  - "GSBotSoakConfig"
+  - "game.sh soak"
+  - "stuck"
+  - "memory leak"
+  - "tick cost"
+  - "SOAK"
+source:
+  - dev02:godot/gs-bot/docs/soak.md
+  - dev02:godot/game-fatal-contact/game.sh
+---
+
+Короткий тест показывает, что игра запускается и раунд заканчивается. Он не покажет бота, застрявшего в углу через четыре минуты, объект, выпавший из мира, или число объектов, растущее каждый раунд. **Soak** запускает ботов игры без графики на заданное число модельных минут и отвечает на один вопрос: сломалось ли что-то такое, чего короткий тест не показал бы.
+
+## Запуск
+
+В эталонной игре:
+
+```bash
+./game.sh soak                  # the default map, the default length
+./game.sh soak some_map 10      # a map and a number of minutes
+```
+
+Он запускает `tools/soak.tscn` игры, печатает строки `SOAK` и ошибки, записывает отчёт в `.godot/test-logs/soak-<map>.json` и завершается с ненулевым кодом, если прогон провален. Игра без `tools/soak.tscn` сообщает об этом. Как любой headless-запуск, он ограничен `--timeout`.
+
+## Что замеряется и из-за чего прогон проваливается
+
+`GSBotSoak` делает замеры каждые `sample_sec`, в конце оценивает прогон по порогам и возвращает отчёт с `ok` и списком `reasons`.
+
+| Проверка | Префикс причины | По умолчанию |
+| --- | --- | --- |
+| объект с целью, не продвинувшийся вперёд | `stuck:` | 10 s (`max_stuck_sec`) |
+| объект, выпавший из мира | `fell_out:` | не допускается ни одного |
+| объекты вне навигационной сетки или не способные добраться до игрока | `off_nav:`, `unreachable:` | выключено, пока не задан предел |
+| рост числа объектов и статической памяти после прогрева | `leak:` | 25 % и 50 % |
+| медленный тик | `tick cost:` | p95 больше 16 ms |
+| долгий прогон без единого убийства | `combat:` | после 120 s |
+
+Пороги — это `GSBotSoakConfig`, то есть [`GSConfig`](/learn/godot/addons/gs-core): значения по умолчанию, файл JSON, переменные окружения `GS_SOAK_*`, затем `--soak-*` в командной строке. Рост измеряется от первого замера после прогрева, поэтому загрузка карты не считается утечкой.
+
+## Подключение игры
+
+У игры есть `tools/soak.tscn`, который собирает обычный headless-мир с ботами и запускает обвязку. Самому `gs-bot` нужен только `gs-core`; обнаружение застрявших, выпавших и недостижимых берётся из `GSSpawnWatch` в `gs-spawn`, передаётся по принципу утиной типизации и без него пропускается (в отчёте будет `"watch": false`).
+
+```gdscript
+var soak := GSBotSoak.new(cfg)   # cfg = GSBotSoakConfig.new(), cfg.apply_cli()
+soak.movers_fn = func() -> Array: return world.bots_as_movers()   # {id, position, kind, has_goal}
+soak.stats_fn = world.combat_totals                               # {kills, deaths, damage}
+var report := await soak.run(get_tree())
+print(GSBotSoak.summary(report))
+print(GSBotSoak.report_line(report))                             # one SOAK {...} line for CI to grep
+get_tree().quit(0 if report["ok"] else 1)
+```
+
+Хост, который сам продвигает свой мир, задаёт `step_fn` и вызывает `advance(tick)` в цикле. Необязательные хуки — `players_fn`, `object_count_fn`, `tick_cost_fn` и `describers`, вывод `describe_lines()` которых копируется в отчёт.
+
+<Callout type="info" title="Проверьте детекторы, прежде чем верить успеху">
+`examples/soak_selftest.tscn` в gs-bot прогоняет все детекторы и схему отчёта на простой арене с фиктивными объектами. Прогон, прошедший из-за выключенного детектора, выглядит точно так же, как хороший.
+</Callout>
+
+<Related>
+- [gs-bot](/learn/godot/addons/gs-bot)
+- [Создайте свою первую игру](/learn/godot/build-a-game)
+- [gs-core](/learn/godot/addons/gs-core)
+</Related>

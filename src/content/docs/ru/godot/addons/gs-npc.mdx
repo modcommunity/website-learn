@@ -1,0 +1,115 @@
+---
+title: "gs-npc"
+description: "Что такое NPC: каталог, проверяемый без загрузки сцены, бюджет популяции, восприятие, закрепляющееся за целью, и навигация из констант, по которым нарисована построенная кодом карта."
+navTitle: "gs-npc"
+order: 320
+badge: new
+keywords:
+  - "npc"
+  - "ai"
+  - "bots"
+  - "navigation"
+  - "navmesh"
+  - "pathfinding"
+  - "perception"
+  - "cover"
+  - "population"
+source:
+  - dev02:godot/gs-npc/README.md
+---
+
+`gs-npc` — слой NPC: каталог определений, спаунер с бюджетом популяции и лимитом на вид, восприятие, здоровье, передаваемое gs-combat при его наличии, и навигационный граф. 2D-мир — это его плоскость XZ, поэтому чувства, steering и навигация работают там без изменений.
+
+Требуется `gs-core`.
+
+## Использование
+
+```gdscript
+var npcs := GSNpcSpawner.new()
+npcs.authoritative = true                       # on the server only
+npcs.catalogue = catalogue
+npcs.limits = GSNpcLimits.new()
+npcs.world_ref = GSNodeRef.of_path(^"../World")
+add_child(npcs)
+
+npcs.set_nav_data(load("res://maps/pg_lobby.nav.tres"))   # once per map change
+
+# Every simulated tick:
+npcs.set_candidates(players_as_candidates())
+npcs.tick(delta)
+```
+
+<Details title="Пример: определение и мозг">
+
+```gdscript
+var zombie := GSNpcDef.make(&"zombie", "res://npcs/zombie.tscn")
+zombie.brain_script_path = "res://npcs/zombie_brain.gd"   # a PATH, never a class name
+zombie.faction = &"hostile"
+zombie.max_health = 100.0
+zombie.sight_range = 30.0
+zombie.hearing_range = 12.0
+zombie.meta = {"speed": 3.4}
+catalogue.add(zombie)
+```
+
+```gdscript
+extends "res://addons/gs_npc/runtime/gs_npc_brain.gd"
+
+func _npc_think(delta: float) -> void:
+    if not npc.has_target():
+        return
+    steer_along_path(target_position(), tune(&"speed", 3.0), delta)
+```
+
+</Details>
+
+<Callout type="warning" title="Авторитет сервера, без предсказания">
+Позиция NPC — результат поиска пути, прохода steering и, для твердотельных NPC, физического решателя, и ничто из этого не воспроизводится на разных машинах. Сервер владеет каждым NPC; клиент рисует то, что ему сообщают, с интерполяцией на несколько десятков миллисекунд позади.
+</Callout>
+
+## Восприятие закрепляется за целью
+
+Гистерезис и период отсрочки вместо перевыбора ближайшего кандидата каждый тик. NPC, переоценивающий непрерывно, мечется между двумя стоящими рядом игроками и не доводит атаку ни на одного.
+
+## Навигация
+
+Карты, для которых это написано (карты игр с NPC), строятся кодом из констант, поэтому нет авторской геометрии для запекания `NavigationMesh`. `GSNpcNavBuilder` генерирует граф точек из тех же констант, что и геометрию, а `GSNpcNavData.source_digest` сюита сравнивает, чтобы поймать сдвинутую карту с не сдвинутым графом.
+
+Игре с авторской геометрией лучше использовать `NavigationRegion3D` самого Godot, и ничто здесь этому не мешает: спаунер без навданных спавнит где угодно, а мозг с `NavigationAgent3D` прокладывает пути им.
+
+Что граф умеет сверх A* (подсмотрено в Recast & Detour и двадцати годах практики навмешей):
+
+| | |
+| --- | --- |
+| Сглаживание | Двухметровая сетка поворачивает лишь восемью способами, поэтому путь через открытую комнату — заметная лесенка. `find_smooth_path` убирает углы, которых в мире нет. Включено по умолчанию. |
+| Области | Точка может быть водой, опасностью, проходом. `GSNpcNavFilter` задаёт стоимость области, и NPC обходит пруд, а переходит вброд, когда обход хуже. |
+| Флаги | Присесть, прыгнуть, избегать, дверь. `nav_exclude_flags` говорит, чем не может пользоваться вид NPC: лаз — факт карты, а проходим ли он — факт NPC. |
+| Частичные пути | Недостижимая цель даёт лучший путь к ней, и `GSNpcPath.partial` это сообщает. Идти по нему верно; считать, что он приводит к цели, — нет. |
+| Укрытия | Позиции и направления стен записываются при генерации, чтобы мозг мог спросить «где от этого спрятаться»; рантайм с графом не может пускать лучи по исходной карте. |
+
+```gdscript
+var filter := GSNpcNavFilter.new()
+filter.set_area_cost(GSNpcNavData.AREA_WATER, 6.0)
+graph.filter = filter
+
+var path := graph.find_smooth_path(from, to, 2.0, true)   # smoothed, may be partial
+var spot := nav.cover_position_from(npc.position(), enemy_position)
+```
+
+Нативный поиск по умолчанию: `find_path` использует `AStar3D` (по одному на сигнатуру фильтра, строится при первом использовании), что сократило поиски путей в плотной волне с большей части тика до долей миллисекунды. `use_native_search = false` оставляет скриптовый поиск — эталон сюиты. `can_walk_straight` прощупывает не шире трёх четвертей шага сетки, поэтому сглаживание больше не срезает угол препятствия, а `GSNpcSpawner.smooth_horizon` сглаживает только первые точки (0, по умолчанию, все), потому что преследователь перестраивает путь задолго до конца. Преследователю, прижатому к дверному косяку, задетому сглаженным путём, можно сказать `GSNpcPath.go_rough(now, seconds)`: несглаженные углы и радиус прибытия в полметра на несколько секунд.
+
+## Seed выдаётся на спавн, а не на объект
+
+У каждого NPC есть `GSNpcInstance.seed` (API 2), его задаёт спаунер до привязки мозга, так что первый выбор уже его видит. Он берётся из `GSNpcSpawner.seed_base` (задавайте из seed сессии, чтобы реплей получил seed записанного прогона; при нуле все серверы делают одинаковые выборы для одной последовательности спавнов) и счётчика спавнов, или из числа игры, когда `seed_source` отвечает им, обычно это id сущности NPC. **Никогда не возвращайте `get_instance_id()`:** id объекта движка зависит от числа ранее созданных процессом объектов, из-за чего два сервера с одним раундом расходились. Ключом всего остаётся `instance_id`; seed — только для выбора.
+
+Спаунер удерживает все загруженные сцены и мозги, а `warm()` загружает их для всех видов при загрузке карты, потому что первый спавн вида раньше стоил компиляции скрипта посреди игры.
+
+## Три аддона, намеренно
+
+**gs-npc** — это что такое NPC. [**gs-npc-ai**](/learn/godot/addons/gs-npc-ai) — как он решает. [**gs-npc-ai-director**](/learn/godot/addons/gs-npc-ai-director) — популяция и темп. Игра, которой нужны каталог и бюджет, не ставит движок решений, которым не будет пользоваться.
+
+<Related>
+- [gs-npc-ai](/learn/godot/addons/gs-npc-ai) · [gs-npc-ai-director](/learn/godot/addons/gs-npc-ai-director)
+- [gs-combat](/learn/godot/addons/gs-combat): куда идёт урон NPC, если он есть
+- [gs-spawn](/learn/godot/addons/gs-spawn): другое, что решает, где что-то появится
+</Related>

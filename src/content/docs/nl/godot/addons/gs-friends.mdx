@@ -1,0 +1,100 @@
+---
+title: "gs-friends"
+description: "De vriendenlijst van de speler en de aanwezigheid van de TMC-website — wie online is, in welk spel, op welke server en in welke party — en een \"join mijn vriend\" die doorgeeft aan de party- of connectcode van het spel zonder een van beide te noemen."
+navTitle: "gs-friends"
+order: 192
+badge: new
+keywords:
+  - "friends"
+  - "friends list"
+  - "friend request"
+  - "presence"
+  - "online status"
+  - "rich presence"
+  - "join friend"
+  - "join game"
+  - "heartbeat"
+source:
+  - dev02:godot/gs-friends/README.md
+  - dev02:godot/gs-friends/CLAUDE.md
+  - dev02:godot/gs-friends/docs/design.md
+  - dev02:godot/gs-friends/docs/backbone-contract.md
+  - ../website-city/docs/api/app-social.md
+---
+
+De website heeft al lang vrienden, maar alleen achter haar sessiecookie, die een gameclient niet heeft — en ze had **geen aanwezigheid** in de zin die een spel nodig heeft: op welke server iemand is en of je kunt joinen. `gs-friends` is de spelkant van beide, via de [app-routes](/learn/api/app/social) van de website.
+
+Vereist `gs-core`. De client van gs-auth, die van [gs-party](/learn/godot/addons/gs-party) en de connectcode van het spel worden via duck typing bereikt en nooit genoemd.
+
+```gdscript
+var friends := GSFriendsClient.new()
+var app := GSFriendsBackendApp.new()
+app.client = auth          # gs-auth's GSAuthClient: it holds the token and refreshes it
+friends.backend = app
+friends.join_party_fn = func(party_id: String, _friend: GSFriend) -> GSResult:
+    return await party.join(party_id)          # a GSPartyClient, if the game has parties
+friends.connect_fn = func(server_id: int, _friend: GSFriend) -> GSResult:
+    return await game.connect_to_server(server_id)
+add_child(friends)
+
+friends.friend_online.connect(func(f: GSFriend): hud.toast("%s is online" % f.display_name))
+party.joined_party.connect(func(p): friends.set_party(p.id))
+```
+
+## De website is eigenaar van de lijst
+
+Vriendschappen worden op de website gesloten, beantwoord en beëindigd; het spel houdt een momentopname die zo vers is als de laatste poll (elke 30 s — de site pusht niets). Elke wijziging wordt aan een `GSFriendsBackend` gevraagd:
+
+| | |
+| --- | --- |
+| `GSFriendsBackendApp` | De website, als de ingelogde speler. |
+| `GSFriendsBackendLocal` | De regels van de website, in-process uitgevoerd op een `GSFriendsLocalHub` — voor een LAN, een offline build en de testsuite. |
+
+De hub draagt de regels van de site, uit de router gelezen in plaats van geraden: **iemand uitnodigen die jou al heeft uitgenodigd, accepteert zijn verzoek**; na een weigering wacht alleen de geweigerde afzender zeven dagen; alleen de ontvanger mag antwoorden en alleen de afzender mag intrekken (wat geen cooldown achterlaat). Een weigering draagt de sleutel van de site in `GSError.detail` — `friends.request.deny.pending`, `friends.request.deny.cooldown`, `presence.deny.detail` — bij beide backends.
+
+`GSFriendsClient` biedt `send_request`, `accept`, `decline`, `cancel_request` (een verzonden verzoek intrekken, via het `outgoing`-id) en `remove_friend`, en zendt `friend_added`, `friend_removed`, `friend_online`, `friend_offline`, `friend_presence_changed`, `request_received`, `requests_changed`, `friends_changed`, `presence_posted` en `request_failed` uit.
+
+## Aanwezigheid
+
+Een aanwezigheid is wat vrienden zien: een status (`offline`, `online`, `in_game`, `away`), welk spel, welke server, welke party, of je kunt joinen, en één regel die het spel schrijft ("Ronde 3 van 5"). Het spel zet de onderdelen — `set_status`, `set_server`, `set_party`, `set_joinable`, `set_detail` — en de client post ze:
+
+- **Op een heartbeat**, elke 45 s tegenover de levensduur van 120 s van de site, zodat twee posts verloren kunnen gaan voordat een speler offline knippert. Antwoordt de site met een kortere `ttlSec`, dan wordt de heartbeat ingekort tot 40% daarvan.
+- **Meteen bij een wijziging, gedebounced** vanaf de eerste wijziging van een reeks. Een server joinen zet de server, dan de party, dan "joinable" — dat is één post, en een reeks die eindigt waar ze begon is er geen.
+- **`go_offline()`** post direct en stopt de heartbeat. Roep het aan bij afsluiten, anders zien vrienden de speler nog tot twee minuten online — en proberen ze te joinen. Het wacht op een heartbeat-post die al onderweg is, zodat de offline-post niet door een late "online" kan worden ingehaald.
+
+## Een vriend joinen
+
+`join(friend_user_id)` besteedt eerst één verse `GET presence` aan die vriend, omdat de lijst een halve minuut oud kan zijn, en daarna:
+
+1. joint hij zijn **party** via `join_party_fn`, als die joinbaar is, of
+2. verbindt hij met zijn **server** via `connect_fn` — ook als de party weigert, omdat de speler vroeg om te zijn waar zijn vriend is (de weigering van de party blijft in het resultaat als `partyRefused`, in `value` bij succes en in `error.context` als ook de serververbinding daarna mislukt), of
+3. weigert hij met `friends.join.deny.notFriend`, `.offline`, `.notJoinable` of `.unsupported` — het laatste als het spel noch zijn party noch zijn server kan bereiken.
+
+Een `join_party_fn` die iets anders dan een `GSResult` teruggeeft, is een fout in plaats van een stil succes. Een kale 404 van de app-routes betekent dat de site ouder is dan de vriendenroutes (of een andere site is); de client herkent dat aan een vlag in de context van de fout, niet aan de formulering van de hint.
+
+Een aanwezigheid draagt het server-**id** van de site; dat omzetten in een adres is de taak van `connect_fn`, meestal via [gs-browser](/learn/godot/addons/gs-browser).
+
+<Callout type="warning" title="Offline is leeg, wat de reden ook is">
+Een verlopen aanwezigheid, een geposte `offline` en een speler die zijn activiteit op de website verbergt, lezen allemaal hetzelfde: elk veld null, niet joinbaar, geen tijdstempel. Het alternatief — "offline, laatst op server 12" — toont de server van een verborgen speler aan iedereen. `GSPresence.has_destination()` is false voor alle drie, dus niets verderop kan er een volgen.
+</Callout>
+
+<Callout type="warning" title="Elke post vervangt de hele aanwezigheid">
+Een veld dat uit een post wordt weggelaten, wordt op de site gewist, niet behouden. En alleen een **game**-token plaatst zijn speler: de post van een devicetoken behoudt `status` en `detail` maar laat de server, de party en `joinable` vallen.
+</Callout>
+
+<Callout type="info" title="De eerste poll is stil; verzoeken niet">
+Een spel dat bij de start "is online gekomen" toont voor elke vriend die al speelt, zou openen met een muur van meldingen, dus de eerste lijst zendt alleen `friends_changed` uit. Een openstaand verzoek is een inbox, geen status, dus `request_received` gaat voor elk af de eerste keer dat het wordt gezien — ook bij de start.
+</Callout>
+
+<Callout type="info" title="Verzoek-id's zijn gehele getallen">
+`GSFriendRequest.id` is een `int`, omdat het vriendschaps-id van de site dat is en een teruggestuurde string zou worden geweigerd. Party-id's zijn daarentegen strings.
+</Callout>
+
+Niet hier: blokkeren, vrienden zoeken en suggesties, en enige UI — [gs-ui](/learn/godot/addons/gs-ui) tekent, dit zendt signalen. Een site zonder de vriendenroutes wordt één keer op INFO gelogd, niet als storing.
+
+<Related>
+- [App API: vrienden, aanwezigheid en party's](/learn/api/app/social)
+- [`gs-party`](/learn/godot/addons/gs-party)
+- [`gs-chat`](/learn/godot/addons/gs-chat)
+- [`gs-auth`](/learn/godot/addons/gs-auth)
+</Related>

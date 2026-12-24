@@ -1,0 +1,146 @@
+---
+title: "Guia do operador"
+description: "Instalar um servidor com o server-deploy e manter as suas alterações seguras entre atualizações — que jogos e addons instala (cfg/content), onde pode viver cada definição, que camada ganha e porque os segredos ficam em ficheiros."
+navTitle: "Guia do operador"
+order: 16
+badge: new
+keywords:
+  - "operator"
+  - "install"
+  - "gs-server-deploy"
+  - "setup.sh"
+  - "cfg/server"
+  - "addons.yml"
+  - "games.yml"
+  - "merge"
+  - "override"
+  - "upgrade"
+  - "layers"
+  - "secrets"
+  - "from_yaml.cfg"
+source:
+  - dev02:godot/gs-server-deploy/docs/operator-config.md
+  - dev02:godot/gs-server-deploy/docs/content-lists.md
+  - dev02:godot/gs-server-deploy/docs/configuration.md
+  - dev02:godot/gs-server-deploy/README.md
+  - dev02:godot/gs-core/docs/addon-config.md
+---
+
+Esta é a página para quem **opera** um servidor. [Alojar um servidor](/learn/godot/hosting) percorre o que cada definição faz; esta trata de onde colocar as suas alterações para que uma atualização as mantenha.
+
+## Instalar
+
+```bash
+git clone https://github.com/gamespice-platform/server-deploy
+cd server-deploy
+./setup.sh              # find or fetch a runtime, link the addons, write ./server
+./server                # start it
+```
+
+Sem Godot na máquina, o `setup.sh` transfere um fixado e verificado contra uma soma de verificação guardada no repositório (`--no-download` recusa transferir; `--godot PATH` usa o seu). `./setup.sh --full` é a instalação guiada: cerca de dez perguntas, cada uma com a resposta entre parênteses retos, de uma máquina Linux simples a um servidor público. No Windows use `setup.bat` e depois `.\server.ps1`. Contentores e painéis são tratados em [Alojar um servidor](/learn/godot/hosting#num-contêiner).
+
+A ferramenta de servidor não traz nenhum jogo. Cada jogo é um pack assinado que o servidor instala a partir de uma origem de conteúdo, e a secção seguinte é como escolhe qual.
+
+## Edite `cfg/server/` e mais nada
+
+<Callout type="warning" title="Nunca edite addons/, content/, o jogo ou o resto de cfg/">
+Uma atualização substitui-os, ou são as predefinições entregues, e a sua alteração desaparece. Tudo o que ajustar vai para `cfg/server/`, e uma atualização não lhe toca.
+</Callout>
+
+Cada addon (o sistema de grupos, a rotação de mapas, a votação) tem uma pasta com o seu nome, escrevendo `-` como `_`: `gs-party` é `gs_party`. Uma definição pode viver em quatro sítios, do mais fraco para o mais forte:
+
+| Camada | Pasta | Escrita por |
+| --- | --- | --- |
+| predefinição do addon | `cfg/addons/<addon>/` | o addon |
+| predefinição do jogo | `cfg/game/<game>/<addon>/` | o jogo |
+| **o seu servidor** | `cfg/server/addons/<addon>/` | **você** |
+| **o seu servidor, um jogo** | `cfg/server/game/<game>/<addon>/` | **você** |
+
+A camada mais forte ganha, e só mudam as chaves que escrever: todas as outras definições mantêm a predefinição.
+
+### A ordem completa, do esquema à execução
+
+Entre todas as fontes, uma definição decide-se por esta ordem, do mais fraco ao mais forte:
+
+1. o **esquema**: a predefinição no código do addon;
+2. o nível do **addon**, `cfg/addons/<addon>/`;
+3. o nível do **jogo**, `cfg/game/<game>/<addon>/`;
+4. o nível do **servidor**, `cfg/server/…` (o seu);
+5. o **ambiente** (variáveis `TMC_*` e `GS_*`);
+6. a **linha de comandos**;
+7. uma alteração em **execução**, como um comando de consola ou rcon.
+
+`TMC_*` não é uma camada própria: cada variável torna-se o argumento correspondente do lançador, pelo que fica acima do YAML. Serve para um contentor ou painel sem `cfg/` para editar.
+
+<Callout type="warning" title="Os segredos só em ficheiro">
+Palavras-passe e chaves são recusadas a partir do ambiente e do argv (`--rcon-password` é rejeitado de imediato), porque ambos são visíveis numa lista de processos. Coloque-as num ficheiro em `cfg/server/`.
+</Callout>
+
+### Exemplos práticos
+
+**Alterar uma definição.** Para manter os lugares de um grupo durante 30 segundos, crie `cfg/server/addons/gs_party/party.yml` com `party_seat_hold_sec: 30`.
+
+**Substituir uma lista.** Um ficheiro de lista como uma rotação de mapas é substituído por inteiro pelo seu, que é o que quer para "exatamente estes mapas": crie `cfg/server/addons/gs_map/maps.yml` e liste apenas esses.
+
+**Acrescentar a uma lista.** Comece o seu ficheiro com `merge: true` e é acrescentado à lista abaixo em vez de a substituir; `remove:` retira uma entrada.
+
+```yaml
+merge: true
+remove: [dm_old_map]
+maps: [dm_new_map]
+```
+
+**Alterar só um jogo.** Coloque o ficheiro em `cfg/server/game/<game>/<addon>/`, por exemplo `cfg/server/game/game-fatal-contact/gs_map/maps.yml`. Os outros jogos da mesma máquina não são afetados.
+
+<Callout type="info" title="Os caminhos antigos ainda carregam, até 2026-12-31">
+Um ficheiro plano como `cfg/party.yml` e a pasta antiga `cfg/server/<addon>/` continuam ambos a funcionar, com um WARN por ficheiro que indica para onde o mover. Se o ficheiro novo existir, o antigo é ignorado por inteiro. Depois de 2026-12-31 os caminhos antigos são ignorados.
+</Callout>
+
+### Que camada ganhou
+
+`data/from_yaml.cfg` é escrito em cada arranque e é exatamente aquilo em que os seus ficheiros se tornaram. Uma chave que o servidor não conhece é listada no arranque como desconhecida e nunca o impede de arrancar, porque recusar arrancar por causa de uma definição de uma versão mais recente é pior do que ignorá-la.
+
+## Escolher o que é instalado
+
+Que repositórios de addons e que jogos ou packs este servidor instala são dados seus, em dois ficheiros:
+
+- `cfg/server/content/addons.yml`, os repositórios de addons;
+- `cfg/server/content/games.yml`, os jogos e packs.
+
+(`cfg/content/` também funciona e é o mais fraco dos dois.) As predefinições entregues são usadas quando não escreve nenhuma.
+
+```yaml
+merge: true            # absent or false: your file IS the list; true: added to the default
+remove: [gs-voice]    # ids dropped after the lists are merged
+entries:
+  - gs-core                      # a git repository
+  - gs-vote@v0.2.1               # pinned to a tag or commit
+  - repo: game-fatal-contact
+    pin: v1.0.0
+    content: arena                # games.yml only: the content directory
+    maps: [dm_one, dm_two]        # the rotation, in this order
+    rotation: sequential          # sequential, random or vote
+  - pack: gamemann/surf_mesa      # a gs-cloud pack id
+    pin: 1.2.0
+```
+
+- Um **pin** é respeitado tal como escrito; uma entrada sem pin segue o mais recente da origem.
+- Um **pack** continua a ser verificado contra a sua assinatura pelo [gs-cloud](/learn/godot/addons/gs-cloud). A lista diz o que obter, nunca em que confiar.
+- Sem rotação indicada, um jogo roda pelos seus mapas instalados ordenados por nome, e vários jogos rodam pela ordem de `games.yml`. Um ficheiro de rotação `maps.yml` com pesos e definições por mapa continua a ganhar quando existe.
+- Uma entrada errada (`repo` e `pack` ambos ou nenhum, um nome com um caminho, um pin com caracteres estranhos) falha indicando o ficheiro e o número da entrada.
+
+<Callout type="info" title="O games.list desapareceu">
+O antigo `games.list` na raiz do projeto ainda funciona com um WARN até 2026-12-31 se não houver `games.yml`. Mova-o para `cfg/server/content/games.yml`.
+</Callout>
+
+## Acompanhar as versões
+
+Os addons de um servidor mudam quando o servidor é reiniciado sobre um lock mais recente, não quando alguém se lembra de reinstalar. O comportamento é definido por `TMC_AUTO_UPDATE` (ou `--auto-update`, no painel "Update addons automatically"): `when-needed` (predefinição) atualiza quando o lock ou o shell web fixado no ramo se moveu, `always` atualiza em cada arranque, `never` não atualiza. Se um jogo precisar de addons mais recentes do que o lock fornece, o instalador recusa-o e o lançador atualiza-se uma vez e tenta de novo. O que publica um lock e um shell está em [Publicar versões](/learn/godot/releasing).
+
+<Related>
+- [Alojar um servidor](/learn/godot/hosting)
+- [Ferramentas: a ferramenta de servidor da TMC](/learn/godot/tooling#a-ferramenta-de-servidor-da-tmc)
+- [Publicar versões](/learn/godot/releasing)
+- [Convenções: configuração em camadas](/learn/godot/conventions)
+- [Listar o seu servidor no site](/learn/servers/listing)
+</Related>

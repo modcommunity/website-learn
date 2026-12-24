@@ -1,0 +1,187 @@
+---
+title: App API
+description: Het volledige zicht van de desktopclient op de site, een geversioneerd en bewust smal oppervlak, los van alles wat de browser gebruikt.
+navTitle: App API
+order: 60
+source:
+  - src/types/app-api/contract.ts
+  - src/app/api/app/v1
+---
+
+**Basis-URL:** `https://api.moddingcommunity.com/api/app/v1`. Alles is JSON.
+Het apex-adres wordt via een proxy naar dezelfde dienst doorgestuurd en werkt
+nog steeds; zie [de API-index](/learn/api#de-apis-staan-op-hun-eigen-origin).
+
+Dit is het oppervlak waarmee de officiële GameSpice-desktopapp (gamespice.net/app) praat. Het staat hier gedocumenteerd omdat het een echte, stabiele HTTP-API is, maar houd er rekening mee dat het voor een first-party client is ontworpen en dat de endpoints daarvan uitgaan.
+
+<Cards>
+  <Card title="Authenticatie" href="/learn/api/app/auth">
+    De device flow: hoe een app zonder inloggegevens een token krijgt door het aan
+    een mens te vragen, en hoe het paar wordt geroteerd.
+  </Card>
+  <Card title="Bladeren" href="/learn/api/app/browse">
+    Eén rijvorm voor elk soort inhoud, cursorpaginering en facetten.
+  </Card>
+  <Card title="Bibliotheek" href="/learn/api/app/library">
+    Abonnementen, installaties en downloadsnapshots.
+  </Card>
+  <Card title="Spelen en avatars" href="/learn/api/app/play">
+    De appcatalogus, een start oplossen, de beperkte spelersleutel en de eigen
+    avatar van de speler.
+  </Card>
+  <Card title="Parties, vrienden en aanwezigheid" href="/learn/api/app/social">
+    Vanuit een spel aan een party deelnemen en die leiden, vriendschapsverzoeken
+    en vrienden vertellen waar een speler is.
+  </Card>
+  <Card title="Releases en bijwerken" href="/learn/api/app/releases">
+    Hoe de app te weten komt dat er een nieuwere versie van zichzelf is, een build
+    oplost voor de machine waarop ze draait, en hoe CI een release publiceert.
+  </Card>
+  <Card title="Packs publiceren" href="/learn/api/app/publishing">
+    Een versie claimen, uploaden en de naamruimte- en quotaregels waaraan een
+    publicatie wordt getoetst.
+  </Card>
+</Cards>
+
+## Waarom er een aparte API bestaat
+
+De eigen gegevenslaag van de website levert payloads in de vorm van **wat een
+pagina rendert**, en die veranderen zodra een pagina verandert. Een geïnstalleerde
+app wordt niet samen met de server opnieuw uitgerold, dus haar uitwisselformaat
+moet **geversioneerd en bewust smal** zijn. `/v1` betekent hier iets wat het niet
+betekent voor iets dat de browser bij elke deploy opnieuw ophaalt.
+
+Nog twee redenen, allebei concreet:
+
+- **Elk inhoudstype heeft een andere vorm.** Assets, mods, servers en maps hebben
+  aparte browsers met aparte filters en aparte rij-payloads. De app tekent **één
+  raster**, dus wil ze één rijtype, en normaliseren aan de serverkant is de enige
+  plek waar dat in één keer kan.
+- **De native laag van de app roept het ook aan.** Latentiemeting heeft het adres
+  van een server nodig zonder via de UI-laag van de app te gaan.
+
+## De envelop
+
+Succes:
+
+```json
+{ "ok": true, "data": { } }
+```
+
+Mislukking:
+
+```json
+{ "ok": false, "code": "token_expired", "message": "…", "retryAfter": 30 }
+```
+
+`code` is het stabiele waarop clients vertakken; `message` is voor mensen en kan op elk moment anders worden geformuleerd. `retryAfter` verschijnt bij `429` en bij de slow-down van de apparaataanvraag.
+
+De weigeringen die de pipeline zelf doet, voordat een route draait:
+
+| `code` | Status | Betekenis |
+| --- | :-: | --- |
+| `unauthorized` | 401 | Een token is vereist en er is er geen verzonden |
+| `token_expired` | 401 | Het accesstoken is verlopen of ingetrokken. Vernieuw één keer en probeer opnieuw |
+| `wrong_credential` | 403 | Een publicatietoken op een route die het weigert, of een spelsessie op een route die er niet voor heeft gekozen |
+| `rate_limited` | 429 | Budget op, met `retryAfter` |
+| `unidentified` | 429 | Het bronadres van het verzoek kon niet worden bepaald |
+| `bad_body` | 400 | De body ontbreekt of is geen JSON |
+| `bad_request` | 400 | De body of query kwam niet door de validatie; `message` is het eerste probleem |
+
+<Callout type="info" title="Het contract is letterlijk in de app gespiegeld">
+De app parset elk antwoord met dezelfde schema's als waarmee de server valideert.
+Een verschil tussen die twee verschijnt meteen bij het allereerste verzoek als een
+luide validatiefout, niet drie schermen diep als een `undefined`.
+</Callout>
+
+## Soorten inhoud
+
+Eén vocabulaire voor het hele oppervlak:
+
+`asset` · `mod` · `server` · `serverMap` · `article` · `community` ·
+`collection` · `user`
+
+## Twee soorten inloggegevens
+
+Een **apparaat**token is wat de [device flow](/learn/api/app/auth) voor een geïnstalleerde client uitgeeft, en het bereikt het hele oppervlak dat de eigenaar ervan bereikt.
+
+Een **spel**token is wat de loader van een webspeler inwisselt, en het bereikt er bijna niets van: het is code van derden die op onze origin draait, dus een route moet er uitdrukkelijk voor kiezen voordat ze er een accepteert. Zie [de overdracht](/learn/api/app/auth#de-overdracht-naar-de-webspeler).
+
+## Servers opvragen vanuit de app
+
+De app vraagt spelservers **zelf** op, zodat een speler latentie en
+spelersaantallen ziet die vanaf *zijn* verbinding zijn gemeten in plaats van vanaf
+die van onze scanner. Dat is de hele reden waarom de app iets kan wat een
+browsertabblad niet kan.
+
+De samenvatting van elke server bevat daarom een **queryconfiguratie**, het blok `query`: welke protocollen de servers spreken en de poortregels. Dat zijn de eigen scannerinstellingen van de site, blootgelegd in plaats van opnieuw geïmplementeerd, omdat een verkeerde querypoort verreweg de vaakst voorkomende reden is dat een draaiende server als dood wordt getoond, en de site het juiste antwoord per spel al heeft uitgezocht.
+
+<Callout type="warning" title="Eén protocol wordt met opzet achtergehouden">
+`PALWORLD_REST` wordt nooit aan de app aangeboden. Het is het enige protocol dat
+inloggegevens nodig heeft (het beheerderswachtwoord van de server), en de app heeft
+die niet en mag ze nooit krijgen. Een app die met beide is geconfigureerd, krijgt
+gewoon `A2S`.
+</Callout>
+
+## Versiecontrole en bijwerken
+
+<Endpoint method="GET" path="/api/app/v1/version">
+De nieuwste desktopapp die er is. Geen token nodig; 60 per minuut.
+</Endpoint>
+
+Deze is voor een **banner**: een versiestring en een downloadpagina, zonder
+artefact-URL, handtekening of checksum. De app vergelijkt haar eigen versie met
+`latest` om te beslissen of ze er een toont.
+
+De app **werkt zichzelf ook bij**, via een aparte route met een aparte vorm:
+`/api/app/v1/update/{target}/{arch}/{current}` levert een ondertekend manifest voor
+`tauri-plugin-updater`, en de sleutel die een artefact ondertekent staat niet in
+deze database. De twee zijn niet uitwisselbaar en de scheiding is met opzet; zie
+[Releases en bijwerken](/learn/api/app/releases).
+
+## Melden vanuit de app
+
+<Endpoint method="POST" path="/api/app/v1/report" auth="Token">
+Een item melden.
+</Endpoint>
+
+De route schrijft een echte meldingsrij, en daar gaat het om: een melding in de
+app moet in dezelfde moderatiewachtrij terechtkomen als een melding op de website,
+anders is de app een plek waar iets melden stilletjes niets doet.
+
+Ze doet ook twee dingen die het schema niet kan: ze **controleert of het item
+bestaat** (een melding met een ontbrekend id is een rij die een moderator moet
+openen om te ontdekken dat ze niets betekent) en ze **weigert een dubbele melding
+van dezelfde persoon**.
+
+Een nieuwe melding antwoordt `201` met `{ "reported": true }`. Een onbekende `kind` is een `400` (`unsupported_kind`) en een ontbrekend item een `404` (`not_found`). De limiet is 10 per uur, duurzaam.
+
+## Recensies
+
+<Endpoint method="GET" path="/api/app/v1/reviews">
+Wat mensen over één item hebben gezegd, plus de verdeling van de beoordelingen.
+Authenticatie is **optioneel**: de recensies van een mod zijn openbaar op de
+website, en een token eisen zou een afgemelde app een lege pagina laten tonen waar
+de browser er vijftig toont.
+</Endpoint>
+
+De verdeling wordt aan de serverkant berekend. Het is een `groupBy` over een
+geïndexeerde kolom, en het in de app doen zou betekenen dat elke recensie wordt
+opgehaald om vijf balken te tekenen.
+
+<Endpoint method="POST" path="/api/app/v1/reviews/write" auth="Token">
+Een recensie achterlaten of bewerken.
+</Endpoint>
+
+Schrijven is beperkt tot 10 per minuut, duurzaam. `DELETE` op hetzelfde pad verwijdert je eigen recensie (20 per 5 minuten) en `PUT` stemt op die van een ander (60 per minuut). Een onbekende `kind` is `400 unsupported_kind`, een ontbrekend of verborgen doel `404 not_found` en op je eigen recensie stemmen `400 own_review`.
+
+Elke invariant hier is die van de website zelf, **aangeroepen in plaats van
+gekopieerd**: de strafcontrole, de betrokkenheidscontrole, de door de beheerder
+ingestelde tekstlimieten, de vermeldingsmeldingen, het activiteitenlogboek. Een
+tweede implementatie van "mag deze persoon dit ding beoordelen" is er een die
+afdwaalt, en de helft die afdwaalt is altijd de helft waar niemand naar kijkt.
+
+<Related>
+- [Authenticatie](/learn/api/app/auth)
+- [Abonnementen en de app](/learn/account/subscriptions)
+</Related>

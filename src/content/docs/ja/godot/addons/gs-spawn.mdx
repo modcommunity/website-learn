@@ -1,0 +1,87 @@
+---
+title: "gs-spawn"
+description: "何かがどこでワールドに入り、なぜそこなのか。2D と 3D の点とエリア、チームとクラスのフィルター、拒否権を持つ条件、6 つの選択モード、リクエストごとの乱数、リスポーンウェーブ、スポーン保護を扱います。"
+navTitle: "gs-spawn"
+order: 70
+badge: new
+keywords:
+  - "spawn"
+  - "respawn"
+  - "spawn points"
+  - "spawn protection"
+  - "waves"
+  - "selection"
+  - "deathmatch"
+source:
+  - dev02:godot/gs-spawn/README.md
+---
+
+`gs-spawn` は、プレイヤー、NPC、小道具がワールドのどこに入るかを決めます。質問に答えてシグナルを発するだけで、実際のスポーンはゲームが行います。
+
+`gs-core` が必要です。レイキャストは行いません（`can_see_fn` を渡してもらいます）。このアドオンはどの衝突レイヤーを数えるかに意見を持たず、[gs-physics](/learn/godot/addons/gs-physics) がすでに持っているからです。
+
+## 使い方
+
+```gdscript
+var spawns := GSSpawnDirector.new()
+spawns.rules = GSSpawnRules.team_deathmatch()
+spawns.tick_rate = 64
+spawns.enemies_fn = func(team): return positions_of_enemies_of(team)
+spawns.can_see_fn = func(a, b): return physics.query().line_of_sight_3d(world, a, b)
+add_child(spawns)
+spawns.refresh()                       # collect the markers in the level
+
+var res := spawns.choose(GSSpawnRequest.make("ada", &"blue", &"rifleman", tick))
+if res.ok:
+    player.global_transform = (res.value as GSSpawnChoice).transform
+
+# Once a tick: expires protection and drains respawn timers.
+for key in spawns.advance(tick):
+    respawn(key)
+```
+
+2D と 3D の点**と**エリア。点のスポーンは、ラウンド開始時、つまり 16 個のカプセルが 1 つの座標に重なるまさにその場面で破綻します。
+
+## 選択モード
+
+| | |
+| --- | --- |
+| `random` | 一様分布。デスマッチに必要なものです。全員対全員で「最も安全な場所を優先」すると、全員が決定論的に同じ静かな隅に送られ、みんなが覚えてしまいます。 |
+| `safest` | 最高スコア。敵から遠く、視界外で、最近使われておらず、占有されていない場所。 |
+| `furthest` | 最も近い敵から最も遠い場所。それだけです。 |
+| `round_robin` | 順番に使います。チュートリアルやテスト向けに、意図的に予測可能です。 |
+| `nearest_friend` | 生存している味方の隣。 |
+| `first` | 最初に通過した場所。スタートが 1 つのコース向け。 |
+
+## 条件は拒否し、重みは意見を言う
+
+`GSSpawnCondition.allows()` は拒否権で、`bonus()` は意見です。拒否を大きなペナルティで表す条件は、禁止された場所しか残っていなければそこを選んでしまいます。こうして肝心のラウンドで、攻撃チームが防衛側の拠点内にスポーンするのです。
+
+4 つ同梱されています（`MinimumEnemyDistance`、`OutOfSight`、`NotOccupied`、`MetaEquals`）。5 つ目を作るには `GSSpawnCondition` を継承します。
+
+<Callout type="warning" title="すべて失敗しても、何かはスポーンする。ただし大声で">
+`fall_back_when_nothing_passes` は既定で有効です。すべての場所が条件を満たさないラウンドは誰もスポーンしないラウンドで、黒い画面を見るプレイヤーにはクラッシュと区別できません。
+
+選択結果は `fell_back` が立った状態で、理由が付き、警告がログに残り、シグナルが発火して返ります。条件が決して満たせないマップはコンテンツのバグであり、そうしなければ見えないからです。
+</Callout>
+
+## 乱数はディレクターごとではなくリクエストごと
+
+呼び出しごとに `(seed, tick, key)` からシードしたジェネレーターを使い、共有メンバーは持ちません。単一のストリームでは、スポーンがそれ以前の*ほかの*スポーン数に依存します。このティックで 2 件の死亡を処理したサーバーと 1 件しか見ていないクライアントが違う点を選び、プレイヤーが 2 か所に出現します。
+
+## リスポーンタイマーとウェーブ
+
+`queue_respawn`、`take_due`、`advance`。同じ相手を 2 回キューに入れると早いほうの時刻が保たれます（キルが二重に記録されてもリスポーンは遅れてはいけません）。期限が来たキーは**ソートされて**出てきます。辞書のキー順は保証されず、2 台のマシンで食い違うと原因の分からない同期ずれになるからです。
+
+`wave_respawn` は次の区切りまで全員を待たせます。負けが決まった戦いにプレイヤーが 1 人ずつ合流する状況への、ラウンド制モードの答えです。
+
+<Callout type="info" title="gs-match は独自のスポーン地点を持ち、それでよい">
+あれはマッチ側の視点です。プレイヤー 1 人に 1 点、危険度で選び、デスマッチには十分で依存もありません。gs-spawn はより大きいほうで、エリア、条件、ウェーブ、保護、2D があります。両方使う場合は、マッチがどちらに尋ねるかを選びます。
+</Callout>
+
+<Related>
+- [gs-match](/learn/godot/addons/gs-match) — 小さいほうのスポーン選択
+- [gs-team](/learn/godot/addons/gs-team) · [gs-player-class](/learn/godot/addons/gs-player-class) — フィルターが絞り込む対象
+- [gs-physics](/learn/godot/addons/gs-physics) — 渡される視線判定
+- [gs-core](/learn/godot/addons/gs-core#再現可能な乱数) — 同じリクエスト単位の規則の一般形
+</Related>

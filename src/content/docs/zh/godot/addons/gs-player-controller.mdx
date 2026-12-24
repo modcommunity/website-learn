@@ -1,0 +1,266 @@
+---
+title: gs-player-controller
+description: "驱动玩家的一切：所有控制器共享的意图与视角契约、为预测与校正而设计的第一人称移动模型、第三人称环绕相机装置，以及在两者之间移交控制权的切换器。"
+navTitle: gs-player-controller
+order: 30
+badge: new
+keywords:
+  - "movement"
+  - "controller"
+  - "first person"
+  - "third person"
+  - "FPS"
+  - "strafe"
+  - "bhop"
+  - "bunny hop"
+  - "surf"
+  - "air control"
+  - "stair step"
+  - "crouch"
+  - "camera"
+  - "orbit"
+  - "spring arm"
+  - "touch controls"
+  - "gs-fps-controller"
+source:
+  - dev02:godot/gs-player-controller/README.md
+  - dev02:godot/gs-player-controller/CLAUDE.md
+  - dev02:godot/gs-player-controller/docs/extending.md
+  - dev02:godot/gs-player-controller/docs/motor.md
+  - dev02:godot/gs-player-controller/docs/design.md
+  - dev02:godot/gs-player-controller/docs/networking.md
+---
+
+**它是什么。** 介于玩家输入与玩家身体之间的一层：把“前进、跳跃、向左看”变成移动，在进行预测的客户端和进行校验的服务器上方式完全一致。
+
+**何时使用。** 你想要一个支持多人游戏的第一人称或第三人称角色，并能从文件中调节移动手感。俯视角或推进式游戏请改用 [gs-2d](/learn/godot/addons/gs-2d)。
+
+**最小配置。** 一个带碰撞体的 `CharacterBody3D`、一个带相机的头部节点和两个子节点。无需手动连线：view 按类型查找相机，控制器以同样方式查找碰撞体和 view。
+
+```
+Player (CharacterBody3D)
+ ├── Collision   (CollisionShape3D)
+ ├── Head        (Node3D)
+ │    └── Camera (Camera3D)
+ ├── View        (GSFpsView)
+ └── Controller  (GSFpsController)
+```
+
+具体来说，`gs-player-controller` 提供一个抽象基类、一套为预测与校正编写的第一人称移动模型、一个第三人称环绕装置，以及在两者间移交控制权的切换器。
+
+```
+addons/gs_player_controller/
+  core/  nodes/    the contract: intent, look, the abstract base, the switch
+  fp/              first-person movement
+  tp/              third-person movement, and the camera rig
+```
+
+需要 `gs-core` 和 `gs-player`。`gs-net` 是可选的，且从不被导入。只需要其中一半的游戏可以删除另一个文件夹：插件会跳过脚本缺失的节点类型。
+
+<Callout type="info" title="`fp/` 原为插件 `gs-fps-controller`">
+所有 `class_name` 保持不变：`GSFpsController`、`GSFpsMotor`、`GSFpsTunables` 等等。Godot 中的 `class_name` 是全局的，改名会破坏所有已安装它的项目，而且 `GSFps` 依然能说明它是什么。
+</Callout>
+
+## 所有控制器共享的契约
+
+### 意图
+
+意图（intent）是玩家提出的要求，而不是按了哪个键，也不是由此发生了什么。采样器生成意图，控制器消费意图，回放重新送入同样的意图，服务器通过网络接收它们，却从未见过键盘。
+
+```gdscript
+var intent := GSPlayerIntent.make(Vector2(0, 1), GSPlayerIntent.Btn.JUMP, tick)
+intent.view_yaw = look.yaw
+controller.simulate(intent, delta)
+```
+
+`diff_from(previous_buttons)` 会填充 `pressed` 和 `released`，因为跳跃是边沿、冲刺是电平，如果控制器自己计算边沿，就需要上一条命令，而无状态回放并没有它。
+
+<Callout type="warning" title="视角增量不经网络传输">
+服务器若对客户端的增量做积分，就是在重建客户端早已知道的角度，只要丢一个包，两者就会永远不一致。客户端发送它正看向何处；服务器做限幅后接受。
+</Callout>
+
+### 视角
+
+`GSPlayerLook` 保存视角角度和灵敏度规则。
+
+```gdscript
+look.apply(mouse_delta)          # sensitivity, inversion, zoom
+camera.basis = look.basis()      # yaw then pitch
+body.basis   = look.body_basis() # yaw only
+velocity     = look.move_direction(intent.move) * speed
+```
+
+它的存在是为了避免三个容易犯、难以发现的错误：
+
+- **pitch 做限幅；yaw 做回绕。** 限制 yaw 会让玩家无法转身；让 pitch 回绕则能让玩家穿过自己的脚往外看。
+- **回绕有边界。** 只累加的 yaw 在长时间会话中会丢失浮点精度，症状是服务器运行越久鼠标越不精准。
+- **灵敏度乘以增量，而不是角度。** 乘在角度上，每次改设置画面都会跳动。
+
+`forward_flat()` 与 `forward()` 分开，使看着地板的玩家仍能向前走；`move_direction` 放在这里，使两个控制器不会对哪个分量是 X 产生分歧。
+
+### 切换器
+
+```
+GSPlayer
+  GSPlayerControllerSwitch    default_controller = &"fp"
+  GSFpsController             controller_id = &"fp"
+  GSTpsController             controller_id = &"tp"
+```
+
+没有它，两个控制器都读取输入并写入身体的 transform，谁生效取决于子节点顺序。
+
+移交恰好携带四样东西：**位置、速度、yaw 和 pitch**。不携带离场控制器的状态：第一人称电机和第三人称电机的状态毫无共同之处，而且下车时不应恢复你进行到一半的空中加速。它在接手控制器的 `_on_activated` *之后*执行，因为控制器正是在那里重置电机。
+
+`set_input_enabled(false)` 会冻结所有控制器，而不仅是当前活动的那个，被冻结的控制器仍会继续 tick：`simulate()` 应用一个空意图而不是跳过，因此被冻结的玩家会继续下落并滑行至停，而不是悬在空中。
+
+## 第一人称部分
+
+模拟是 `(state, command, delta, world)` 的纯函数，正因如此，客户端可以立即应用输入，服务器可以在一个往返之后进行校正而两者不产生分歧。它自行实现 collide-and-slide，因为连跳和滑翔（surf）正是滑动方式的直接结果。
+
+```
+Player (CharacterBody3D)
+ ├── Collision   (CollisionShape3D)
+ ├── Head        (Node3D)
+ │    └── Camera (Camera3D)
+ ├── View        (GSFpsView)
+ └── Controller  (GSFpsController)
+```
+
+无需手动连线：view 按类型查找相机，控制器以同样方式查找碰撞体和 view，每个都通过可在检查器中覆盖的 `GSNodeRef`。
+
+### 包含内容
+
+| | |
+| --- | --- |
+| `GSFpsCommand` | 一个 tick 的玩家意图。按位压缩为 49 位。 |
+| `GSFpsState` | 模拟在 tick 之间携带的全部数据。捕获、恢复、比较。 |
+| `GSFpsTunables` | 所有移动数值，分层叠加：默认值 < JSON < `GS_FPS_*` < `--fps-*`。 |
+| `GSFpsMotor` | 模拟本体。确定性，不使用引擎全局对象，不读取输入。 |
+| `GSFpsBody` | 电机所需的碰撞查询。`GSFpsPhysicsBody` 用于真实几何体，`GSFpsFlatBody` 用于测试。 |
+| `GSFpsController` | 节点本体。驱动电机、写入场景、调整碰撞体大小。 |
+| `GSFpsView` | 相机、pitch、下蹲高度、速度 FOV。仅为表现层，按帧率运行。`external_offset` 将预测校正平滑地融入视点；`external_angles`（单位为度：pitch、yaw、roll）把武器的视角冲击叠加到相机上，而不影响模拟中的瞄准。 |
+| `GSFpsSampler` | 把设备输入转为命令。唯一读取键盘的部分。 |
+| `GSFpsTouchSampler` | 从触摸生成命令，用于手机和浏览器。不含美术与布局。 |
+| `GSFpsNetSync` | 描述复制什么、精度多少，且不导入 `gs-net`。 |
+| `GSFpsStats` | 左右加速质量、同步率、滞空时间：移动 HUD 显示的内容。 |
+
+### 移动行为
+
+以下所有行为都源自同一个加速函数，而非特例处理，每个数值都在 `GSFpsTunables` 中。
+
+| | |
+| --- | --- |
+| 空中加速、连跳 | 空中加速上限为 `max_air_wish_speed`（1 m/s），按在期望方向上的投影计量，因此边转向边左右加速会增加速度。设为 `0` 即关闭。 |
+| surf 滑翔 | 陡坡即墙面。`_slide` 记录一次移动中接触过的每个平面，并选出同时满足全部平面的方向，因此以 20 m/s 经过坡道接缝时会沿折线滑行而不是骤停，被压在斜壁上的滑翔者会继续沿壁滑动，而不是以全速悬在空中。 |
+| 可行走斜坡 | 低于 `max_slope_angle` 的都是地面：可以走上去，从上面起跳仍能离地，上行时落在上面会着地，坡道顶端也不会把你弹到空中。 |
+| 上台阶 | `step_height` 是从你所站地面（而非脚部）量起的硬上限：低于它的路沿无论走跑都能迈上且不会被抛起，高出一厘米的路沿在任何速度下都是墙。台阶后方没有可站立之处时同样拒绝。 |
+| 下蹲 | 调整碰撞体大小，在地面上保持脚的位置、在空中保持头的位置，并在低矮天花板下拒绝起身。 |
+| coyote time、跳跃缓冲 | 均可配置，设为零即关闭。 |
+| 地面吸附 | 避免下坡和下楼梯时每隔一个 tick 就出现空中物理。 |
+| 墙跑、蹬墙跳、贴墙下滑 | 默认关闭：`GSFpsTunables` 中的 `wall_run_enabled` 和 `wall_jump_enabled`。墙跑需要沿墙达到 `wall_run_min_speed`，低于 `wall_run_end_speed` 或超过 `wall_run_max_time` 时结束；期间重力降为 `wall_run_gravity_scale`。`wall_slide_speed` 是墙跑结束后过渡到的受控下降速度，`wall_jump_max_per_wall` 和 `wall_jump_max_per_air` 限制跳跃次数。身侧的墙优先于身后更近的面。它属于确定性电机的一部分，因此预测会重放它。 |
+
+<Callout type="warning" title="关卡几何应依据 `step_height` 来搭建，而不是绕开它">
+直到 2026 年 9 月下旬，速度足够快的奔跑者可以用胶囊体的圆底沿路沿棱角蹭上去，翻越远高于 `step_height` 的路沿，甚至低矮路沿也会把奔跑者抛起半米。两者均已修复，因此依赖它们的地图（仅略高于 `step_height` 的“墙”、只有冲刺才能到达的平台）现在表现不同。若屏障需要阻挡玩家，让它高于 `step_height`；若应能攀上，就让它更低。
+</Callout>
+
+**一次跳跃能跳多远，应该问插件。** `GSFpsTunables` 根据自身数值回答：`jump_apex()`、`climb_limit(margin)`、`jump_airtime(rise)` 和 `jump_reach(rise, speed)`，外加静态的 `airtime_for` 与 `reach_for`，供保存常量而非 tunables 的地图使用。无法到达的高度返回 `0.0` / `-1.0`。曾有四个游戏各自复制了其中三个数值并做同样的计算，还附带检查副本是否一致，其中一个发布了电机实际达不到的平地跳跃滞空时间。布置沟壑和平台时请询问 tunables。
+
+### 规则、第二个电机与绘制出的身体
+
+该插件有一个 API 级别（插件 `gs_player_controller_api.gd` 中的 `LEVEL`，目前为 5，通过 gs-core 的 `GSAddonApi` 读取）；需要新功能的游戏应检查它，而不是插件版本。
+
+- **`mp_forceview`**（`GSPlayerViewRules`，API 2）：0 把视角键交给玩家，1 强制第一人称，2 强制第三人称。由服务器决定，因为第三人称相机能看到拐角后面；相机臂是 gs-core 的 `GSCameraBoom`。
+- **`mp_solidplayers`**（`GSPlayerBodyRules`，API 2）：其他玩家会阻挡扫掠检测。通过 `GSFpsController.set_pass_out_layers()` 设置的 `GSFpsBody.pass_out_mask` 指定玩家会被挡住、但绝不会被困在其中的层，因此放在同一点的两名玩家会走开，而不是永远站着不动。
+- **`GSFpsSimulator`**（API 3）：基于玩家身体副本运行的第二个电机，由 `GSFpsController.simulator()` 获得，供提前规划的机器人使用。它绝不会触及真实玩家。
+- **`GSFpsViewMotion`**（API 4）：无需节点的视角运动提示。`body_roll()` 和 `body_yaw()` 配合 `wall_run_body_roll`、`wall_run_body_yaw`、`wall_run_body_response` 字段，为绘制出的身体提供墙面姿态；`GSFpsView` 导出并转发它们。
+- **滚轮跳跃**（API 5）：`GSFpsSampler` 会保留两次采样之间的按键，因此绑定到跳跃的滚轮一格在命令中恰好是一次跳跃按下。请通过 `handle_event` 把每个事件交给它。
+
+### 游戏的接入点
+
+五个钩子，都无需分叉。前三个属于模拟的一部分，因此三者都会被复制，并能经受预测重放。
+
+<Params>
+  <Param name="GSFpsSurface in a GSFpsSurfaceSet">
+    按表面区分移动：冰、泥、传送带、无法站立的栏杆。给碰撞体标记 `gs_fps_surface = "ice"`，或将其放入 `surface_ice` 组。
+
+    表面只保存**倍率，绝不保存绝对值**，因此重新调整基础移动时所有表面会随之变化。它们依据两台机器都能看到的内容解析，绝不使用碰撞体的实例 ID，因为它在不同进程间不同。
+  </Param>
+  <Param name="GSFpsModifier">
+    临时变化：速度、加速度、空中加速度、摩擦、重力和跳跃的倍率；`deny_jump`、`deny_crouch`、`deny_move`；以及一个 `impulse`。加速板、减速场、眩晕、弹射器。`duration_sec` 和 `refreshable` 决定它如何结束。
+
+    管理员的 **noclip、冻结、速度和重力**也是 modifier：位于 `GSFpsController.admin_abilities` 之后的 `GSFpsAdminModifiers`，由 [gs-moderation](/learn/godot/addons/gs-moderation) 的实时工具驱动。`forces_noclip` 会覆盖能力开关，noclip 飞行遵守 `deny_move`，因此被冻结的玩家在 noclip 中依然冻结。
+  </Param>
+  <Param name="GSFpsMoveMode 子类">
+    一种全新的移动方式（梯子、水、抓钩），使用电机自身的碰撞与加速。`_name`、`_enter`、`_exit`、`_simulate`、`_uses_crouch`。
+  </Param>
+  <Param name="GSFpsSampler / GSFpsTouchSampler">
+    把设备输入转为命令，也是唯一读取输入的地方。你也可以为机器人或 demo 回放自行构造 `GSFpsCommand`：电机分辨不出区别。
+  </Param>
+  <Param name="GSFpsStyle">
+    一种命名变体：侧向、半侧向、倒向、低重力、prebhop。跳跃开关、重力与速度倍率、空中加速度、时间倍率、按键屏蔽以及预速与速度上限。`apply_to(tunables)` 生成变换后的配置；排名风格请与相同 id 的 [`GSTimerStyle`](/learn/godot/addons/gs-timer) 搭配。
+  </Param>
+  <Param name="信号">
+    `simulated`、`jumped`、`landed`、`crouch_changed`、`mode_changed`、`surface_changed`、`stepped_up`、`modifier_added`、`modifier_removed`。
+  </Param>
+</Params>
+
+### 网络
+
+第一人称部分不依赖 `gs-net`，也不提及它。它提供的是最难的部分：重放时精确复现的模拟、可装进 49 位的命令、没有任何遗漏的状态对象，以及 `GSFpsNetSync`，它**以数据形式**描述要复制的内容：以字符串给出属性名和类型名，由桥接层解析。在你的游戏里把两者接起来大约三十行。
+
+<Callout type="warning" title="管理员能力必须做成 modifier，否则会出现拉扯回弹">
+管理员 noclip 最直观的实现是让服务器设置 `state.mode = NOCLIP`。客户端从未预测到这一点，因此在每个重放的 tick 上，它自己的 noclip 判定都会撤销它，玩家就来回弹跳。生效中的 modifier 集合本就在复制状态中，也本就会在 rewind 时恢复，因此以 modifier 表达的管理员能力会像任何加速板一样被预测。测试套件保留了这个朴素版本，作为必须失败的对照。
+</Callout>
+
+<Callout type="warning" title="从第一天起就接上 `GSFpsTunables.fingerprint()`">
+移动配置与服务器不一致的客户端每个 tick 都会产生偏差，其症状与丢包无法区分。
+</Callout>
+
+<Callout type="warning" title="`render_state` 才是消除卡顿的关键">
+它在最近两个 tick 之间对玩家位置做插值，是解决人们报告的“网络代码手感差”这类抖动的办法。关闭它、以 60 帧对 128 tick 服务器实测：**视觉速度每秒八次出现 47% 的变化**。
+
+修复的两个部分缺一不可：单独任何一个，测得结果都不比什么都不做好。渲染器插值所用的比例是*物理帧*内的比例，只有当两个频率一致时，它才等于 tick 内的比例。
+</Callout>
+
+## 第三人称部分
+
+架在弹簧臂上的环绕装置、可切换的肩部偏移、相对相机的移动、朝移动方向转身与左右平移锁定、coyote time 和跳跃缓冲。
+
+<Callout type="warning" title="`tp/` 是确定性的，但不是 rewind 确定性的">
+`GSTpsMotor.step` 是纯函数，但它不做自己的 collide-and-slide：碰撞由 `move_and_slide` 解决。因此它*在碰撞结果相同的前提下*可复现：对单机回放足够，对自行解析碰撞的服务器做逐位精确的 rewind 则不够。
+
+需要后者的第三人称射击游戏应驱动第一人称电机，只用 `tp/` 做相机。
+</Callout>
+
+## 编写自己的控制器
+
+共五个方法，简单的控制器只需重写其中一个：基类已经会读写通过玩家找到的 `CharacterBody3D` 或 `CharacterBody2D`。
+
+<Details title="示例：最小控制器">
+
+```gdscript
+class MyController extends GSPlayerController:
+    func _apply_intent(intent: GSPlayerIntent, delta: float) -> void:
+        var body := player().body() as CharacterBody3D
+        body.velocity = look.move_direction(intent.move) * 6.0
+        body.velocity.y = _fall
+        body.move_and_slide()
+
+    # Only needed when the thing being driven is not a character body:
+    func _read_transform() -> Transform3D: ...
+    func _write_transform(to: Transform3D) -> void: ...
+    func _read_velocity() -> Vector3: ...
+    func _write_velocity(v: Vector3) -> void: ...
+```
+
+仓库中的 `examples/controller_selftest.gd` 有一个完整示例，由脚本生成的意图驱动，不需要任何输入设备。
+
+</Details>
+
+<Related>
+- [gs-player](/learn/godot/addons/gs-player) —— 它绑定的那一行
+- [gs-timer](/learn/godot/addons/gs-timer) —— 计时赛跑
+- [gs-net](/learn/godot/addons/gs-net) · [gs-physics](/learn/godot/addons/gs-physics)
+- [gs-2d](/learn/godot/addons/gs-2d) —— 同一契约的二维版本
+- [gs-vehicle](/learn/godot/addons/gs-vehicle) —— 移交的另一端
+</Related>

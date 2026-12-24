@@ -1,0 +1,97 @@
+---
+title: "gs-stats"
+description: "Statistieken per speler die een game één keer declareert (tellers, meters, hoogste en laagste waarden), als samengevoegde delta's gemeld aan de TMC-backbone, onder een app- of serverintegratie."
+navTitle: "gs-stats"
+order: 400
+keywords:
+  - "statistics"
+  - "stats"
+  - "counters"
+  - "kills"
+  - "deaths"
+  - "telemetry"
+  - "deltas"
+  - "merge"
+source:
+  - dev02:godot/gs-stats/README.md
+  - dev02:godot/gs-stats/CLAUDE.md
+  - dev02:godot/gs-stats/docs/design.md
+---
+
+Een leaderboard is één getal per speler, op volgorde. Het meeste wat een game telt is dat niet: kills, deaths, sprongen, meters, gespeelde seconden, een topsnelheid, een level. Dat zijn veel getallen per speler, opgeteld.
+
+Vereist `gs-core`. `gs-auth` is optioneel en wordt nooit geïmporteerd.
+
+**Het enige waarover alle partijen het eens moeten zijn, is hoe een nieuwe meting op een oude aansluit.** Dus declareert een statistiek een *soort* (optellen, vervangen, de hoogste houden, de laagste houden), en die regel wordt identiek toegepast door de game die telt, de rapporteur die samenvoegt en de site die opslaat.
+
+```gdscript
+var schema := GSStatsSchema.new()
+schema.define(&"kills").publish = true
+schema.define(&"top_speed", GSStatsDef.Kind.BEST, "Top speed").publish = true
+schema.define(&"level", GSStatsDef.Kind.GAUGE)          # kept, never reported
+
+var tracker := GSStatsTracker.new()
+tracker.schema = schema
+tracker.report_to_backbone = true
+tracker.reporter.client = backbone      # gs-auth's GSBackboneClient
+add_child(tracker)
+
+tracker.begin(player_key, display_name) # the SCOPED key, never the account id
+tracker.record(player_key, &"kills")
+tracker.record(player_key, &"top_speed", 41.2)
+tracker.end(player_key)
+```
+
+Elke 30 seconden, en nog eens bij het afsluiten, stuurt de tracker per speler de delta sinds het laatste rapport. **Over de lijn gaat een delta**, en daardoor kunnen twee servers over één speler rapporteren zonder dat de een de ander overschrijft.
+
+## Het andere oppervlak
+
+De eigen client van een speler dient zijn eigen cijfers in, met het token van de speler en zonder enige integratiecredential in de buurt:
+
+```gdscript
+var mine := GSStatsClient.new()
+mine.schema = schema
+mine.client = auth_client        # gs-auth's GSAuthClient
+add_child(mine)
+
+mine.record(&"launches")
+var held := await mine.fetch_mine()
+```
+
+Beide komen op **dezelfde rijen** terecht, omdat een client indient onder de sleutel van het lid voor de eigen scope van de app. Houd alles wat competitief is op de server; dit oppervlak is voor een dagboek.
+
+## Waar een game inplugt
+
+<Params>
+  <Param name="GSStatsSchema / GSStatsDef">
+    Declareer elke statistiek één keer: een id, een `Kind` (`COUNTER`, `GAUGE`, `BEST`, `LOWEST`), een weergavenaam en `publish`. Een statistiek met `publish` uit blijft lokaal en wordt nooit gemeld.
+  </Param>
+  <Param name="GSStatsTracker">
+    Het serveroppervlak. `begin`, `record`, `end` en een rapporteur die je op een `GSBackboneClient` richt.
+  </Param>
+  <Param name="GSStatsClient">
+    Het spelersoppervlak, op `GSAuthClient`.
+  </Param>
+  <Param name="GSStatsValues">
+    De opgebouwde verzameling en de samenvoeging die `GSStatsDef.merge` definieert.
+  </Param>
+  <Param name="Signalen">
+    `recorded`, `refused`, `reported`.
+  </Param>
+</Params>
+
+Een server die op het punt staat af te sluiten heeft niet-verzonden delta's. Een spel op [gs-game](/learn/godot/addons/gs-game) verstuurt ze als de server netjes afsluit; het proces killen slaat dat over. Een host die zijn eigen `GSStatsBoards` plaatst, doet er `await drain()` op voordat hij stopt.
+
+<Callout type="warning" title="Een account-id als spelersleutel wordt geweigerd">
+Voordat hij de server verlaat. De sleutel moet de per scope afgeleide vorm zijn; zie [`gs-user`](/learn/godot/addons/gs-user#het-identiteitsprobleem-en-het-antwoord).
+</Callout>
+
+<Callout type="info" title="De samenvoegregel is bewust gedupliceerd">
+`GSStatsDef.merge` in de add-on en de samenvoeging van de site zijn bewust dezelfde functie: een regel die alleen in de game leeft, kan de site niet op een batch toepassen, en elk verschil ertussen is een fout getal zonder dat er iets faalt. Beide kanten testen hem rechtstreeks.
+</Callout>
+
+<Related>
+- [`gs-leaderboard`](/learn/godot/addons/gs-leaderboard): de statistiek is het feit, een bord is er een weergave van
+- [JSON van de statistiekcatalogus](/learn/godot/stats-deployment): houd de gepubliceerde statistieken in de repository en importeer ze op de site
+- [Integratie-API](/learn/api/integration/stats)
+</Related>

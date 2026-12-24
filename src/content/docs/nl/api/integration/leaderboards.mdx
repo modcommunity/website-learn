@@ -1,0 +1,185 @@
+---
+title: "Ranglijsten"
+description: "De eigen lijsten van de game declareren, er vermeldingen op indienen en een pagina teruglezen voor een HUD in de client — plus waarom een lijst een sleutel en een scope is in plaats van een vaste set kolommen."
+order: 30
+keywords:
+  - "ranking"
+  - "highscore"
+  - "high score"
+  - "scoreboard"
+  - "records"
+  - "timer"
+  - "surf"
+  - "bhop"
+source:
+  - docs/api/integration-api.md
+  - src/app/api/integration/v1/leaderboard
+---
+
+Een ranglijst is hier die van de **game zelf**, niet die van ons: jij declareert haar, jij dient de vermeldingen in en wij bewaren en rangschikken haar. De maprecords van een surftimer, de topfraggers van een deathmatch, de rondetijden van een racegame.
+
+Niets in enige body noemt een app of server. **Het token bepaalt welke lijsten dit zijn** — inloggegevens met een andere scope dan een app of een van haar servers worden geweigerd, omdat ‘ranglijsten voor een artikel’ niet bestaat en een breder oppervlak een breder oppervlak is.
+
+Declareren en indienen accepteren zowel `POST` als `PUT`; lezen is alleen `GET`, en een verkeerd werkwoord is een `405` met een `Allow`-header. Inloggegevens die niet aan een app of een van haar servers zijn gebonden geven `400`, en inloggegevens waarvan de app of server is verwijderd geven `404`.
+
+## Een lijst declareren
+
+<Endpoint method="POST" path="/api/integration/v1/leaderboard/define" auth="Integration" scope="LEADERBOARD_WRITE">
+De lijsten van de game declareren. Idempotent: stuur bij het opstarten de hele tabel en alleen de gewijzigde bewegen.
+</Endpoint>
+
+```json
+{
+  "boards": [
+    {
+      "key": "fastest",
+      "scope": { "map": "surf_beginner", "track": "0", "style": "normal" },
+      "name": "Fastest time",
+      "kind": "TIME",
+      "decimals": 3,
+      "unit": ""
+    }
+  ],
+  "ts": 1735689600,
+  "nonce": "…"
+}
+```
+
+```json
+{ "ok": true, "created": 1, "updated": 0 }
+```
+
+`boards` bevat 1 tot 25 items. Per lijst zijn `key` en elke scopenaam en -waarde identificaties van hoogstens 64 tekens (letters, cijfers, punt, underscore, dubbele punt, koppelteken, beginnend met een letter of cijfer), `name` is 1 tot 120 tekens, `description` hoogstens 500, `decimals` 0 tot 6 (standaard 3), `unit` hoogstens 16 tekens, `kind` is standaard `TIME` en `visible` `true`. Een lijst die de aanroep weigert, staat als tekst in `refused` en de rest wordt gewoon toegepast; `refused` wordt weggelaten als het leeg is.
+
+### Een lijst is een sleutel **en** een scope
+
+De scope is een **map**, geen vaste set kolommen. Een surftimer onderscheidt op map, track en stijl; een deathmatch op map en modus; een 2D-game op niets. Vaste kolommen zouden betekenen dat elke afnemer een veld `track` meedraagt dat de meeste games op nul laten, en dat een game met een vierde dimensie die nergens kwijt kan.
+
+Hoogstens **acht dimensies**, allemaal identificaties.
+
+<Callout type="warning" title="De scope wordt op de server gecanonicaliseerd en gesorteerd">
+De sleutelvolgorde van een JSON-object is geen contract, anders waren `{map, style}` en `{style, map}` twee lijsten met elk de helft van de vermeldingen — zonder dat iets dat ergens zegt.
+
+Het betekent ook dat een aanroeper een lijst niet kan adresseren door haar sleutel te vervalsen.
+</Callout>
+
+### `kind` gaat alleen over de volgorde
+
+Er zijn er vier, omdat de volgorde het enige verschil is:
+
+| Soort | Volgorde |
+| --- | --- |
+| `TIME` | Lager is beter |
+| `PENALTY` | Lager is beter |
+| `SCORE` | Hoger is beter |
+| `POINTS` | Hoger is beter |
+
+### Limieten
+
+**25 lijsten per verzoek, 2000 per eigenaar.** Voorbij de tweede weigert `define` en zegt dat in `refused[]` in plaats van te groeien.
+
+Die limiet bestaat voor één specifieke bug: een melder die een lijst op *speler-id* scopet, maakt per speler een lijst, en elk afzonderlijk verzoek dat dat doet ziet er volkomen redelijk uit.
+
+## Vermeldingen indienen
+
+<Endpoint method="POST" path="/api/integration/v1/leaderboard/submit" auth="Integration" scope="LEADERBOARD_WRITE">
+Tot vijftig vermeldingen indienen — anders zouden twintig spelers die een ronde afsluiten twintig POSTs naar één endpoint zijn.
+</Endpoint>
+
+```json
+{
+  "entries": [
+    {
+      "board": "fastest",
+      "scope": { "map": "surf_beginner", "track": "0", "style": "normal" },
+      "player": "srv-scoped-pseudonym",
+      "name": "Christian",
+      "value": 42.517,
+      "setAt": 1735689600,
+      "meta": { "splits": { "1": 12.4 }, "jumps": 212, "sync": 0.91 }
+    }
+  ],
+  "overwrite": false,
+  "ts": 1735689600,
+  "nonce": "…"
+}
+```
+
+```json
+{ "ok": true, "accepted": 3, "improved": 1, "unchanged": 2 }
+```
+
+Per vermelding is `player` de eigen sleutel van de server (tot 64 tekens uit letters, cijfers, punt, underscore, dubbele punt en koppelteken), `name` 1 tot 64 tekens, `value` een eindig getal met een absolute waarde van hoogstens 10^12, en `setAt` een optionele tijd in Unix-seconden. Een vermelding die niet kan worden ingediend (een niet-gedeclareerde lijst, een waarde die niet past bij het soort van de lijst) staat in `refused` en de rest van de batch wordt gewoon toegepast.
+
+**Alleen een verbetering wordt geschreven**, tenzij `overwrite` is gezet. ‘Het beste bewaren’ is wat een ranglijst betekent, en een melder die elke poging stuurt zou het record anders vervangen door de recentste mislukking. `overwrite` is voor een lijst waarvan de waarde een lopend totaal is — punten, speeltijd —, waar het nieuwste cijfer wél het juiste *is*.
+
+Een resultaat dat het eigen beste van de speler niet verbeterde, wordt **geaccepteerd en geteld in `unchanged`**, niet geweigerd. De meeste resultaten zijn slechter dan het persoonlijk beste, en een melder die ze stuurt gedraagt zich correct.
+
+<Callout type="warning" title="De lijst moet al bestaan">
+Een vermelding voor een onbekende wordt geweigerd in plaats van de lijst aan te maken. Een lijst die uit een inzending ontstaat heeft geen naam, geen volgorde en geen eenheden — ze wordt getoond als een ongelabelde, verkeerd gesorteerde getallenlijst, en niemand kan zeggen of dat aan de game ligt of aan ons.
+</Callout>
+
+`meta` is beperkt tot **2 KB na serialisatie**, omdat de grootte van een genest object niet zijn aantal sleutels is. Weglaten laat wat er stond; een expliciete `null` wist het.
+
+Een lijst bevat **10 000 vermeldingen** en snoeit de **slechtste**, niet de oudste — een ranglijst is een rangschikking, en op leeftijd snoeien verwijdert uiteindelijk het record zelf.
+
+<Callout type="info" title="Een TIME-lijst weigert een negatieve waarde">
+Ze sorteert oplopend, dus −1 staat boven elke echte run en kan nooit worden verslagen: één misvormde inzending neemt de top van de lijst permanent in.
+
+`SCORE`- en `PENALTY`-lijsten bevatten terecht negatieve waarden, en daarom hangt dit van de lijst af en niet van het veld.
+</Callout>
+
+## `player` is nooit een siteaccount
+
+Het is wat de meldende server gebruikt om ‘deze speler op deze server’ te bedoelen. De play-backbone geeft een server juist een **pseudoniem id per scope** zodat beheerders hun spelers niet over servers heen kunnen koppelen, en een ranglijst die een globaal id opslaat zou dat ongedaan maken voor elke game die haar overneemt. Zie [Avatars](/learn/api/integration/avatars#de-spelerssleutel) voor hoe die sleutel wordt afgeleid.
+
+Er is bewust **geen veld om een score aan een siteaccount te koppelen**. Een server die beweert ‘deze speler is dat lid’ is een server die ieders naam op ieders score kan zetten; de enige degelijke manier is dat de *speler* de koppeling bewijst. Totdat dat van begin tot eind werkt, zijn deze lijsten pseudoniem en is een weergavenaam een weergavenaam.
+
+## Een lijst teruglezen
+
+<Endpoint method="GET" path="/api/integration/v1/leaderboard/board" auth="Integration" scope="LEADERBOARD_READ">
+Een pagina van een van de eigen lijsten van de inloggegevens, voor een HUD in de client.
+</Endpoint>
+
+```
+GET /api/integration/v1/leaderboard/board
+      ?board=fastest
+      &scope=map%3Dsurf_beginner%3Bstyle%3Dnormal%3Btrack%3D0
+      &offset=0&limit=25
+      &player=srv-scoped-pseudonym
+```
+
+`scope` is de canonieke string `k=v;k=v`, omdat een querystring geen object kan dragen — en hij wordt op de server alsnog opnieuw gesorteerd, zodat wie de segmenten in een andere volgorde schrijft toch de bedoelde lijst bereikt.
+
+`board` is verplicht, `scope` is standaard de lijst zonder dimensies, `offset` is 0 tot 100.000 (standaard 0) en `limit` 1 tot 100 (standaard 25). `player` is optioneel en vult `self` als er een vermelding is; anders is `self` `null`. Een nooit gedeclareerde lijst is een `404` met `No such leaderboard.`
+
+```json
+{
+  "ok": true,
+  "board": {
+    "key": "fastest",
+    "scope": "map=surf_beginner;style=normal;track=0",
+    "name": "Fastest time",
+    "kind": "TIME",
+    "decimals": 3,
+    "unit": "",
+    "entries": 412
+  },
+  "rows": [
+    { "rank": 1, "player": "…", "name": "…", "value": 38.204, "setAt": 1735689600, "meta": null }
+  ],
+  "self": { "rank": 37, "player": "…", "name": "…", "value": 42.517, "setAt": 1735689600, "meta": {} }
+}
+```
+
+**Rangen worden uit de volgorde afgeleid, niet opgeslagen.** Een opgeslagen rang is fout zodra iemand anders scoort, en hem juist houden betekent bij elke inzending elke rij herschrijven. `self.rank` is het aantal *strikt* betere vermeldingen plus één, dus een gelijke stand wordt gedeeld in plaats van iemand omlaag te duwen.
+
+<Callout type="warning" title="Meld eerlijk">
+Alles wat hier wordt ingediend komt in openbare ranglijsten, dus een melder die liegt manipuleert het platform. Dezelfde vertrouwensgrens — en dezelfde gevolgen — als [het melden van de eigen statistieken van een server](/learn/servers/reporting).
+</Callout>
+
+<Related>
+- [Statistieken](/learn/api/integration/stats): een statistiek is het feit; een lijst is een weergave ervan
+- [Integratie-API](/learn/api/integration)
+- [Snelheidslimieten](/learn/api/rate-limits#integraties)
+</Related>

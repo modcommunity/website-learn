@@ -1,0 +1,88 @@
+---
+title: "gs-locale"
+description: "Localização que lê os próprios ficheiros de idioma do site. ICU MessageFormat, regras de plural do CLDR, agrupamento de números por idioma, uma cadeia de fallback que termina na chave e pseudolocalização."
+navTitle: "gs-locale"
+order: 435
+badge: new
+keywords:
+  - "locale"
+  - "localisation"
+  - "localization"
+  - "i18n"
+  - "translation"
+  - "icu"
+  - "messageformat"
+  - "plural"
+  - "cldr"
+  - "pseudo-localisation"
+source:
+  - dev02:godot/gs-locale/README.md
+  - dev02:godot/gs-locale/CLAUDE.md
+  - dev02:godot/gs-locale/docs/design.md
+---
+
+**Nada na família localizava coisa alguma** antes: nenhum addon nem jogo chamava `TranslationServer`, e todo texto de todo ecrã era um literal em inglês. Enquanto isso, o site é traduzido em nove idiomas e recusa requisições de API com **chaves** (`party.join.deny.full`) em vez de prosa. O gs-locale transforma uma dessas chaves numa frase no idioma do jogador, sem uma segunda tabela.
+
+Requer `gs-core`. Mais nada.
+
+```gdscript
+var loc: GSLocale = GSLocaleConfig.new().make().value   # reads res://locales
+label.text = loc.t("party.ready.count", {"count": 3})
+status.text = loc.explain(result.error)                    # a website refusal, in the player's language
+```
+
+## A estrutura do site, lida como está
+
+Uma pasta por idioma, um ficheiro JSON por área, objetos aninhados dentro:
+
+```
+locales/
+  en/party.json    { "join": { "deny": { "full": "This party is full." } } }
+  de/party.json    { "join": { "deny": { "full": "Diese Party ist voll." } } }
+```
+
+A chave de uma mensagem é o nome do ficheiro mais seu caminho, então `party.join.deny.full` é a mesma chave na API do site, nos ficheiros de idioma e num jogo. `explain()` renderiza um `GSError` cujo detalhe traz essa chave e recorre à mensagem em inglês do próprio erro quando o catálogo não a tem.
+
+Os ficheiros do site não são copiados para o addon: mudam no ritmo do site. O jogo leva os que usa ou transfere-os: [`gs-cloud`](/learn/godot/addons/gs-cloud) entrega um pacote de idioma como qualquer outro conteúdo.
+
+## O que faz
+
+| | |
+| --- | --- |
+| **Mensagens ICU** | `{user} joined.`, `{n, number}`, `select` e `plural` com `=N` e `#`, aninhados a qualquer profundidade: o subconjunto que o next-intl renderiza no site. Um padrão que não é analisável aparece cru. |
+| **Regras de plural** | As do CLDR, por idioma: o russo escolhe entre quatro formas pelos últimos um ou dois dígitos, o francês junta zero com um, o japonês tem uma forma. As regras seguem o idioma do **padrão**, então um fallback em inglês para um jogador russo pluraliza em inglês. |
+| **Números** | Agrupados como o leitor espera: `12,500` em inglês, `12.500` em alemão, `12 500` em francês. |
+| **Fallback** | `pt-BR → pt → en → a própria chave`. Nunca um rótulo vazio. `missing_keys()` lista toda chave pedida que nenhum idioma tinha. |
+| **Pseudolocalização** | `--locale-pseudo true` mostra cada mensagem acentuada, entre colchetes e cerca de um terço mais longa: `[Ŝáɱ ĵóíñéð. ~·~·]`. Inglês puro nesse ecrã é texto fixo no código; um colchete de fechamento faltando é um rótulo que corta em alemão. |
+| **Verificações** | `catalogue.missing_in("de")` lista as chaves que faltam a um idioma; `catalogue.argument_mismatches("de")` acha traduções cujo marcador difere do inglês. |
+
+## Onde o jogo se conecta
+
+<Params>
+  <Param name="GSLocaleConfig">
+    `language`, `default_language`, `directory`, `pseudo`, em camadas, para `--locale-language de` funcionar sem ecrã de ajustes. `make()` carrega o catálogo e retorna o tradutor.
+  </Param>
+  <Param name="GSLocale">
+    O tradutor: `t`, `explain`, `set_locale`, `chain`, `missing_keys` e o sinal `locale_changed`. **Nem autoload nem Node**: um servidor que renderiza para jogadores em quatro idiomas precisa de quatro tradutores. `register()` põe um no `GSRegistry` para o código que quer achá-lo sem nomeá-lo.
+  </Param>
+  <Param name="GSLocaleCatalogue">
+    locale → chave → padrão. `load_dir` lê a estrutura do site; um ficheiro ruim só recusa a si mesmo, com ficheiro, linha e mensagem no resultado.
+  </Param>
+  <Param name="to_translation(tag)">
+    Uma `Translation` do motor só com as mensagens **sem argumentos**, para um `Control` com auto-translate mostrar texto estático do mesmo catálogo. `tr()` não sabe de ICU; um plural passado a ele mostraria as chaves.
+  </Param>
+</Params>
+
+<Callout type="warning" title="A regra de plural do inglês está errada na maioria dos idiomas do site">
+"1 é singular, o resto é plural" passa em toda verificação em inglês e erra em russo, polonês, francês e português. A primeira secção do autoteste existe para provar isso: toda verificação em inglês passa contra uma regra que falha nas outras.
+</Callout>
+
+<Callout type="info" title="Ainda não há">
+Layout da direita para a esquerda (o site não tem idioma RTL), formatação de data e hora (`{d, date}` mostra o valor cru), ordinais (`selectordinal` é lido como plural, errado para "1st, 2nd") e fallback de fonte CJK, que é decisão de tema e não de texto.
+</Callout>
+
+<Related>
+- [`gs-ui`](/learn/godot/addons/gs-ui)
+- [`gs-settings`](/learn/godot/addons/gs-settings)
+- [`gs-cloud`](/learn/godot/addons/gs-cloud)
+</Related>

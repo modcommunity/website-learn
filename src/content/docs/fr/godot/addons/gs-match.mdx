@@ -1,0 +1,100 @@
+---
+title: "gs-match"
+description: "La boucle de match : échauffement, compte à rebours, manches, score, équipes, autobalance, choix des spawns et réapparition, comptés en ticks et pilotés par un seul appel."
+navTitle: "gs-match"
+order: 290
+keywords:
+  - "match"
+  - "rounds"
+  - "game mode"
+  - "scoreboard"
+  - "teams"
+  - "autobalance"
+  - "respawn"
+  - "spawn point"
+  - "kill feed"
+  - "warmup"
+source:
+  - dev02:godot/gs-match/README.md
+  - dev02:godot/gs-match/CLAUDE.md
+  - dev02:godot/gs-match/docs/design.md
+---
+
+Un match est une machine à états (`WARMUP → COUNTDOWN → LIVE → INTERMISSION → MATCH_END`) et **un seul appel la fait avancer**. Pas de `Timer`, pas de `_process`, pas d’horloge murale.
+
+Nécessite `gs-core`.
+
+```gdscript
+var match_node := GSMatch.new()
+match_node.rules = GSMatchRules.deathmatch(30)
+match_node.position_fn = func(key): return player_position(key)
+add_child(match_node)
+
+match_node.respawn_due.connect(func(key, spawn, tick):
+    spawn_player(key, spawn.spawn_transform()))
+
+match_node.tick(tick)                       # once per simulated tick
+match_node.report_kill(killer, victim, &"rifle", tick, headshot)
+```
+
+Un match qui se tick lui-même le fait selon le calendrier du moteur, pas celui de la simulation, et un serveur dont le chrono de manche et le netcode sont en désaccord sur l’heure produit une manche qui finit à un tick différent pour chaque client.
+
+Ce que *gagner* signifie vit dans une ressource `GSMatchRules`. `GSMatch` ne demande jamais quel mode il exécute.
+
+## Où un jeu se branche
+
+<Params>
+  <Param name="Sous-classe de GSMatchRules">
+    `_points_for_kill`, `_round_outcome`, `_round_winner`, `_respawn_delay`. `GSRulesElimination` est un exemple complet et traite **zéro** équipe debout comme la fin de la manche, pas comme « continuer » : une grenade tuant le dernier joueur des deux côtés arrive assez souvent, et attendre un camp qui n’existe plus, c’est un serveur à redémarrer.
+  </Param>
+  <Param name="GSSpawnPoint / GSSpawnSelector">
+    `danger_fn` et `filter_fn` sont les deux hooks. La règle par défaut est le point disponible le plus loin de la menace la plus proche, et les menaces sont **les ennemis seulement** : éloigner les gens de leur équipe disperse l’escouade sur la carte. Les points ont un temps de recharge, qui empêche deux joueurs d’apparaître l’un dans l’autre.
+  </Param>
+  <Param name="GSMatch.position_fn" type="Callable">
+    Où est un joueur. `gs-match` ne connaît pas votre scène.
+  </Param>
+  <Param name="GSTeam / GSTeamManager">
+    Camps, affectation, autobalance déterministe et `spawn_tag` pour que chaque équipe apparaisse dans sa base.
+  </Param>
+  <Param name="GSScoreboard / GSPlayerScore / GSKillFeed">
+    Qui joue et comment il s’en sort. Le fil des éliminations, ce sont **des données, pas des chaînes formatées**.
+  </Param>
+  <Param name="GSMatchNetSync">
+    Quoi répliquer, sans nommer un type `gs-net`.
+  </Param>
+  <Param name="Signaux">
+    `state_changed`, `round_started`, `round_ended`, `match_ended`, `round_preparing`, `players_released`, `freeze_changed`, `player_added`, `player_left`, `player_idle`, `score_changed`, `team_changed`, `balanced`, `kill_recorded`, `respawn_due`.
+  </Param>
+</Params>
+
+## Le compte à rebours place tout le monde, puis lâche
+
+Chaque manche est précédée d’un compte à rebours, atteint depuis l’échauffement et depuis un intermède ou une fin de match avec des joueurs présents. La manche est réinitialisée et chacun placé au *début* du compte ; `round_started` en LIVE ne place personne. Un jeu construit sa carte ou sa disposition sur `round_preparing(round_number)`, qui incrémente le numéro de manche et s’émet juste avant le placement, et immobilise les corps tant que `is_frozen()` est vrai (`freeze_during_countdown` des règles ; `freeze_changed(frozen)` est le front, et un joueur apparu en cours de compte est gelé aussi). `GSMatchNetSync` réplique le drapeau en `net_frozen` : un client retient son joueur sans interroger le serveur. `countdown_sec` à 0 garde l’ancien ordre (en direct puis placement) pour les jeux qui construisent leur manche dans `round_started`.
+
+`players_released(tick)` s’émet juste avant `round_started` quand les joueurs ont été placés pendant un compte à rebours. La protection de spawn accordée au placement peut expirer pendant le gel : un jeu la réarme ici, à partir de ce tick.
+
+`begin_round_now()` lance une manche neuve à ce tick depuis tout état sauf inactif, ce qu’exige un changement de carte. Il n’émet pas `round_ended` pour la manche remplacée, car elle a été annulée, pas gagnée, et une manche terminée atteint progression, succès et bannière « X gagne ». Dans un compte à rebours, il passe juste en direct sur la manche préparée, sans second reset ni placement. `stop()` pendant un compte rend le numéro de manche et vide la file de placement.
+
+Un point de spawn libéré sous le match est oublié plutôt que réinitialisé. Sans `spawns_ref`, le match collecte chaque `GSSpawnPoint` sous la scène courante, ce qui dans un processus à deux jeux inclut ceux de l’autre ; réinitialiser un point libéré faisait planter le moteur.
+
+## Trois modes de panne autour desquels il est bâti
+
+**Un tableau des scores qui récompense le ragequit.** Les fiches survivent à une déconnexion et un joueur revenu retrouve ses éliminations. Elles sont indexées par une clé de joueur stable, **jamais un id de peer** : cet id est réattribué dès qu’on se reconnecte, et un tableau ainsi indexé donne au suivant les éliminations du précédent.
+
+**Deux machines en désaccord.** Chaque décision d’ordre a un départage explicite : les classements retombent sur la clé de joueur, le choix de spawn sur le nom du nœud, l’affectation d’équipe sur l’id le plus petit, les lots de réapparition sur un tri. Laissés à l’ordre d’itération d’un dictionnaire, serveur et client divergent, et pour les équipes c’est un désaccord sur les tirs amis.
+
+**Une manche qui ne finit jamais.** Voir `GSRulesElimination` ci-dessus.
+
+<Callout type="info" title="Mal apparaître vaut mieux que ne pas apparaître">
+Quand tous les points sont en recharge ou occupés, le sélecteur se rabat et fait quand même apparaître quelqu’un. Sinon le joueur reste mort jusqu’à libération d’un point, soit, sur une carte chargée à manche courte, le reste du match.
+</Callout>
+
+<Callout type="warning" title="`respawn_due` ne s’émet que sur l’autorité">
+Il sort de la file de réapparition, qui tourne sur le serveur, comme tout `player_spawned` qu’un jeu en émet. Un client miroir qui en attend un pour trouver son joueur attend toujours, et le symptôme trompe : le HUD se lie par id et marche, le tableau marche, la connexion vit, et il n’y a ni caméra ni monde. Sur un client, utilisez le `player_added` propre au jeu.
+</Callout>
+
+<Related>
+- [`gs-combat`](/learn/godot/addons/gs-combat)
+- [`gs-ui`](/learn/godot/addons/gs-ui) : dessine le tableau et le fil
+- [game-fatal-contact](/learn/godot/games#game-fatal-contact)
+</Related>

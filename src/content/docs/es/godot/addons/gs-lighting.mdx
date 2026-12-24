@@ -1,0 +1,93 @@
+---
+title: "gs-lighting"
+description: "La iluminación de un mundo como documento en lugar de como escena — sol, luz ambiental, niebla, un cielo procedural y el posprocesado que los acompaña, leídos de lo que trae un archivo de mapa o un paquete de contenido, con perfiles de calidad para que un mundo se vea igual en un escritorio y en un navegador."
+navTitle: "gs-lighting"
+order: 465
+badge: new
+keywords:
+  - "lighting"
+  - "sun"
+  - "fog"
+  - "sky"
+  - "tone mapping"
+  - "glow"
+  - "bloom"
+  - "post-processing"
+  - "map conversion"
+source:
+  - dev02:godot/gs-lighting/README.md
+---
+
+La iluminación que vive en un `.tscn` solo puede distribuirse con la build. La iluminación que es un diccionario puede salir de un archivo de mapa, un paquete de contenido descargado en ejecución, la configuración de un servidor o un editor de niveles — y un juego que lee uno lee los cuatro.
+
+```gdscript
+var doc := GSLightDocument.from_dictionary(manifest.get("lighting", {}))
+GSLightRig.apply(world_root, doc, GSLightProfile.web())
+```
+
+Requiere `gs-core`.
+
+<Callout type="info" title="Esto no es gs-fx, a propósito">
+[`gs-fx`](/learn/godot/addons/gs-fx) se basa en la regla de que un efecto se puede descartar sin problema — se agrupa, se presupuesta y se descarta por distancia, y nada se rompe si uno nunca se reproduce. La iluminación no es ninguna de esas cosas: no es un evento, y un mundo que la descarta en silencio es un mundo que nadie puede ver.
+</Callout>
+
+## Por qué un documento
+
+Importa sobre todo en los **mundos convertidos**. Un mapa creado en otro motor describe su propia iluminación — dónde está el sol, de qué color es, hasta dónde llega la niebla, qué cielo hay detrás — y un importador que lee la geometría y deja eso atrás produce un mundo geométricamente perfecto que no se parece a nada en particular. Cada mapa acaba bajo el único sol que el juego dejó codificado.
+
+## Ausente no es cero
+
+Cada campo es opcional, y un documento que no dice nada sobre el sol es distinto de uno que dice que el sol es negro. El primero conserva el valor por defecto que tenga el consumidor; el segundo significa negro. `has_sun` y `has_ambient` existen para que un renderizador pueda distinguirlos, porque son instrucciones distintas y un mundo iluminado con la equivocada se ve roto de una forma que nada notifica.
+
+## Un documento es el mundo; un perfil es la máquina
+
+`GSLightDocument` dice qué **es** el mundo, y es igual en cada máquina que lo carga. `GSLightProfile` dice qué dibujará de él **esta** máquina. Mezclar ambos es como un mundo acaba viéndose distinto porque alguien bajó sus ajustes — lo que, en un mundo cuyas superficies se leen por velocidad, no es una diferencia cosmética.
+
+| | `high()` | `web()` | `low()` |
+| --- | --- | --- | --- |
+| tone mapping | sí | sí | sí |
+| glow | sí | sí | no |
+| niebla | sí | sí | sí |
+| sombras del sol | sí | **no** | no |
+
+Un cuarto perfil, `GSLightProfile.painted()`, parte de `web()` en un navegador y de `high()` en el resto y añade un aspecto más suave para mundos de colores planos: un blanco de tone map más alto, un poco de contraste y saturación, oclusión ambiental, una luz de relleno y, con el renderizador Compatibility, un sol más tenue y menor exposición.
+
+**El navegador descarta la mitad cara y no la barata.** Una pasada de sombras escala con la cantidad de geometría en pantalla, que en un nivel grande es toda; el glow es un coste fijo en píxeles de pantalla que una GPU de clase móvil soporta. Quitar primero el glow es el error que los perfiles existen para evitar.
+
+Un perfil también dice si el cielo continúa **bajo el horizonte**. `sky_below_horizon` está desactivado por defecto, porque un nivel cerrado tiene geometría bajo su horizonte y una banda brillante allí parece un agujero; actívalo para un mundo que flota dentro de su skybox — la forma de plataformas en el cielo de todo mapa de ride-the-ramp y jump-the-gap —, o cada mirada hacia abajo entre dos plataformas verá un suelo oscuro que no existe.
+
+**El tone mapping sobrevive en todos los niveles**, incluido el más bajo. El valor por defecto de Godot es `LINEAR`, que no es un tone map — recorta. Un hombro fílmico es la razón de que un cielo brillante y una pared oscura puedan leerse en el mismo frame en lugar de ser uno blanco y la otra negra, y es una curva aplicada a un píxel que se iba a escribir de todos modos.
+
+## Qué puede cambiar y qué no
+
+Un mundo dibujado a partir de un **lightmap horneado** tiene su iluminación en las texturas: sus materiales no tienen sombreado, y una luz direccional añadida a su lado no ilumina nada suyo.
+
+Así que el sol aquí ilumina a los **personajes**, los props y todo lo demás con un material corriente. Lo que cambia el aspecto del mundo horneado en sí es el posprocesado — el tone map, la niebla, el glow y el color detrás de todo. No es tanto una limitación como la división de tareas que un mundo horneado ya tiene, y esos cuatro son la mayor parte de la diferencia entre una conversión fiel y una que se siente como el motor del que vino.
+
+## Una sombra de contacto donde se juntan las cajas: `GSContactShade`
+
+El renderizador Compatibility no tiene oclusión ambiental, así que en un mundo de cajas planas una caja toca el suelo y una pared toca el techo sin sombra en la esquina, y nada parece apoyarse en nada. Entrega a `GSContactShade` las cajas una vez al cargar, `GSContactShade.box(transform, size, casts, shaded)` para cada una, y `GSContactShade.node(boxes)` devuelve un `MeshInstance3D` de bandas finas que oscurecen ambas caras de cada pliegue cóncavo. Es una malla propia y no la del juego, una sola llamada de dibujo sin sombreado para todo el mapa, y nada se ejecuta por frame. `casts` es false para cristal y agua; `shaded` es false para un prop cuya caja envolvente debe oscurecer el suelo a su alrededor pero no recibir bandas propias. `mesh()`, `material()` y `build()` están para un juego que dibuje las bandas por sí mismo.
+
+## Luz horneada para un mundo construido en código: `GSLightBake`
+
+Un mapa generado desde un documento al cargar no existe en el editor, así que el editor no tiene nada que hornear. El juego lo construye exactamente como lo haría un cliente y copia las mallas dibujadas en una escena con un `LightmapGI` (`GSLightBake.prepare`), y el editor hornea esa escena mediante el runner tras la opción `--gs-bake-lightmaps=`. `GSLightBake.store` guarda un `LightmapGIData` por mapa. En ejecución el cliente reconstruye las mismas mallas con los mismos nombres y el mismo segundo conjunto de UV (`GSLightmapSheet`, un empaquetador determinista para mallas de quads planos) y llama a `GSLightBake.attach(map_node, path, GSLightBake.fingerprint(parts))`, que devuelve un `GSResult`. Un horneado hecho con otra geometría se rechaza y el mundo se dibuja con sus luces en vivo; un proceso headless lo rechaza y no toca nada, y `can_draw()` indica si este proceso puede. Hornear necesita Vulkan.
+
+## Tres cosas fáciles de hacer mal
+
+- **Un brillo no es una energía.** Los mundos de los formatos antiguos de la familia BSP escriben la intensidad compilada de una luz junto a su color, y va de 20 a 600 en ocho mapas corrientes. Pasarlo a `Light3D.light_energy` da un sol seiscientas veces demasiado brillante en un mapa y veinte en el siguiente. Se conserva sin convertir en el documento y el rig lo curva contra una referencia, porque qué hacer con 600 es decisión del renderizador.
+- **Un yaw en una quiralidad no es un yaw en la otra.** Convertir pitch y yaw por separado entre un mundo levógiro con Z arriba y el dextrógiro de Godot con Y arriba produce un sol que sale por el norte, y nada del resultado parece tan mal como para cuestionarlo. `GSLightRig.sun_rotation` construye la dirección en la convención de origen e intercambia los ejes una vez, sobre el vector.
+- **Un sol justo encima no tiene `looking_at`.** Es paralelo al vector arriba por defecto, y no se puede construir una base a partir de dos vectores paralelos. Los mundos con un sol exactamente vertical son corrientes, no un caso límite, y la batería de pruebas comprueba que el resultado es un número y no un `NaN`.
+
+<Callout type="info" title="El umbral de glow está por debajo de 1.0 a propósito">
+Un mundo iluminado por un lightmap horneado de 8 bits no tiene nada por encima del blanco en ningún sitio, así que un umbral de glow HDR no encuentra nada que florecer, en ningún mapa, nunca. Bajarlo es lo que hace que las superficies más brillantes — las tiras de luz y la señalización con las que se orienta un nivel — se lean como luz y no como pintura. Súbelo por encima de 1.0 para un mundo cuyos materiales emitan de verdad.
+</Callout>
+
+## Sin autoloads
+
+Un rig de iluminación pertenece a un mundo. Un proceso que ejecuta un servidor y un cliente, o que mantiene dos mundos mientras uno carga sobre el otro, necesita dos de ellos — y un global haría de esa la única disposición que esta familia no puede tener.
+
+<Related>
+- [gs-map](/learn/godot/addons/gs-map) — de donde llegan un mundo convertido y su iluminación
+- [gs-fx](/learn/godot/addons/gs-fx) — los efectos que *sí* se pueden descartar
+- [gs-settings](/learn/godot/addons/gs-settings) — donde se elige un perfil de calidad
+</Related>

@@ -1,0 +1,101 @@
+---
+title: Emparejamiento
+description: Los filtros que define el anfitrión, cómo se amplía la búsqueda cuando nada coincide y por qué se ejecuta en pasadas en vez de de una sola vez.
+order: 40
+keywords:
+  - "sala de espera"
+  - "cola"
+  - "buscar partida"
+  - "filtros"
+  - "unirse"
+  - "grupo"
+  - "explorador de sesiones"
+source:
+  - prisma/models/party.prisma
+  - prisma/models/party-search.prisma
+---
+
+«Búscanos un servidor» es un filtro sobre la tabla de servidores. Los criterios viven en la **party**, no en cada búsqueda, así que el anfitrión los fija una vez, los miembros ven lo que se busca mientras dura la búsqueda y un reintento tras una búsqueda fallida no obliga a nadie a escribirlo todo otra vez.
+
+## Ejecutar una búsqueda
+
+1. Como anfitrión, selecciona **Crear party**. La ventana dice «We'll find the best server for everyone here.»
+2. Elige **Buscar un servidor** para buscar, o **Usar el servidor actual** si ya has fijado uno.
+3. En **¿Qué estamos buscando?**, define cualquiera de estos: continentes, países, categorías, etiquetas, el nombre del servidor contiene, mapa preferido, modo preferido, plazas libres necesarias, máximo de jugadores permitido, solo servidores vacíos, solo servidores oficiales, omitir servidores con contraseña, unirse al ganador automáticamente, preferir servidores tranquilos, solo servidores comprobados recientemente.
+4. Observa las etapas. **Dejar de buscar** cancela. **Jugar aquí** se queda con el servidor que encontró la búsqueda.
+
+Las etapas que se muestran son, en orden: todo lo que pediste; ignorar etiquetas y filtro de nombre; ampliar más allá de tus países elegidos; cualquier región, cualquier categoría; descartar los filtros de población; cualquier sitio con hueco para uno más.
+
+![La ventana Start the party con filtros de continentes, países, categorías, etiquetas, mapa, modo y número de jugadores](/learn/img/parties/start-party-dialog.webp)
+
+## Filtros estrictos
+
+Estos **excluyen** los servidores que no coinciden.
+
+| Criterio | Vacío significa |
+| --- | --- |
+| `matchRegions` | Cualquier lugar |
+| `matchCountryIds` | Cualquier país dentro de las regiones elegidas |
+| `matchCategoryIds` | La categoría propia de la party, si la tiene; si no, cualquiera |
+| `matchTags` | Sin filtro de etiquetas. El servidor debe llevar **todas** las indicadas |
+| `matchKeyword` | Sin filtro de nombre |
+| `matchMinSlots` | `0` significa «suficiente para esta party»: se resuelve al número de miembros en el momento de buscar, así que sigue siendo correcto cuando se une más gente |
+| `matchMaxPlayers` | Sin límite superior de población actual |
+| `matchEmptyOnly` | Desactivado. Activado, solo servidores sin nadie |
+| `matchOfficialOnly` | Desactivado |
+| `matchNoPassword` | **Activado** por defecto: una party no puede entrar en un servidor para el que no tiene credencial, y el anfitrión no tiene dónde ponerla |
+| `matchFreshOnly` | **Activado** por defecto: los datos de consulta del candidato deben ser recientes |
+
+La app no es un criterio porque la party ya tiene una y es inmutable. La categoría es por defecto la de la party; `matchCategoryIds` existe para que el anfitrión pueda **ampliar** más allá de ella.
+
+<Callout type="info" title="Las etiquetas se comparan por nombre, no por id">
+Es lo que escribe un anfitrión y lo que resuelve el sistema de etiquetas. Un id aquí se rompería en cuanto dos apps escribieran igual una etiqueta.
+</Callout>
+
+`matchFreshOnly` está activado porque el sentido de elegir un servidor es que haya sitio cuando llegue la party, y un recuento de jugadores de hace cuatro horas no prueba nada sobre eso.
+
+## Preferencias flexibles
+
+Estas **ordenan** en lugar de excluir.
+
+<Params>
+  <Param name="matchPreferEmpty" type="boolean" default="true">
+    Colocar los servidores tranquilos por encima de los concurridos.
+
+    Activado por defecto, porque una party es un grupo que quiere jugar **junto**, y meter a ocho personas en un servidor con cuarenta desconocidos no es eso. Desactivarlo restaura la preferencia opuesta: la respuesta correcta para un anfitrión que busca una partida a la que *unirse* y no una sala que llenar.
+
+    Distinto de `matchEmptyOnly`, que **rechaza** cualquier cosa con un jugador dentro y a menudo no encuentra nada.
+  </Param>
+  <Param name="matchMapName">
+    Mapa preferido, comparado con el último valor que informó el servidor. Flexible, porque un servidor entre mapas sigue siendo el servidor correcto.
+  </Param>
+  <Param name="matchGameMode">
+    Modo de juego preferido. Flexible, por la misma razón.
+  </Param>
+  <Param name="matchAutoAssign" type="boolean" default="true">
+    Asignar automáticamente el servidor ganador. Desactivado, la búsqueda se ejecuta igualmente e informa de lo que encontró, y el anfitrión elige.
+  </Param>
+</Params>
+
+## La búsqueda se ejecuta en pasadas
+
+Una búsqueda no es una sola consulta. Se ejecuta en **pasadas**, y cada pasada relaja un punto los criterios del anfitrión.
+
+No es relleno para que un indicador de carga parezca ocupado. Un anfitrión que pide un servidor oficial vacío, en un país y con tres etiquetas normalmente no obtendrá nada, y la respuesta honesta no es «no hay servidores», sino *«ninguno cumple todo eso; aquí tienes lo más parecido»*. Recorrer la escalera hace que la ampliación sea **visible** en lugar de ignorar en silencio lo que escribió.
+
+Todos los filtros de comodidad, incluido `matchFreshOnly`, se relajan con la escalera en vez de ser absolutos. Así, un juego cuyos servidores se escanean poco sigue obteniendo una respuesta; solo que con un aviso.
+
+## Por qué una búsqueda es una fila
+
+Una búsqueda tiene un tiempo transcurrido y un estado, y ambos tienen que ser visibles para **todos los miembros** de la party y sobrevivir a la pestaña del navegador que la inició. Por eso se almacena en vez de mantenerse en el estado de un componente.
+
+Las pasadas las impulsa el **sondeo que la ventana ya está haciendo**, no una tarea en segundo plano. Una tarea en segundo plano tendría que sobrevivir a un reinicio del proceso, y una party cuya búsqueda muriera en silencio se quedaría para siempre en la fase de búsqueda sin nada que la reinicie. Una pasada impulsada por sondeo no puede sobrevivir a quien la observa, y la limpieza por inactividad cierra todo lo abandonado.
+
+## Mientras se ejecuta la búsqueda
+
+La fase de la party es `SEARCHING`. Cuando termina, la party pasa a `READY` con un servidor asignado o vuelve a `LOBBY` con un mensaje que dice qué se encontró.
+
+<Related>
+- [Ciclo de vida](/learn/parties/lifecycle)
+- [Cómo funciona el escaneo](/learn/servers/scanning) — de dónde viene la frescura de los datos
+</Related>

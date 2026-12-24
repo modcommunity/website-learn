@@ -1,0 +1,160 @@
+---
+title: gs-ui
+description: "Schermen, HUD en menu's zonder art-assets: een schermstapel die z-volgorde, invoerblokkering en muismodus op één plek afleidt, een instellingenpaneel dat uit elke GSConfig wordt gegenereerd en een toetsenherindeler met conflictdetectie."
+navTitle: gs-ui
+order: 420
+keywords:
+  - "UI"
+  - "HUD"
+  - "menu"
+  - "screen"
+  - "pause"
+  - "settings"
+  - "keybinds"
+  - "rebind"
+  - "crosshair"
+  - "scoreboard"
+  - "theme"
+source:
+  - dev02:godot/gs-ui/README.md
+  - dev02:godot/gs-ui/CLAUDE.md
+  - dev02:godot/gs-ui/docs/hud.md
+  - dev02:godot/gs-ui/docs/screens.md
+---
+
+Vereist `gs-core`.
+
+```gdscript
+var stack := GSScreenStack.new()
+add_child(stack)
+stack.register(pause_menu)
+stack.register(settings_screen)
+
+hud.bind_stack(stack)
+settings_panel.bind(server_config)
+health_bar.bind(func(): return health.health)
+```
+
+## Twee ideeën
+
+**Vier dingen moeten overeenkomen, en ze staan meestal op vier plekken.**
+Z-volgorde, invoerblokkering, muisvergrendeling en de terugtoets zijn elk afzonderlijk eenvoudig.
+De bug is een pauzemenu dat zichtbaar is maar geen focus heeft, een scorebord dat
+de muis vangt, of een Escape-toets die twee schermen tegelijk sluit.
+`GSScreenStack` leidt alle vier af uit één stapel, bij elke wijziging.
+
+**Er zit geen art bij en het importeert niets.** Geen textures, geen fonts, geen nine-patches,
+en geen kennis van `gs-match` of `gs-combat`. Het thema wordt gegenereerd uit
+`StyleBoxFlat`s; de killfeed neemt gekleurde tekstfragmenten; het scorebord
+neemt rijen van dictionaries.
+
+## Wat er in de doos zit
+
+| | |
+| --- | --- |
+| `GSScreenStack` / `GSScreen` | Wat open is, in welke volgorde, en wie de invoer krijgt. |
+| `GSUiTheme` | Een heel `Theme` uit een palet en een schaal. Geen assets. |
+| `GSHud` / `GSHudWidget` | De altijd zichtbare laag, en widgets die *trekken* in plaats van gevuld te worden. |
+| `GSStatBar` | Gezondheid, pantser, munitie. Vloeiende balk, getal zonder easing. |
+| `GSCrosshair` | Opent met de werkelijke spreidingshoek via de werkelijke cameraprojectie. |
+| `GSStarfield` | Een parallax-sterrenveld getekend in elk `CanvasItem`. Via hashing, dus er wordt niets opgeslagen. |
+| `GSFeedView` | Een begrensde, vanzelf verlopende lijst gekleurde fragmenten. Killfeed en chat. |
+| `GSChatWindow` | Een chatvenster: een vervagend logboek, een invoerregel en een toets die het opent. Het voert `!sm` en `/sm` zelf uit (ze worden nooit als chat verzonden) en laat sprekers weg die de speler voor zichzelf heeft gedempt; `self_mute_enabled` zet dat uit. |
+| `GSTableView` | Rijen en kolommen. Scorebord, serverbrowser, banlijst. |
+| `GSSettingsPanel` | Bouwt zichzelf op uit een `GSConfig`. Toont nooit een geheim. |
+| `GSBindingsPanel` | Herindelen, conflictdetectie en een bestand dat een herstart overleeft. |
+| `GSHudPiece` en de oogopslag-onderdelen | `GSVitals`, `GSAmmoCounter`, `GSScoreStrip`, `GSHitMarker`, `GSDamageNumbers`, `GSKeyPrompt`, `GSKeyHints`: de HUD die een speler in één oogopslag leest. Waarden erin, themakleuren, vette tekst met omlijning die leesbaar blijft op een lichte map. |
+| `GSInputBinding` | Eén toewijzing als korte string (`"Y"`, `"Shift+A"`, `"Mouse 1"`) en terug. Het wiel en de zijknoppen hebben namen ("Wheel up", "Mouse back"), en een oude opgeslagen "Mouse 4" wordt nog gelezen. |
+| `GSBallotPanel` | Een stemming op de HUD: genummerde opties kies je met een cijfertoets of een klik, een aftelling, en de avatar van elke stemmer schuift naar de gekozen rij. Neemt de dictionary die `GSVoteBallotView` van [`gs-vote`](/learn/godot/addons/gs-vote) bouwt en zendt `chosen` uit; het noemt geen gs-vote-klasse. |
+
+## De oogopslag-onderdelen en de donkere HUD
+
+De onderdelen tekenen uit wat ze krijgen aangereikt (`show_vitals`, `show_ammo`, `show_clock`, `flash`, `add`), nooit uit een spelobject, dus een test stuurt er een afzonderlijk aan. Hun kleuren zijn themakleuren op het type `GSHudPiece` (`COLOUR_KEYS`), en een ontbrekende valt terug op `GSHudPiece.DEFAULTS`, dus ze hebben geen thema nodig. **Standaard is de HUD donker**: diepe platen, witte woorden met zwarte rand, donkere toetskappen. Een lichte look is een thema dat een speler kiest, niet de standaard.
+
+`GSHudPiece.theme_from(colours, constants)` bouwt het `Theme` dat een spel op de node boven zijn onderdelen zet. Elk onderdeel leest zijn kleuren bij het tekenen, dus een nieuwe instellen herstijlt de hele laag live zonder iets opnieuw te bouwen; gewone `Label`s onder die node krijgen ook de tekstkleur van het thema, omlijnd in zijn inktkleur. `GSHud.user_scale` vermenigvuldigt de passing van de HUD op het beeld (de grootte-instelling van een speler), en `GSHud.fit_control` doet hetzelfde voor een gewone `Control`-root.
+
+Een onderdeel dat een zichtbaar lid van de groep `gs_hud_cover` tegenkomt (een `GSBallotPanel` sluit zich erbij aan) dimt, verbergt zich of doet niets, afhankelijk van `cover_mode`, zodat een stemming nooit boven op de munitie ligt.
+
+`GSCrosshair` vervaagt terwijl de speler door het vizier mikt: geef hem `aim_source` of roep `set_aim()` aan, en stel `aim_fade_sec` en `aim_opacity` af.
+
+## `GSSettingsPanel` leest de config die je al schreef
+
+Elke addon beschrijft zijn instellingen al (sleutels, types, bereiken, enum-keuzes,
+groepen en welke geheim zijn) in `@export`-annotaties. Een met de hand gebouwd instellingenscherm
+herhaalt dat allemaal en drijft er dan veld voor veld van af, tot er
+een instelling bestaat die geen scherm kan bereiken.
+
+Dus leest dit de config en bouwt de bedieningselementen. Het respecteert
+`sensitive_keys()`, om dezelfde reden waarom `GSConfig` geheimen uit de
+omgeving en argv weigert: ze belanden in screenshots en geplakte bugrapporten.
+
+Wijzigingen worden vastgehouden tot `apply()`, en **een ongeldige set wordt volledig teruggedraaid**:
+de helft toepassen laat de config achter in een toestand die niemand koos, en de speler
+kan niet zien welke helft het heeft overleefd.
+
+## Widgets trekken
+
+Een gezondheidsbalk op een signaal `health_changed` mist de wijziging die plaatsvond
+voordat hij bestond, en vuurt vier keer als er in één tick vier dingen veranderen.
+Een `GSHudWidget` houdt een `Callable` vast die de waarde leest, met een begrenzing: standaard tien
+keer per seconde, sneller dan iemand kan lezen, met een
+directe route voor alles waarbij te laat een leugen is.
+
+## Het richtkruis doet de projectie
+
+`gap_pixels()` is `half_viewport_height / tan(fov/2)` (de brandpuntsafstand in
+pixels) maal `tan(spread)`. Een richtkruis dat met een willekeurige hoeveelheid opent is
+erger dan een vast: het vertelt de speler vol vertrouwen en onjuist waar
+zijn schoten terechtkomen.
+
+## Waar een game inplugt
+
+<Params>
+  <Param name="GSScreen-subklasse">
+    `_screen_id`, `_on_push`, `_on_pop`, `_on_cover`, `_on_reveal`, `_can_pop`.
+    Gebruik `_can_pop` spaarzaam: een scherm dat weigert te sluiten is een scherm waarin
+    een speler vast kan zitten, en een Escape-toets die niets doet is
+    niet van een bug te onderscheiden.
+  </Param>
+  <Param name="GSHudWidget-subklasse + bron" type="Callable">
+    `_on_value(current)` en de `Callable` die hem leest.
+    `GSStatBar.max_source` is de tweede.
+  </Param>
+  <Param name="GSUiTheme, of je eigen Theme">
+    Een palet en een schaal, of vervang het helemaal. `gs-ui` levert bewust
+    geen art mee.
+  </Param>
+  <Param name="Niets, voor een instellingenscherm">
+    `GSSettingsPanel.bind(config)`. Dat is de hele integratie.
+  </Param>
+  <Param name="Signalen">
+    `screen_pushed`, `screen_popped`, `top_changed`, `menu_state_changed`,
+    `pushed`, `popped`, `covered`, `revealed`, `close_requested`, `refreshed`,
+    `line_added`, `line_expired`, `row_activated`, `setting_changed`,
+    `applied`, `apply_failed`, `capture_started`, `capture_ended`,
+    `binding_changed`, `binding_refused`.
+  </Param>
+</Params>
+
+<Callout type="warning" title="`set_anchors_preset` stelt geen offsets in">
+Een in code gebouwde `Control` houdt de grootte nul waarmee hij is gemaakt, zodat een hele
+interface in niets wordt opgemaakt en **onzichtbaar is terwijl hij volgens elke
+eigenschap juist is geconfigureerd**. Deze addon leverde er vijf tegelijk; elk
+scherm dat hij ooit had gehuisvest was 0 × 0 tenzij zijn host het toevallig een maat gaf, en
+niets in de suite mat een maat.
+
+De algemene les: een interface is het ene deel van deze verzameling waarvan de bugs
+onzichtbaar zijn voor assertions. Render een frame en bekijk het.
+</Callout>
+
+<Callout type="info" title="Open schermen moeten na gesloten schermen sorteren">
+De stapel telt vanaf nul, waardoor *gesloten* schermen in de volgorde van broers en zussen na
+open schermen komen. Onzichtbaar zolang gesloten schermen verborgen zijn, en fout zodra een
+host een ander kind toevoegt.
+</Callout>
+
+<Related>
+- [`gs-core`](/learn/godot/addons/gs-core): de `GSConfig` die het paneel leest
+- [`gs-match`](/learn/godot/addons/gs-match): waarmee een scorebord wordt gevoed
+- [`gs-timer`](/learn/godot/addons/gs-timer): dat zijn eigen HUD meebrengt
+</Related>

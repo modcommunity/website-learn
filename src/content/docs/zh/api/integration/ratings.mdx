@@ -1,0 +1,164 @@
+---
+title: "技术评分"
+description: "声明游戏的匹配队列、提交已结束的对局，并为匹配器读回评分——带团队扩展的 Glicko-2，由网站计算。"
+navTitle: "技术评分"
+order: 45
+badge: new
+keywords:
+  - "rating"
+  - "elo"
+  - "glicko"
+  - "glicko-2"
+  - "mmr"
+  - "skill"
+  - "ranked"
+  - "matchmaking"
+  - "playlist"
+  - "queue"
+  - "gs-matchmaking"
+source:
+  - docs/api/integration-api.md
+  - src/app/api/integration/v1/rating
+  - src/types/rating/glicko2.ts
+  - src/types/integration/rating.ts
+---
+
+游戏的**匹配器**——运行在大厅服务器中的 [gs-matchmaking](/learn/godot/addons/gs-matchmaking) 的 `GSMatchmaker`——决定谁和谁对战。网站保存它据以决定的评分。
+
+<Callout type="info" title="与队伍匹配不是一回事">
+网站自带的[队伍匹配](/learn/parties/matchmaking)为队伍寻找一个可玩的**服务器**。评分决定的是**谁和谁对战**。两者互不查询。
+</Callout>
+
+这三个路由沿用了[统计](/learn/api/integration/stats)路由的形式，并遵循同样的两条规则：
+
+- **归属来自凭据**，绝不来自请求内容。作用域为应用或其服务器以外任何对象的凭据都会被拒绝。
+- **`player` 是凭据在其作用域内的化名**——[玩家键](/learn/api/integration/avatars#玩家密钥)——绝不是网站用户 id。
+
+## 网站评分，你上报
+
+结果包含谁在哪一方、各自参与了对局多少、谁中途离开以及每一方的名次。**其中不带任何评分。** 服务器计算新评分并返回。
+
+规则是公开发表的 **Glicko-2**（Glickman 2012，波动率使用 Illinois 迭代），τ 为 0.5（除非播放列表自行设定），按场评分，外加下文的团队扩展。
+
+<Callout type="warning" title="规则在两处运行">
+没有网站时在游戏里运行，这里也运行。两者都用同一组参考数值检验——网站的 `glicko2` 测试和插件的 `matchmaking_selftest.gd`。一方修改规则，另一方必须同步修改，否则游戏的离线评分和在线评分会悄然不一致。
+</Callout>
+
+<Details title="参考数值">
+
+- 1500 ±200（σ 0.06），战胜 1400 ±30、输给 1550 ±100 和 1700 ±300，得到 **1464.0507 ±151.5165，σ 0.059996**——这是 Glickman 本人的示例。
+- 一个 2000 分的玩家与两个 1000 分玩家同队，按预期输给三个 1500 分玩家，变动约 **6** 分。朴素的团队扩展会变动约 20 分。
+
+</Details>
+
+### 团队
+
+每个玩家对其他每一方按**一个对手**评分，该对手的评分为那一方的平均值，**再按该玩家与本方平均值的差距平移**，偏差取那一方偏差的均方根。
+
+这样同一方的每个玩家看到的都是由两方平均值预测的期望——被弱队友拖累的强玩家不会因人人都预料到的失败而受罚——而各自变动多少仍取决于自身偏差：新手变动大，老手变动小。
+
+混战即每一方只有一人。
+
+### 参与度与中途离开者
+
+<Params>
+  <Param name="participation">
+    0 到 1（默认 1），用于加权玩家的结果。低于 **0.25**（播放列表 `minParticipation` 的默认值）的玩家完全不评分，也不计一场——最后一分钟才加入不应算作打过一场。
+  </Param>
+  <Param name="leaver">
+    按**完整权重评分，且其所在方排在最后**——并且只从这次计算中取离开者那一行。离开并非没有代价，但也不会拖累留下的队友。
+  </Param>
+  <Param name="长期未上线">
+    评分偏差在使用前会随不活跃时间扩大——默认每闲置 14 天为一个评分周期（播放列表的 `ratingPeriodDays`）。一年后回来的人重新变得不确定，变动幅度也随之增大。
+  </Param>
+</Params>
+
+## 声明队列
+
+<Endpoint method="POST" path="/api/integration/v1/rating/define" auth="Integration" scope="RATING_WRITE">
+此应用或服务器运行的队列。幂等——启动时发送整个列表。
+</Endpoint>
+
+```json
+{
+  "playlists": [
+    { "id": "ranked5", "name": "Ranked 5v5", "game": "fatal-contact", "teams": 2, "teamSize": 5, "ranked": true, "placementGames": 10 }
+  ],
+  "ts": 1790000000,
+  "nonce": "…"
+}
+```
+
+```json
+{ "ok": true, "created": 1, "updated": 0 }
+```
+
+每次请求最多 25 个，每个所有者最多 50 个；超过所有者上限时，`refused[]` 会列出未接受的项。每个播放列表中，`id` 是最多 64 个字符的标识符，`name` 为 1 到 120，`game` 最多 64，`teams` 为 1 到 64（默认 2），`teamSize` 为 1 到 64（默认 1），`ranked` 默认 `true`，`placementGames` 默认 0（最多 1,000）。四个可选调节字段，省略时保留已存值：`tau`（大于 0，至多 3；0.5）、`ratingPeriodDays`（大于 0，至多 3,650；14）、`minParticipation`（0 到 1；0.25）和 `leaverTakesLoss`（默认 `true`）。`define` 和 `submit` 接受 `POST` 和 `PUT`；读取仅支持 `GET`。既未绑定应用也未绑定其服务器的凭据返回 `400`。
+
+**非排位**队列会被记录但从不评分：其结果会被接受且不改变任何内容。这样匹配器可以以相同方式提交每场对局，把决定权交给播放列表；响应为 `ratings: {}`。
+
+## 提交对局
+
+<Endpoint method="POST" path="/api/integration/v1/rating/submit" auth="Integration" scope="RATING_WRITE">
+一场已结束的对局。
+</Endpoint>
+
+```json
+{
+  "playlist": "ranked5",
+  "matchId": "3f9c2a…",
+  "sides": [
+    [ { "player": "k7Qx…", "participation": 1.0, "leaver": false } ],
+    [ { "player": "Zp2m…", "participation": 0.6, "leaver": true } ]
+  ],
+  "placements": [1, 2],
+  "ts": 1790000000,
+  "nonce": "…"
+}
+```
+
+```json
+{ "ok": true, "ratings": { "k7Qx…": { "rating": 1662.3, "deviation": 290.3, "volatility": 0.06, "games": 1, "last_played": 1790000000 } } }
+```
+
+`ratings` 包含本场评分的所有人——低于参与度下限的玩家不会出现。键与 `GSMmRating.to_dict` 一致，包括以 Unix 秒表示的 `last_played`，因此插件可直接存储响应。
+
+`placements` 每一方一项；数值越小越好，相等为平局。至少两方、最多 64 方，每方最多 64 名玩家、总计最多 128 名，且每个玩家只能出现一次。`matchId` 最多 128 个字符，可含字母、数字、点、下划线、冒号和连字符。
+
+<Callout type="warning" title="按 matchId 幂等">
+同一场对局提交两次只评分**一次**：第二次响应返回玩家当前的评分，并带有 `"duplicate": true`。没有收到回复的匹配器会重发——而重复评分会让所有参与者变动两次且不会有任何报错。对局 id 会记忆 90 天，因此请保证其唯一性超过这个期限。
+</Callout>
+
+| 拒绝 | 情形 |
+| --- | --- |
+| `404` | 播放列表从未定义 |
+| `400` | 对局与播放列表不符：方数多于其 `teams`，或某一方人数超过其 `teamSize`（消息会指明是哪一种），`placements` 与方数不一致，或某个 `player` 提交了两次 |
+| `400` | 形如 gs-auth **账户** uid（`backbone:…`）的 `player`。插件会在它离开服务器之前拒绝，理由与 [gs-stats](/learn/godot/addons/gs-stats) 相同：在这里使用账户 id 会让任何游戏都能跨平台关联同一玩家 |
+
+## 读取评分
+
+<Endpoint method="GET" path="/api/integration/v1/rating/players" auth="Integration" scope="RATING_READ">
+即将入队玩家的当前评分。`playlist` 和 `players` 均为必填；最多 100 名玩家，以逗号分隔。未知的播放列表返回 `404`。
+</Endpoint>
+
+```
+GET /api/integration/v1/rating/players?playlist=ranked5&players=k7Qx…,Zp2m…
+```
+
+```json
+{ "ok": true, "ratings": { "k7Qx…": { "rating": 1662.3, "deviation": 290.3, "volatility": 0.06, "games": 1, "last_played": 1790000000 } } }
+```
+
+这样匹配器在组局前可以让自己的存储保持最新。
+
+- **按存储原样返回，不做衰减。** 每条评分都带有 `last_played`，匹配器在读取时进行衰减，与处理自己的存储一样——因此偏差扩大只在一处应用一次。
+- **在该播放列表上没有评分的玩家不会出现**，匹配器将其视为“新玩家”。
+
+读取是与写入分开的作用域，理由与[每一对作用域](/learn/api/integration#scopes)相同：只负责让玩家排队的大厅不应能够提交结果。
+
+<Related>
+- [gs-matchmaking](/learn/godot/addons/gs-matchmaking)
+- [统计](/learn/api/integration/stats)
+- [排行榜](/learn/api/integration/leaderboards)
+- [队伍匹配](/learn/parties/matchmaking)——寻找服务器，而非对手
+</Related>

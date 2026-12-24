@@ -1,0 +1,266 @@
+---
+title: gs-player-controller
+description: "Tudo o que conduz um jogador: o contrato de intenção e olhar que todos os controladores partilham, um modelo de movimento na primeira pessoa feito para ser previsto e reconciliado, um rig orbital na terceira pessoa e o comutador que passa o controlo de um para o outro."
+navTitle: gs-player-controller
+order: 30
+badge: new
+keywords:
+  - "movement"
+  - "controller"
+  - "first person"
+  - "third person"
+  - "FPS"
+  - "strafe"
+  - "bhop"
+  - "bunny hop"
+  - "surf"
+  - "air control"
+  - "stair step"
+  - "crouch"
+  - "camera"
+  - "orbit"
+  - "spring arm"
+  - "touch controls"
+  - "gs-fps-controller"
+source:
+  - dev02:godot/gs-player-controller/README.md
+  - dev02:godot/gs-player-controller/CLAUDE.md
+  - dev02:godot/gs-player-controller/docs/extending.md
+  - dev02:godot/gs-player-controller/docs/motor.md
+  - dev02:godot/gs-player-controller/docs/design.md
+  - dev02:godot/gs-player-controller/docs/networking.md
+---
+
+**O que é.** A camada entre a entrada de um jogador e o corpo de um jogador: transforma «avançar, saltar, olhar para a esquerda» em movimento da mesma forma no cliente que o prevê e no servidor que o verifica.
+
+**Quando o usar.** Quer uma personagem na primeira ou na terceira pessoa pronta para multijogador, com uma sensação de movimento que possa afinar a partir de um ficheiro. Para um jogo visto de cima ou propulsionado, use antes o [gs-2d](/learn/godot/addons/gs-2d).
+
+**Configuração mínima.** Um `CharacterBody3D` com um collider, uma cabeça com uma câmara e dois nós filhos. Nada é ligado à mão: a view encontra a câmara pelo tipo e o controlador encontra o collider e a view da mesma forma.
+
+```
+Player (CharacterBody3D)
+ ├── Collision   (CollisionShape3D)
+ ├── Head        (Node3D)
+ │    └── Camera (Camera3D)
+ ├── View        (GSFpsView)
+ └── Controller  (GSFpsController)
+```
+
+Em detalhe, o `gs-player-controller` traz uma base abstrata, um modelo de movimento na primeira pessoa escrito para ser previsto e reconciliado, um rig orbital na terceira pessoa e um comutador que passa o controlo de um para o outro.
+
+```
+addons/gs_player_controller/
+  core/  nodes/    the contract: intent, look, the abstract base, the switch
+  fp/              first-person movement
+  tp/              third-person movement, and the camera rig
+```
+
+Requer `gs-core` e `gs-player`. O `gs-net` é opcional e nunca é importado. Um jogo que só queira uma metade pode apagar a outra pasta: o plugin ignora um tipo de nó cujo script não exista.
+
+<Callout type="info" title="`fp/` era o addon `gs-fps-controller`">
+Nenhum `class_name` mudou: `GSFpsController`, `GSFpsMotor`, `GSFpsTunables` e os restantes. O `class_name` é global no Godot, pelo que mudar o nome de um parte todos os projetos que o tenham instalado, e `GSFps` continua a dizer o que é.
+</Callout>
+
+## O contrato que todos os controladores partilham
+
+### Intenção
+
+Uma intenção é o que o jogador pediu, não a tecla que premiu nem o que acontece em resultado disso. Um amostrador produz-nas, um controlador consome-as, uma repetição devolve as mesmas e um servidor recebe-as pela rede sem nunca ver um teclado.
+
+```gdscript
+var intent := GSPlayerIntent.make(Vector2(0, 1), GSPlayerIntent.Btn.JUMP, tick)
+intent.view_yaw = look.yaw
+controller.simulate(intent, delta)
+```
+
+`diff_from(previous_buttons)` preenche `pressed` e `released`, porque um salto é um flanco e um sprint é um nível, e um controlador que calculasse flancos sozinho precisaria do comando anterior, que uma repetição sem estado não tem.
+
+<Callout type="warning" title="O delta do olhar não vai pela rede">
+Um servidor que integrasse os deltas de um cliente estaria a reconstruir um ângulo que o cliente já conhece, a um pacote perdido de discordar dele para sempre. O cliente envia para onde está a olhar; o servidor limita e aceita.
+</Callout>
+
+### Olhar
+
+`GSPlayerLook` guarda os ângulos de vista e as regras de sensibilidade.
+
+```gdscript
+look.apply(mouse_delta)          # sensitivity, inversion, zoom
+camera.basis = look.basis()      # yaw then pitch
+body.basis   = look.body_basis() # yaw only
+velocity     = look.move_direction(intent.move) * speed
+```
+
+Existe para evitar três erros fáceis de cometer e difíceis de ver:
+
+- **O pitch é limitado; o yaw dá a volta.** Limitar o yaw impede o jogador de se virar; deixar o pitch dar a volta permite-lhe olhar através dos próprios pés.
+- **A volta é delimitada.** Um yaw que só acumula perde precisão de vírgula flutuante numa sessão longa, e o sintoma é um rato cada vez menos preciso quanto mais tempo o servidor estiver ligado.
+- **A sensibilidade multiplica o delta, não o ângulo.** Aplicada ao ângulo, a vista salta sempre que a definição muda.
+
+`forward_flat()` é distinto de `forward()` para que um jogador a olhar para o chão continue a avançar, e `move_direction` está aqui para que dois controladores não possam discordar sobre qual componente é X.
+
+### O comutador
+
+```
+GSPlayer
+  GSPlayerControllerSwitch    default_controller = &"fp"
+  GSFpsController             controller_id = &"fp"
+  GSTpsController             controller_id = &"tp"
+```
+
+Sem ele, dois controladores leem a entrada e ambos escrevem a transformação do corpo, e qual deles ganha depende da ordem dos filhos.
+
+A passagem transporta exatamente quatro coisas: **posição, velocidade, yaw e pitch**. Não o estado do controlador que sai: o estado de um motor na primeira pessoa e o de um na terceira pessoa não têm nada em comum, e sair de um veículo não deve repor o air-strafe a meio. Corre *depois* do `_on_activated` do controlador que entra, porque é aí que um controlador reinicia o seu motor.
+
+`set_input_enabled(false)` congela todos os controladores, não apenas o ativo, e um controlador congelado continua a fazer tick: `simulate()` aplica uma intenção vazia em vez de saltar o passo, pelo que um jogador congelado continua a cair e a deslizar até parar em vez de ficar suspenso no ar.
+
+## A metade na primeira pessoa
+
+A simulação é uma função pura de `(state, command, delta, world)`, que é o que permite a um cliente aplicar a entrada de imediato e a um servidor corrigi-la uma ida e volta depois sem os dois discordarem. Faz o seu próprio collide-and-slide, porque o bunny-hop e o surf são consequências exatamente da forma como o deslizamento funciona.
+
+```
+Player (CharacterBody3D)
+ ├── Collision   (CollisionShape3D)
+ ├── Head        (Node3D)
+ │    └── Camera (Camera3D)
+ ├── View        (GSFpsView)
+ └── Controller  (GSFpsController)
+```
+
+Nada é ligado à mão: a view encontra a câmara pelo tipo e o controlador encontra o collider e a view da mesma forma, cada um através de um `GSNodeRef` que pode substituir no inspetor.
+
+### O que contém
+
+| | |
+| --- | --- |
+| `GSFpsCommand` | Um tick de intenção do jogador. Compactado em 49 bits. |
+| `GSFpsState` | Tudo o que a simulação transporta entre ticks. Capturar, repor, comparar. |
+| `GSFpsTunables` | Cada número do movimento, em camadas: predefinições < JSON < `GS_FPS_*` < `--fps-*`. |
+| `GSFpsMotor` | A simulação. Determinística, sem globais do motor, sem leitura de entrada. |
+| `GSFpsBody` | As consultas de colisão de que o motor precisa. `GSFpsPhysicsBody` para geometria real, `GSFpsFlatBody` para testes. |
+| `GSFpsController` | O nó. Conduz o motor, escreve na cena, redimensiona o collider. |
+| `GSFpsView` | Câmara, pitch, altura agachado, FOV de velocidade. Apenas cosmético, à taxa de fotogramas. `external_offset` suaviza uma correção de previsão no olho; `external_angles` (graus: pitch, yaw, roll) soma à câmara o view punch de uma arma sem tocar na pontaria simulada. |
+| `GSFpsSampler` | De dispositivos para comandos. A única coisa que lê o teclado. |
+| `GSFpsTouchSampler` | Comandos a partir do toque, para telemóveis e navegador. Sem arte nem disposição. |
+| `GSFpsNetSync` | O que replicar e com que precisão, sem importar o `gs-net`. |
+| `GSFpsStats` | Qualidade do strafe, sincronia, tempo no ar: o que um HUD de movimento mostra. |
+
+### Comportamento do movimento
+
+Tudo o que se segue resulta de uma única função de aceleração em vez de casos especiais, e cada valor está em `GSFpsTunables`.
+
+| | |
+| --- | --- |
+| Air-strafe, bunny-hop | A aceleração no ar é limitada em `max_air_wish_speed` (1 m/s), medida como projeção na direção pretendida, pelo que virar enquanto se faz strafe aumenta a velocidade. `0` desativa. |
+| Surf | As inclinações acentuadas são paredes. `_slide` guarda cada plano tocado durante um movimento e escolhe uma direção que satisfaça todos, pelo que uma junção de rampas a 20 m/s desliza ao longo do vinco em vez de parar de repente, e um surfista encostado a um talude continua a deslizar por ele em vez de ficar suspenso no ar a toda a velocidade. |
+| Inclinações caminháveis | Tudo abaixo de `max_slope_angle` é chão: pode-se subir, um salto a partir dele continua a descolar, aterrar nele a subir coloca-o no chão, e a crista de uma rampa não o lança no ar. |
+| Subir degraus | `step_height` é um teto rígido medido a partir do chão onde está, não dos pés: um lancil abaixo é subido, a andar ou a correr, sem o projetar no ar, e um lancil um centímetro acima é uma parede a qualquer velocidade. Também recusado quando não há onde pousar atrás do degrau. |
+| Agachar | Redimensiona o collider, mantém os pés no sítio no chão e a cabeça no sítio no ar, e recusa levantar-se sob um teto baixo. |
+| Coyote time, buffer de salto | Ambos configuráveis, ambos desligados a zero. |
+| Aderência ao chão | Para que descer rampas e escadas não dê física aérea tick sim, tick não. |
+| Correr na parede, salto de parede, deslizar na parede | Desligados por predefinição: `wall_run_enabled` e `wall_jump_enabled` em `GSFpsTunables`. Uma corrida precisa de `wall_run_min_speed` ao longo da parede e termina abaixo de `wall_run_end_speed` ou após `wall_run_max_time`; entretanto a gravidade desce para `wall_run_gravity_scale`. `wall_slide_speed` é a descida controlada em que uma corrida terminada decai, e `wall_jump_max_per_wall` e `wall_jump_max_per_air` limitam os saltos. Uma parede ao seu lado tem prioridade sobre uma face mais próxima atrás. Faz parte do motor determinístico, pelo que a previsão a repete. |
+
+<Callout type="warning" title="Construa a geometria do nível em função de `step_height`, não à volta dele">
+Até ao fim de setembro de 2026, um corredor suficientemente rápido podia subir com a base arredondada da cápsula pelo canto de um lancil e vencer lancis muito acima de `step_height`, e até um lancil baixo atirava um corredor meio metro ao ar. Ambos estão corrigidos, pelo que um mapa que dependesse de um deles (uma «parede» pouco acima de `step_height`, um parapeito só alcançável em sprint) comporta-se agora de forma diferente. Se uma barreira deve parar os jogadores, faça-a mais alta do que `step_height`; se a devem escalar, faça-a mais baixa.
+</Callout>
+
+**Até onde vai um salto é uma pergunta para o addon.** `GSFpsTunables` responde-a a partir dos seus próprios números: `jump_apex()`, `climb_limit(margin)`, `jump_airtime(rise)` e `jump_reach(rise, speed)`, mais as estáticas `airtime_for` e `reach_for` para um mapa que guarde constantes em vez de tunables. Uma subida inalcançável responde `0.0` / `-1.0`. Quatro jogos tinham cada um transportado a mesma aritmética sobre cópias próprias de três destes números, com uma verificação de que a cópia coincidia, e um deles publicou um tempo de voo de salto em plano que o motor não atingia na realidade. Pergunte aos tunables ao dispor vãos e parapeitos.
+
+### Regras, um segundo motor e o corpo desenhado
+
+O addon tem um nível de API (`LEVEL` em `gs_player_controller_api.gd` do addon, atualmente 5, lido através do `GSAddonApi` do gs-core); um jogo que precise de uma funcionalidade mais recente verifica isso em vez da versão do addon.
+
+- **`mp_forceview`** (`GSPlayerViewRules`, API 2): 0 deixa a tecla de vista ao jogador, 1 força a primeira pessoa, 2 força a terceira pessoa. O servidor decide porque uma câmara na terceira pessoa vê para lá das esquinas; o braço da câmara é o `GSCameraBoom` do gs-core.
+- **`mp_solidplayers`** (`GSPlayerBodyRules`, API 2): os outros jogadores param um varrimento. `GSFpsBody.pass_out_mask`, definido através de `GSFpsController.set_pass_out_layers()`, indica camadas em que um jogador para mas onde nunca fica preso, pelo que dois jogadores colocados no mesmo ponto se afastam em vez de ficarem parados para sempre.
+- **`GSFpsSimulator`** (API 3): um segundo motor sobre uma cópia do corpo de um jogador, obtido de `GSFpsController.simulator()`, para um bot que planeia com antecedência. Nunca toca no jogador real.
+- **`GSFpsViewMotion`** (API 4): os sinais de movimento da vista sem nós. `body_roll()` e `body_yaw()` com os campos `wall_run_body_roll`, `wall_run_body_yaw` e `wall_run_body_response` dão a um corpo desenhado a sua pose numa parede; o `GSFpsView` exporta-os e reencaminha-os.
+- **Roda do rato para saltar** (API 5): o `GSFpsSampler` retém as pressões entre amostragens, pelo que um passo da roda atribuído ao salto é exatamente uma pressão de salto num comando. Dê-lhe cada evento através de `handle_event`.
+
+### Onde um jogo se liga
+
+Cinco ganchos, nenhum precisa de um fork. Os três primeiros fazem parte da simulação, pelo que os três são replicados e sobrevivem a uma repetição de previsão.
+
+<Params>
+  <Param name="GSFpsSurface in a GSFpsSurfaceSet">
+    Movimento por superfície: gelo, lama, tapetes rolantes, carris onde não se pode estar. Marque um collider com `gs_fps_surface = "ice"` ou coloque-o num grupo `surface_ice`.
+
+    As superfícies guardam **multiplicadores, nunca valores absolutos**, pelo que voltar a afinar o movimento base arrasta todas as superfícies. São resolvidas a partir de algo que ambas as máquinas veem, nunca do id de instância de um collider, que difere entre processos.
+  </Param>
+  <Param name="GSFpsModifier">
+    Uma alteração temporária: escalas de velocidade, aceleração, aceleração no ar, atrito, gravidade e salto; `deny_jump`, `deny_crouch`, `deny_move`; e um `impulse`. Plataformas de velocidade, campos de abrandamento, atordoamentos, lançadores. `duration_sec` e `refreshable` decidem como termina.
+
+    O **noclip, o congelamento, a velocidade e a gravidade** de um administrador também são modificadores: `GSFpsAdminModifiers`, por trás de `GSFpsController.admin_abilities`, que é o que as ferramentas ao vivo do [gs-moderation](/learn/godot/addons/gs-moderation) controlam. `forces_noclip` sobrepõe-se ao bloqueio de habilidade, e o voo em noclip respeita `deny_move`, pelo que um jogador congelado continua congelado em noclip.
+  </Param>
+  <Param name="Subclasse de GSFpsMoveMode">
+    Uma forma inteiramente nova de se mover (uma escada, água, um gancho) usando a colisão e a aceleração do próprio motor. `_name`, `_enter`, `_exit`, `_simulate`, `_uses_crouch`.
+  </Param>
+  <Param name="GSFpsSampler / GSFpsTouchSampler">
+    De dispositivos para comandos, e o único local onde a entrada é lida. Ou construa manualmente um `GSFpsCommand` para um bot ou a reprodução de uma demo: o motor não nota a diferença.
+  </Param>
+  <Param name="GSFpsStyle">
+    Uma variação com nome: de lado, meio de lado, para trás, gravidade baixa, prebhop. Interruptores de salto, escalas de gravidade e velocidade, aceleração no ar, uma escala de tempo, bloqueio de teclas e limites de prespeed e de velocidade. `apply_to(tunables)` produz o conjunto transformado; combine com um [`GSTimerStyle`](/learn/godot/addons/gs-timer) com o mesmo id para estilos classificados.
+  </Param>
+  <Param name="Sinais">
+    `simulated`, `jumped`, `landed`, `crouch_changed`, `mode_changed`, `surface_changed`, `stepped_up`, `modifier_added`, `modifier_removed`.
+  </Param>
+</Params>
+
+### Rede
+
+A metade na primeira pessoa não depende do `gs-net` nem o nomeia. Em vez disso, fornece a parte difícil: uma simulação que se reproduz exatamente quando repetida, um comando que cabe em 49 bits, um objeto de estado sem nada de fora e o `GSFpsNetSync`, que descreve o que replicar **como dados**: nomes de propriedades e tipos em cadeias de texto, que uma ponte resolve. Ligar os dois são cerca de trinta linhas no seu jogo.
+
+<Callout type="warning" title="Os poderes de administrador têm de ser modificadores, ou há efeito de elástico">
+A implementação óbvia de um noclip de administrador é um servidor que define `state.mode = NOCLIP`. O cliente nunca previu isso, pelo que em cada tick repetido o seu próprio bloqueio de noclip o desfaz e o jogador salta para trás e para a frente. O conjunto de modificadores ativos já está no estado replicado e já é reposto por um rewind, pelo que um poder de administrador expresso como modificador é previsto como qualquer plataforma de velocidade. A suite de testes mantém a versão ingénua como controlo que tem de falhar.
+</Callout>
+
+<Callout type="warning" title="Ligue `GSFpsTunables.fingerprint()` desde o primeiro dia">
+Um cliente cuja configuração de movimento difira da do servidor diverge a cada tick, e o sintoma é indistinguível de perda de pacotes.
+</Callout>
+
+<Callout type="warning" title="`render_state` é o que trava os solavancos">
+Interpola a posição de um jogador entre os dois últimos ticks e é o remédio para o tremor que as pessoas descrevem como «o netcode é mau». Medido a 60 fotogramas contra um servidor de 128 ticks com ele desligado: uma **variação de 47% na velocidade aparente, oito vezes por segundo**.
+
+São necessárias as duas metades da correção: qualquer uma sozinha não mede melhor do que não fazer nada. A fração em que um renderizador interpola é uma fração de um *fotograma de física*, que só é uma fração de um tick enquanto as duas frequências coincidirem.
+</Callout>
+
+## A metade na terceira pessoa
+
+Um rig orbital num spring arm, um desvio de ombro alternável, movimento relativo à câmara, rodar para a direção e bloqueio de strafe, coyote time e um buffer de salto.
+
+<Callout type="warning" title="`tp/` é determinístico, mas não determinístico em rewind">
+`GSTpsMotor.step` é puro, mas não faz o seu próprio collide-and-slide: `move_and_slide` resolve as colisões. Reproduz-se, portanto, *dados os mesmos resultados de colisão*: suficiente para uma repetição numa máquina, insuficiente para um rewind exato ao bit contra um servidor que as resolveu sozinho.
+
+Um shooter na terceira pessoa que precise deste último conduz o motor na primeira pessoa e usa `tp/` apenas para a câmara.
+</Callout>
+
+## Escrever o seu próprio controlador
+
+Cinco métodos, dos quais um controlador simples substitui um: a base já lê e escreve um `CharacterBody3D` ou um `CharacterBody2D` encontrado através do jogador.
+
+<Details title="Exemplo: um controlador mínimo">
+
+```gdscript
+class MyController extends GSPlayerController:
+    func _apply_intent(intent: GSPlayerIntent, delta: float) -> void:
+        var body := player().body() as CharacterBody3D
+        body.velocity = look.move_direction(intent.move) * 6.0
+        body.velocity.y = _fall
+        body.move_and_slide()
+
+    # Only needed when the thing being driven is not a character body:
+    func _read_transform() -> Transform3D: ...
+    func _write_transform(to: Transform3D) -> void: ...
+    func _read_velocity() -> Vector3: ...
+    func _write_velocity(v: Vector3) -> void: ...
+```
+
+`examples/controller_selftest.gd` no repositório contém um completo, conduzido por intenções programadas sem qualquer dispositivo de entrada.
+
+</Details>
+
+<Related>
+- [gs-player](/learn/godot/addons/gs-player) — a linha a que se liga
+- [gs-timer](/learn/godot/addons/gs-timer) — a corrida contra o relógio
+- [gs-net](/learn/godot/addons/gs-net) · [gs-physics](/learn/godot/addons/gs-physics)
+- [gs-2d](/learn/godot/addons/gs-2d) — o mesmo contrato em duas dimensões
+- [gs-vehicle](/learn/godot/addons/gs-vehicle) — a outra ponta de uma passagem
+</Related>

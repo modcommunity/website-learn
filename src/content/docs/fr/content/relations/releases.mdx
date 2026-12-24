@@ -1,0 +1,208 @@
+---
+title: "Versions et fichiers"
+description: "Les versions et les fichiers que les gens téléchargent — envois, limites de taille, état d'analyse et mise en miroir automatique des versions depuis un dépôt dont vous avez prouvé la propriété."
+order: 10
+badge: updated
+keywords:
+  - "release"
+  - "version"
+  - "mirror"
+  - "sync"
+  - "repository"
+  - "GitHub"
+  - "prerelease"
+  - "artifact"
+source:
+  - prisma/models/release.prisma
+  - prisma/models/file-upload.prisma
+  - prisma/models/content-release-sync.prisma
+  - src/worker/jobs/content/release-sync.ts
+  - src/types/content/repo_ownership.ts
+---
+
+Une **version** (release) est une version d'un élément : un numéro de version, des notes facultatives et un ensemble de fichiers. Les mods, ressources et serveurs peuvent tous en créer.
+
+## Ajouter une version dans le navigateur
+
+1. Ouvrez l'éditeur de votre élément. Pour un mod, c'est **Distribution** ; pour une ressource, **Publication**. L'onglet **Versions** de la page de l'élément propose aussi **Ajouter une version**.
+2. Cliquez sur **Ajouter une version**. Un bloc nommé **Release 1** s'ouvre dans la page.
+3. Saisissez la **Version** (191 caractères maximum) et d'éventuelles notes.
+4. Ajoutez vos fichiers. Un compte normal peut envoyer **20 Mo par fichier** ; les supporters et au-dessus ont 1 Go. Une version contient jusqu'à 200 fichiers.
+5. Un dossier entier peut être envoyé avec **Téléverser un dossier**, qui le compresse dans une archive.
+6. Attendez que chaque fichier affiche **Téléversé**.
+7. Laissez l'interrupteur **Masquée** désactivé pour publier la version. Activez-le pour la retenir. Cliquez ensuite sur **Enregistrer les modifications**.
+
+![Un nouveau bloc de version avec l'interrupteur Hidden désactivé, Version, Title et Description](/learn/img/publish/mod-release-form.webp)
+
+Sous la liste, vous pouvez aussi lier un dépôt à partir duquel construire, répliquer les versions publiées sur votre dépôt et limiter le nombre d'anciennes versions conservées.
+
+La suppression d'une version demande confirmation et est irréversible. Une version peut être retenue pour un modérateur, par exemple si elle contient un type de fichier à risque.
+
+## La version elle-même
+
+<Params>
+  <Param name="version" type="string" required>
+    Le numéro de version. Texte libre — nous n'imposons pas semver, car beaucoup de projets ne l'utilisent pas.
+  </Param>
+  <Param name="title" type="string">
+    Un titre pour la version (« Bug fixes », « The Vehicles Update »).
+  </Param>
+  <Param name="description" type="string">
+    Une ligne, pour les listes.
+  </Param>
+  <Param name="content" type="markdown">
+    Les notes de version complètes.
+  </Param>
+  <Param name="hidden" type="boolean" default="false">
+    Une version à l'état de brouillon. Se comporte comme un élément masqué : invisible pour toute personne sans accès.
+  </Param>
+  <Param name="files" type="string[]">
+    Identifiants des fichiers joints à cette version.
+  </Param>
+</Params>
+
+Les abonnés de l'élément peuvent être prévenus à la sortie d'une version — c'est activé par défaut pour quiconque suit quelque chose. Voir [Abonnements](/learn/content/relations/following).
+
+## Fichiers
+
+Les fichiers sont envoyés séparément et joints par identifiant. Ils appartiennent toujours à la personne qui les envoie et résident dans un espace de noms propre à chaque utilisateur.
+
+| Limite | Compte standard | Supporter et au-dessus |
+| --- | --- | --- |
+| Par fichier | 20 Mo | 1 Go |
+| Fichiers par requête API | 20 | 20 |
+
+L'envoi depuis le navigateur et l'API appliquent le même quota. Ils diffèrent par le mécanisme : le navigateur présigne un envoi direct vers le stockage, tandis que **l'API reçoit elle-même les octets**, de sorte qu'aucun identifiant d'envoi n'est jamais remis à un script.
+
+### État d'analyse
+
+Chaque fichier envoyé porte un **état d'analyse** — notre analyse, exécutée de notre côté.
+
+C'est distinct de `virusScanLink` sur l'élément, qui est un lien **fourni par l'auteur** vers un rapport tiers. La page de l'élément affiche les deux séparément, pour qu'un lecteur distingue « l'auteur dit l'avoir analysé » de « nous l'avons analysé ». Ne les confondez pas et ne présentez pas l'un comme l'autre.
+
+## Envoyer via l'API
+
+Octets bruts — le plus simple à appeler depuis un script shell :
+
+```bash
+curl -X POST "https://api.moddingcommunity.com/api/content/file?name=mod.zip" \
+  -H "Authorization: Bearer $TMC_TOKEN" \
+  -H "Content-Type: application/zip" \
+  --data-binary @dist/mod.zip
+```
+
+Ou multipart, qui accepte plusieurs fichiers à la fois :
+
+```bash
+curl -X POST https://api.moddingcommunity.com/api/content/file \
+  -H "Authorization: Bearer $TMC_TOKEN" \
+  -F "file=@dist/mod.zip" \
+  -F "file=@dist/readme.txt"
+```
+
+<Callout type="info" title="Les deux formes répondent différemment">
+Le multipart répond **toujours** par un tableau, même pour un seul fichier. Les octets bruts répondent par un objet unique. Ce n'est pas une incohérence à contourner — c'est ce qui permet à l'appelant de savoir quelle forme il a utilisée.
+</Callout>
+
+### Joindre lors de l'envoi
+
+Passez `releaseId` pour joindre directement l'envoi à une version :
+
+```bash
+curl -X POST "https://api.moddingcommunity.com/api/content/file?releaseId=42" \
+  -H "Authorization: Bearer $TMC_TOKEN" -F "file=@dist/mod.zip"
+```
+
+Une version appartient à un élément de contenu, donc y joindre un fichier est une **modification de cet élément** : il vous faut l'accès en écriture au mod, à la ressource ou au serveur parent, et pas seulement avoir créé la version. L'accès est vérifié *avant* que quoi que ce soit n'atteigne le stockage.
+
+L'autre solution — envoyer d'abord, puis référencer les identifiants — convient mieux quand vous remplacez tout le jeu de fichiers d'une version :
+
+```bash
+curl -X PUT https://api.moddingcommunity.com/api/content/asset/10/releases \
+  -H "Authorization: Bearer $TMC_TOKEN" -H "Content-Type: application/json" \
+  -d '[{ "id": 5, "version": "1.0.1", "files": ["<file-id>"] }]'
+```
+
+## Répliquer les versions depuis un dépôt
+
+Un auteur publie `v1.2.0` sur son dépôt avec des notes, et l'onglet Releases de l'élément ne dit rien tant qu'il n'a pas pensé à l'écrire une seconde fois. Une **source de versions** lit la première et produit la seconde.
+
+Disponible pour les **mods** et les **ressources**. Un élément a au plus une source de versions.
+
+### Quatre interrupteurs, et ils n'ont pas tous la même portée
+
+<Params>
+  <Param name="auto" default="false">
+    Importer les versions chaque nuit. C'est l'avantage **supporter**, et le rôle est relu sur le compte qui a configuré à chaque passage plutôt que figé à l'écriture de la ligne — la source d'un supporter dont le statut a expiré cesse d'importer d'elle-même. La **récupération manuelle** dans l'éditeur est ouverte à tous ceux qui peuvent modifier l'élément.
+  </Param>
+  <Param name="prereleases" default="false">
+    Répliquer les préversions comme des versions **masquées** au lieu de les ignorer, pour qu'une activation tardive ne laisse pas silencieusement un trou dans votre historique.
+  </Param>
+  <Param name="assets" default="false">
+    Récupérer aussi les **fichiers** que la CI de la forge a joints à chaque version. C'est l'interrupteur qui transforme un miroir de notes en chaîne d'artefacts : votre propre workflow construit la version et nous stockons ce qu'il a produit au lieu de le construire nous-mêmes.
+  </Param>
+  <Param name="publish" default="false">
+    Une fois ces fichiers arrivés, publier la version comme **pack signé**. Ressources uniquement — un pack est adressé `<owner>/<repo>` et monté dans un jeu en cours, et un mod n'a pas d'identifiant de contenu à résoudre. Sur un mod, l'option est sans effet plutôt qu'en erreur.
+  </Param>
+</Params>
+
+Il n'y a volontairement aucun réglage de branche ou de ref. Une version est nommée par son propre tag ; « les versions d'une branche » n'est pas une question à laquelle une forge répond, et un champ qui semble restreindre quelque chose sans le faire est pire que pas de champ.
+
+### Prouver que le dépôt est le vôtre
+
+**Joindre** un dépôt demande l'accès en écriture sur l'élément et rien d'autre — comme toute autre fonctionnalité qui lit une URL de dépôt. Répliquer les *notes* de version, pareil : vous pouvez déjà rédiger une version à la main, notification comprise, donc automatiser ce que vous pouvez déjà faire n'accorde rien à personne.
+
+C'est l'étape suivante qui exige une preuve. Télécharger les **artefacts** de version d'un dépôt et les publier en pack signé place les fichiers de quelqu'un dans les processus des joueurs, sous votre nom, signés avec la clé de ce site. « Je sais coller une URL » ne donne pas ce droit.
+
+<Callout type="info" title="La preuve est une correspondance d'identité, pas une chasse au jeton">
+Contrairement à la [revendication d'un serveur](/learn/servers/listing), il n'y a aucun jeton à déposer. Liez votre compte GitHub dans l'onglet Connexions — le même parcours de connexion — et nous comparons l'identifiant utilisateur durable de GitHub au propriétaire du dépôt. Pour une organisation, nous vérifions plutôt ses membres publics.
+
+Rien à faire de votre côté, aucune expiration, et cela survit à un renommage, car un identifiant n'est pas un nom.
+</Callout>
+
+Six réponses, chacune exploitable :
+
+| | |
+| --- | --- |
+| `no-link` | Aucun compte GitHub n'est lié à votre profil. |
+| `unsupported-host` | GitLab et Codeberg se joignent et répliquent les notes sans problème — mais ce site n'a de liaison OAuth que pour GitHub, il n'y a donc rien à comparer pour la publication. |
+| `not-yours` | Le propriétaire du dépôt n'est pas vous. |
+| `org-private` | Votre appartenance à cette organisation est privée. GitHub répond de la même façon à « pas membre » et à « non visible », nous signalons donc le cas sur lequel vous pouvez agir : rendez votre appartenance publique. |
+| `no-such-owner` | Le propriétaire n'existe pas. |
+| `unreachable` | Nous n'avons pas pu poser la question. |
+
+<Callout type="warning" title="Ne pas pouvoir *demander* n'est pas une réponse négative">
+Seul `unreachable` est passager, et un échec passager laisse intacte une preuve existante. Qu'une mauvaise nuit chez GitHub invalide tous les dépôts du site serait une panne bien pire qu'une nuit sans imports.
+</Callout>
+
+La preuve est redemandée quand elle devient **périmée** — une semaine par défaut — et non à chaque passage, car elle coûte une requête à GitHub. La liste des hôtes autorisés et le rôle supporter sont des lectures locales, revérifiées à chaque cycle.
+
+Un **collaborateur externe** ne peut pas du tout être vérifié ainsi. Ce cas est énuméré plutôt que passé sous silence.
+
+### Ce que le passage nocturne fera et ne fera pas
+
+<Params>
+  <Param name="Une source jamais lue importe tout son historique en silence">
+    Pointer un projet existant vers son dépôt déclencherait sinon d'un coup une notification à chaque abonné pour chaque tag historique.
+  </Param>
+  <Param name="Ensuite, dix versions au plus par élément et par passe">
+    Une version se diffuse largement — chaque abonné en entend parler — le rythme est donc borné même quand un dépôt en publie une rafale.
+  </Param>
+  <Param name="Une version que l'élément possède déjà n'est jamais modifiée">
+    Peu importe qui l'a écrite. Les versions répliquées portent le tag dont elles viennent : c'est ainsi qu'un passage ultérieur peut mettre à jour son propre travail et laisser tranquille une version écrite à la main — et que vous pouvez modifier les notes d'une version répliquée sans que le passage suivant ne les rétablisse.
+  </Param>
+  <Param name="Un échec ne supprime jamais une version">
+    L'élément conserve son historique. La raison du dernier échec est affichée dans le panneau de la source et effacée en cas de succès.
+  </Param>
+  <Param name="Retirer la source ne supprime pas vos versions">
+    Elles deviennent des versions ordinaires rédigées à la main.
+  </Param>
+</Params>
+
+Un dépôt dont le tag le plus récent n'a pas changé depuis le dernier passage ne coûte rien, ce qui permet à une tâche nocturne sur un projet terminé de rester gratuite.
+
+<Related>
+- [Sources](/learn/content/relations/sources) — là où réside le lien vers le dépôt
+- [Les fichiers via l'API](/learn/api/content/files)
+- [Publier des packs](/learn/api/app/publishing) — ce qu'est un pack signé et ses règles d'espace de noms
+</Related>

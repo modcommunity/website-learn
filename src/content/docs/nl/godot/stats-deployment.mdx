@@ -1,0 +1,90 @@
+---
+title: "Statistieken in de repository, geïmporteerd op de site"
+description: "Een game houdt zijn gepubliceerde statistiekdefinities als JSON-bestand in zijn repository, gegenereerd uit het schema dat de game echt opbouwt, en de site-eigenaar importeert het via het dashboard of een deploy-script. Exporteren en dan importeren verandert niets."
+navTitle: "JSON van de statistiekcatalogus"
+order: 36
+badge: new
+keywords:
+  - "stat-defs.json"
+  - "import"
+  - "export"
+  - "deployment"
+  - "stat catalog"
+  - "gs-stat-defs"
+  - "defs-import"
+source:
+  - dev02:godot/gs-stats/README.md
+  - dev02:godot/gs-stats/tools/export_site_defs.gd
+  - dev02:godot/gs-server-deploy/deploy/import-stat-defs.sh
+  - website-city/docs/dotstats-defs-json.md
+  - website-city/src/lib/dotstats/site/defs_io.ts
+---
+
+Een game declareert één keer wat het telt, in een `GSStatsSchema`. De site heeft dezelfde lijst nodig, met weergavenamen, eenheden en in welke kolom een statistiek staat, voordat er een getal binnenkomt. Haar overtypen in een dashboard is hoe de twee uit elkaar lopen, dus de lijst reist als bestand.
+
+## Het bestand
+
+`deployment/stat-defs.json` in de repository van de game:
+
+```json
+{
+  "format": "gs-stat-defs",
+  "version": 1,
+  "stats": [
+    { "key": "kills", "name": "Kills", "kind": "COUNTER", "column": "HIDDEN" }
+  ]
+}
+```
+
+Elk item bevat de sleutel, naam, beschrijving, soort (`COUNTER`, `GAUGE`, `BEST` of `LOWEST`), eenheid, formaat, decimalen, categorie, kolom en, waar van toepassing, `better`. Een afgeleide statistiek (een verhouding, verschil, som of waarde per minuut over twee opgeslagen statistieken) voegt zijn bewerking, teller, noemer en schaal toe en wordt zelf nooit opgeslagen. Alleen statistieken die de game als `publish` markeert worden weggeschreven, in de volgorde waarin het schema ze declareert.
+
+Het veld `game`, dat de app-id van de site noemt, is **optioneel**. De app-id verschilt per omgeving en het bestand staat in de repository, dus door het weg te laten kan één bestand in elke app worden geïmporteerd. Is het aanwezig, dan moet het overeenkomen met de app waarnaar het wordt gestuurd.
+
+## Genereren uit het echte schema
+
+Met de hand geschreven JSON loopt weg van de code, dus levert gs-stats één exporter die elke game gebruikt, in plaats van een kopie per game. Draai hem vanuit het gameproject met het script en de methode die het schema van de game teruggeven:
+
+```bash
+godot --headless --path . --script <gs-stats>/tools/export_site_defs.gd -- \
+    --source res://game/my_progress.gd --method schema --out deployment/stat-defs.json
+```
+
+`--check` schrijft niets en eindigt met een foutcode wanneer het bestand op schijf verouderd is, zodat een test code en bestand bij elkaar kan houden. `--game <id>` legt een app-id vast als je er een wilt. Dezelfde omzetting is in code beschikbaar als `GSStatsSchema.to_site_defs()`.
+
+## Importeren
+
+<Params>
+  <Param name="Het dashboard">
+    De statistiekenhub heeft knoppen om JSON te exporteren en te importeren. Een import toont eerst een voorbeeld en schrijft niets tot je bevestigt.
+  </Param>
+  <Param name="De integratie-API">
+    `POST /api/integration/v1/stats/defs-import` met een app-gebonden token met de scope voor het schrijven van statistieken. De body is `{ doc, overwrite, apply }`, en `apply` is standaard true. Zie de [API voor statistiekintegratie](/learn/api/integration/stats).
+  </Param>
+  <Param name="server-deploy">
+    `deploy/import-stat-defs.sh` stuurt het bestand uit de repository naar dat endpoint en gebruikt standaard `deployment/stat-defs.json`.
+  </Param>
+</Params>
+
+## Samenvoegregels
+
+- **Idempotent.** Hetzelfde bestand twee keer importeren verandert niets; het tweede voorbeeld toont elke statistiek als ongewijzigd.
+- Een gameveld dat in het bestand staat, wordt bijgewerkt. Een weggelaten veld blijft zoals het is. De volgorde van de array is de sorteervolgorde.
+- **Handmatige wijzigingen van de site-eigenaar blijven bestaan.** Bewerkingen in het dashboard (naam, beschrijving, zichtbaarheid, kolom) worden apart van de velden van de game opgeslagen, en een import vervangt er nooit een die is ingesteld. `overwrite: true` is de expliciete keuze die dat wel doet, en `null` wist.
+- **Sleutels worden nooit verwijderd.** Een statistiek die het bestand niet noemt, blijft; een nieuwe sleutel wordt toegevoegd.
+- Direct geweigerd: een andere formaatversie, een aanwezige `game` die niet de doel-app is, dubbele of ongeldige sleutels en meer statistieken dan de limiet van de site.
+- Het toepassen is één transactie en schrijft een auditregel.
+
+<Callout type="info" title="Exporteren en importeren verandert niets">
+De exportkant geeft dezelfde documentvorm terug, met de handmatige wijzigingen van de eigenaar in een apart object `custom`. Een app exporteren en het resultaat weer importeren verandert niets.
+</Callout>
+
+<Callout type="warning" title="Alleen statistiekdefinities hebben tot nu toe deze heen-en-terugweg">
+Prestaties, ranglijsten, metadata van maps en packs, workshopmetadata en gamevermeldingen worden nu in code of op het dashboard gedefinieerd. Hun definitie-aanroepen zijn idempotent, maar een bestandsformaat met voorbeeld en export voor elk ervan moet nog komen.
+</Callout>
+
+<Related>
+- [`gs-stats`](/learn/godot/addons/gs-stats) — statistieken declareren en rapporteren
+- [`gs-leaderboard`](/learn/godot/addons/gs-leaderboard) en [`gs-achievements`](/learn/godot/addons/gs-achievements)
+- [Tooling](/learn/godot/tooling) — TMC's servertool
+- [API voor statistiekintegratie](/learn/api/integration/stats)
+</Related>

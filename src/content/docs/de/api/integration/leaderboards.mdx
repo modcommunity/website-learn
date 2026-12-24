@@ -1,0 +1,185 @@
+---
+title: "Bestenlisten"
+description: "Die eigenen Listen des Spiels deklarieren, Einträge einreichen und eine Seite für ein HUD im Client zurücklesen – und warum eine Liste ein Schlüssel plus ein Scope ist statt eines festen Spaltensatzes."
+order: 30
+keywords:
+  - "ranking"
+  - "highscore"
+  - "high score"
+  - "scoreboard"
+  - "records"
+  - "timer"
+  - "surf"
+  - "bhop"
+source:
+  - docs/api/integration-api.md
+  - src/app/api/integration/v1/leaderboard
+---
+
+Eine Bestenliste ist hier die **eigene des Spiels**, nicht unsere: Du deklarierst sie, du reichst ihre Einträge ein, und wir speichern und ranken sie. Die Kartenrekorde eines Surf-Timers, die Top-Fragger eines Deathmatchs, die Rundenzeiten eines Rennspiels.
+
+Nichts in irgendeinem Body nennt eine App oder einen Server. **Das Token entscheidet, welche Listen das sind** – Zugangsdaten mit einem anderen Scope als einer App oder einem ihrer Server werden abgelehnt, weil „Bestenlisten für einen Artikel“ nichts Sinnvolles ist und eine breitere Angriffsfläche eine breitere Angriffsfläche ist.
+
+Deklarieren und Einreichen akzeptieren `POST` und `PUT` gleichermaßen; Lesen nur `GET`, und ein falsches Verb ergibt `405` mit einem `Allow`-Header. Zugangsdaten, die weder an eine App noch an einen ihrer Server gebunden sind, ergeben `400`, und solche, deren App oder Server gelöscht wurde, `404`.
+
+## Eine Liste deklarieren
+
+<Endpoint method="POST" path="/api/integration/v1/leaderboard/define" auth="Integration" scope="LEADERBOARD_WRITE">
+Die Listen des Spiels deklarieren. Idempotent – sende beim Start die ganze Tabelle, und nur die geänderten werden angepasst.
+</Endpoint>
+
+```json
+{
+  "boards": [
+    {
+      "key": "fastest",
+      "scope": { "map": "surf_beginner", "track": "0", "style": "normal" },
+      "name": "Fastest time",
+      "kind": "TIME",
+      "decimals": 3,
+      "unit": ""
+    }
+  ],
+  "ts": 1735689600,
+  "nonce": "…"
+}
+```
+
+```json
+{ "ok": true, "created": 1, "updated": 0 }
+```
+
+`boards` enthält 1 bis 25 Einträge. Pro Liste sind `key` und jeder Scope-Name und -Wert Bezeichner von höchstens 64 Zeichen (Buchstaben, Ziffern, Punkt, Unterstrich, Doppelpunkt, Bindestrich, beginnend mit Buchstabe oder Ziffer), `name` 1 bis 120 Zeichen, `description` höchstens 500, `decimals` 0 bis 6 (Standard 3), `unit` höchstens 16 Zeichen, `kind` standardmäßig `TIME` und `visible` `true`. Eine vom Aufruf abgelehnte Liste wird als Text in `refused` aufgeführt, die übrigen werden trotzdem angewendet; `refused` entfällt, wenn es leer ist.
+
+### Eine Liste ist ein Schlüssel **und** ein Scope
+
+Der Scope ist eine **Map**, kein fester Spaltensatz. Ein Surf-Timer unterscheidet nach Karte, Strecke und Stil; ein Deathmatch nach Karte und Modus; ein 2D-Spiel nach gar nichts. Feste Spalten hießen, dass jeder Verbraucher ein Feld `track` mitschleppt, das die meisten Spiele bei null lassen, und ein Spiel mit einer vierten Dimension keinen Platz dafür hätte.
+
+Höchstens **acht Dimensionen**, alles Bezeichner.
+
+<Callout type="warning" title="Der Scope wird serverseitig kanonisiert und sortiert">
+Die Schlüsselreihenfolge eines JSON-Objekts ist kein Vertrag, sonst wären `{map, style}` und `{style, map}` zwei Listen mit je der Hälfte der Einträge – ohne dass irgendwo etwas darauf hinweist.
+
+Das heißt auch, dass ein Aufrufer eine Liste nicht durch Fälschen ihres Schlüssels ansprechen kann.
+</Callout>
+
+### `kind` betrifft immer nur die Sortierung
+
+Es gibt vier, denn die Sortierung ist das Einzige, was sich unterscheidet:
+
+| Art | Sortierung |
+| --- | --- |
+| `TIME` | Weniger ist besser |
+| `PENALTY` | Weniger ist besser |
+| `SCORE` | Mehr ist besser |
+| `POINTS` | Mehr ist besser |
+
+### Obergrenzen
+
+**25 Listen pro Anfrage, 2000 pro Besitzer.** Über die zweite hinaus lehnt `define` ab und meldet das in `refused[]`, statt weiterzuwachsen.
+
+Diese Obergrenze gibt es wegen eines bestimmten Fehlers: Ein Melder, der eine Liste nach *Spieler-ID* unterscheidet, erzeugt eine Liste pro Spieler, und jede einzelne Anfrage, die das tut, sieht völlig vernünftig aus.
+
+## Einträge einreichen
+
+<Endpoint method="POST" path="/api/integration/v1/leaderboard/submit" auth="Integration" scope="LEADERBOARD_WRITE">
+Bis zu fünfzig Einträge einreichen – zwanzig Spieler, die eine Runde beenden, wären sonst zwanzig POSTs an einen Endpunkt.
+</Endpoint>
+
+```json
+{
+  "entries": [
+    {
+      "board": "fastest",
+      "scope": { "map": "surf_beginner", "track": "0", "style": "normal" },
+      "player": "srv-scoped-pseudonym",
+      "name": "Christian",
+      "value": 42.517,
+      "setAt": 1735689600,
+      "meta": { "splits": { "1": 12.4 }, "jumps": 212, "sync": 0.91 }
+    }
+  ],
+  "overwrite": false,
+  "ts": 1735689600,
+  "nonce": "…"
+}
+```
+
+```json
+{ "ok": true, "accepted": 3, "improved": 1, "unchanged": 2 }
+```
+
+Pro Eintrag ist `player` der eigene Schlüssel des Servers (bis zu 64 Zeichen aus Buchstaben, Ziffern, Punkt, Unterstrich, Doppelpunkt und Bindestrich), `name` 1 bis 64 Zeichen, `value` eine endliche Zahl mit Betrag höchstens 10^12 und `setAt` eine optionale Zeit in Unix-Sekunden. Ein Eintrag, der nicht eingereicht werden kann (eine nicht deklarierte Liste, ein für die Art der Liste unsinniger Wert), wird in `refused` aufgeführt, und der Rest des Pakets wird trotzdem angewendet.
+
+**Nur eine Verbesserung wird geschrieben**, sofern `overwrite` nicht gesetzt ist. „Das Beste behalten“ ist, was eine Bestenliste bedeutet, und ein Melder, der jeden Versuch sendet, würde den Rekord sonst durch den jüngsten Fehlschlag ersetzen. `overwrite` ist für eine Liste, deren Wert eine laufende Summe ist – Punkte, Spielzeit –, bei der die neueste Zahl die richtige *ist*.
+
+Ein Ergebnis, das die eigene Bestleistung des Spielers nicht geschlagen hat, wird **angenommen und in `unchanged` gezählt**, nicht abgelehnt. Die meisten Ergebnisse sind schlechter als die Bestleistung, und ein Melder, der sie sendet, verhält sich korrekt.
+
+<Callout type="warning" title="Die Liste muss bereits existieren">
+Ein Eintrag für eine unbekannte wird abgelehnt, statt sie anzulegen. Eine aus einer Einreichung geborene Liste hat keinen Namen, keine Sortierung und keine Einheit – sie erscheint also als unbeschriftete, falsch sortierte Zahlenliste, und niemand kann sagen, ob das Sache des Spiels oder unsere ist.
+</Callout>
+
+`meta` ist auf **2 KB nach der Serialisierung** begrenzt, weil die Größe eines verschachtelten Objekts nicht seine Schlüsselzahl ist. Wird es weggelassen, bleibt das Vorhandene; ein ausdrückliches `null` löscht es.
+
+Eine Liste hält **10 000 Einträge** und entfernt die **schlechtesten**, nicht die ältesten – eine Bestenliste ist eine Rangfolge, und nach Alter zu kürzen löscht irgendwann den Rekord selbst.
+
+<Callout type="info" title="Eine TIME-Liste lehnt negative Werte ab">
+Sie sortiert aufsteigend, also steht −1 über jedem echten Lauf und kann nie geschlagen werden: Eine fehlerhafte Einreichung besetzt die Spitze der Liste dauerhaft.
+
+`SCORE`- und `PENALTY`-Listen halten zu Recht negative Werte, weshalb das von der Liste abhängt und nicht vom Feld.
+</Callout>
+
+## `player` ist nie ein Konto der Website
+
+Es ist, was immer der meldende Server für „dieser Spieler auf diesem Server“ verwendet. Das Play-Backbone gibt einem Server genau deshalb eine **pseudonyme ID pro Scope**, damit Betreiber ihre Spieler nicht über Server hinweg zuordnen können, und eine Bestenliste, die eine globale ID speichert, würde das für jedes Spiel zunichtemachen, das sie übernimmt. Wie dieser Schlüssel abgeleitet wird, steht unter [Avatare](/learn/api/integration/avatars#der-spielerschlüssel).
+
+Es gibt bewusst **kein Feld, um eine Punktzahl mit einem Website-Konto zu verknüpfen**. Ein Server, der behauptet „dieser Spieler ist jenes Mitglied“, ist ein Server, der beliebige Namen unter beliebige Punktzahlen setzen kann; der einzig solide Weg ist, dass der *Spieler* die Verknüpfung nachweist. Bis das durchgängig funktioniert, sind diese Listen pseudonym und ein Anzeigename ist ein Anzeigename.
+
+## Eine Liste zurücklesen
+
+<Endpoint method="GET" path="/api/integration/v1/leaderboard/board" auth="Integration" scope="LEADERBOARD_READ">
+Eine Seite einer Liste der eigenen Zugangsdaten, für ein HUD im Client.
+</Endpoint>
+
+```
+GET /api/integration/v1/leaderboard/board
+      ?board=fastest
+      &scope=map%3Dsurf_beginner%3Bstyle%3Dnormal%3Btrack%3D0
+      &offset=0&limit=25
+      &player=srv-scoped-pseudonym
+```
+
+`scope` ist die kanonische Zeichenkette `k=v;k=v`, weil eine Query-Zeichenkette kein Objekt tragen kann – und sie wird serverseitig trotzdem neu sortiert, sodass auch ein Aufrufer, der die Segmente in anderer Reihenfolge schreibt, die gemeinte Liste erreicht.
+
+`board` ist erforderlich, `scope` ist standardmäßig die Liste ohne Dimensionen, `offset` 0 bis 100.000 (Standard 0) und `limit` 1 bis 100 (Standard 25). `player` ist optional und füllt `self`, wenn ein Eintrag existiert; sonst ist `self` `null`. Eine nie deklarierte Liste ergibt `404` mit `No such leaderboard.`
+
+```json
+{
+  "ok": true,
+  "board": {
+    "key": "fastest",
+    "scope": "map=surf_beginner;style=normal;track=0",
+    "name": "Fastest time",
+    "kind": "TIME",
+    "decimals": 3,
+    "unit": "",
+    "entries": 412
+  },
+  "rows": [
+    { "rank": 1, "player": "…", "name": "…", "value": 38.204, "setAt": 1735689600, "meta": null }
+  ],
+  "self": { "rank": 37, "player": "…", "name": "…", "value": 42.517, "setAt": 1735689600, "meta": {} }
+}
+```
+
+**Ränge werden aus der Sortierung abgeleitet, nicht gespeichert.** Ein gespeicherter Rang ist falsch, sobald jemand anderes punktet, und ihn korrekt zu halten, hieße, bei jeder Einreichung jede Zeile neu zu schreiben. `self.rank` ist die Anzahl *strikt* besserer Einträge plus eins, ein Gleichstand ist also geteilt, statt jemanden nach unten zu schieben.
+
+<Callout type="warning" title="Ehrlich melden">
+Alles, was hier eingereicht wird, geht in öffentliche Ranglisten, ein lügender Melder manipuliert also die Plattform. Dieselbe Vertrauensgrenze – und dieselben Folgen – wie beim [Melden der eigenen Statistiken eines Servers](/learn/servers/reporting).
+</Callout>
+
+<Related>
+- [Statistiken](/learn/api/integration/stats) – eine Statistik ist die Tatsache; eine Liste ist eine Sicht darauf
+- [Integrations-API](/learn/api/integration)
+- [Ratenbegrenzungen](/learn/api/rate-limits#integrationen)
+</Related>

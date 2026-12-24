@@ -1,0 +1,90 @@
+---
+title: "リポジトリに置き、サイトに取り込む統計"
+description: "ゲームは公開する統計の定義を、実際に組み立てるスキーマから生成した JSON ファイルとしてリポジトリに保持し、サイトの所有者はダッシュボードかデプロイスクリプトから取り込みます。エクスポートしてインポートしても何も変わりません。"
+navTitle: "統計カタログ JSON"
+order: 36
+badge: new
+keywords:
+  - "stat-defs.json"
+  - "import"
+  - "export"
+  - "deployment"
+  - "stat catalog"
+  - "gs-stat-defs"
+  - "defs-import"
+source:
+  - dev02:godot/gs-stats/README.md
+  - dev02:godot/gs-stats/tools/export_site_defs.gd
+  - dev02:godot/gs-server-deploy/deploy/import-stat-defs.sh
+  - website-city/docs/dotstats-defs-json.md
+  - website-city/src/lib/dotstats/site/defs_io.ts
+---
+
+ゲームは数えるものを `GSStatsSchema` に一度だけ宣言します。サイトには、数値が届く前に、表示名、単位、統計を表示する列を含む同じ一覧が必要です。ダッシュボードで打ち直すと両者がずれていくので、一覧はファイルとして渡します。
+
+## ファイル
+
+ゲームのリポジトリ内の `deployment/stat-defs.json` です。
+
+```json
+{
+  "format": "gs-stat-defs",
+  "version": 1,
+  "stats": [
+    { "key": "kills", "name": "Kills", "kind": "COUNTER", "column": "HIDDEN" }
+  ]
+}
+```
+
+各エントリには、キー、名前、説明、種類（`COUNTER`、`GAUGE`、`BEST`、`LOWEST`）、単位、書式、小数桁、カテゴリ、列と、該当する場合は `better` があります。派生統計（2 つの保存統計から求める比、差、和、毎分の値）は演算、分子、分母、倍率を追加し、それ自体は保存されません。ゲームが `publish` を付けた統計だけが、スキーマの宣言順に書き出されます。
+
+サイトのアプリ ID を指定する `game` フィールドは**省略可能**です。アプリ ID は環境ごとに異なり、ファイルはリポジトリに置かれるため、省略すれば 1 つのファイルをどのアプリにも取り込めます。指定した場合は、送り先のアプリと一致している必要があります。
+
+## 実際のスキーマから生成する
+
+手書きの JSON はコードからずれていくため、gs-stats はゲームごとのコピーではなく、全ゲーム共通のエクスポーターを提供します。ゲームのスキーマを返すスクリプトとメソッドを指定して、ゲームプロジェクトから実行します。
+
+```bash
+godot --headless --path . --script <gs-stats>/tools/export_site_defs.gd -- \
+    --source res://game/my_progress.gd --method schema --out deployment/stat-defs.json
+```
+
+`--check` は何も書き込まず、ディスク上のファイルが古ければ 0 以外で終了するので、テストでコードとファイルを揃えておけます。`--game <id>` は必要なときにアプリ ID を固定します。同じ変換はコードから `GSStatsSchema.to_site_defs()` でも使えます。
+
+## 取り込む
+
+<Params>
+  <Param name="ダッシュボード">
+    統計ハブには JSON のエクスポートとインポートのボタンがあります。インポートはまずプレビューを表示し、確認するまで何も書き込みません。
+  </Param>
+  <Param name="統合 API">
+    アプリに限定され、統計書き込みスコープを持つトークンで `POST /api/integration/v1/stats/defs-import` を呼びます。ボディは `{ doc, overwrite, apply }` で、`apply` の既定値は true です。[統計連携 API](/learn/api/integration/stats) を参照してください。
+  </Param>
+  <Param name="server-deploy">
+    `deploy/import-stat-defs.sh` はリポジトリのファイルをこのエンドポイントに送信します。既定は `deployment/stat-defs.json` です。
+  </Param>
+</Params>
+
+## マージの規則
+
+- **冪等です。** 同じファイルを 2 回取り込んでも何も変わりません。2 回目のプレビューはすべての統計を変更なしと表示します。
+- ファイルにあるゲーム側のフィールドは更新されます。省いたフィールドはそのままです。配列の順序が並び順になります。
+- **サイト所有者の手作業の編集は残ります。** ダッシュボードでの編集（名前、説明、表示設定、列）はゲーム側のフィールドとは別に保存され、インポートが設定済みのものを置き換えることはありません。置き換えるには明示的に `overwrite: true` を指定し、`null` で消去します。
+- **キーは削除されません。** ファイルにない統計は残り、新しいキーは追加されます。
+- 次は即座に拒否されます。別の書式バージョン、指定されているのに対象アプリではない `game`、重複または不正なキー、サイトの上限を超える数の統計。
+- 適用は 1 つのトランザクションで、監査ログを 1 行書き込みます。
+
+<Callout type="info" title="エクスポートしてインポートしても変わらない">
+エクスポートは同じ形式のドキュメントを返し、所有者の手作業の編集は別の `custom` オブジェクトに入ります。アプリをエクスポートして結果を取り込み直しても何も変わりません。
+</Callout>
+
+<Callout type="warning" title="この往復があるのは今のところ統計定義だけ">
+実績、ランキング、マップやパックのメタデータ、ワークショップのメタデータ、ゲーム掲載情報は、現在はコードかダッシュボードで定義します。定義の呼び出しは冪等ですが、それぞれにプレビューとエクスポートを備えたファイル形式はこれからです。
+</Callout>
+
+<Related>
+- [`gs-stats`](/learn/godot/addons/gs-stats) — 統計の宣言と報告
+- [`gs-leaderboard`](/learn/godot/addons/gs-leaderboard) と [`gs-achievements`](/learn/godot/addons/gs-achievements)
+- [ツール](/learn/godot/tooling) — TMC のサーバーツール
+- [統計連携 API](/learn/api/integration/stats)
+</Related>

@@ -1,0 +1,221 @@
+---
+title: "Crear un paquete suscribible"
+description: "Cómo un creador publica mapas, armas, props, NPC o herramientas a los que los jugadores se suscriben una vez y encuentran en sus partidas en solitario — el archivo provides.json, los juegos compatibles, probarlo en solitario, publicarlo y la política para paquetes que ejecutan código."
+navTitle: "Paquetes suscribibles"
+order: 22
+badge: new
+keywords:
+  - "workshop"
+  - "subscribe"
+  - "provides.json"
+  - "pack"
+  - "map pack"
+  - "weapon pack"
+  - "accepts"
+  - "runs code"
+  - "code review"
+  - "solo"
+  - "thumbnail"
+source:
+  - dev02:godot/gs-cloud/docs/workshop.md
+  - docs/workshop.md (website-city)
+---
+
+Un **paquete suscribible** es un paquete de contenido de [gs-cloud](/learn/godot/addons/gs-cloud) que dice lo que contiene. Un jugador se suscribe a él en el sitio, para todos los juegos o para algunos, y el siguiente arranque **en solitario** de un juego compatible lo descarga, lo monta y lo muestra en los menús de ese juego: un mapa en la lista de mapas, un arma en el equipamiento, un prop en el menú de aparición. El juego en línea nunca carga nada de ello ([por qué](#qué-significa-solo-en-solitario-para-los-jugadores)). La parte del jugador está en [El Workshop para jugadores](/learn/account/workshop).
+
+Todo lo que un paquete dice de sí mismo está en un archivo en la raíz de su código fuente, `provides.json`. Sin él, un paquete sigue funcionando como antes, como contenido de un juego o como paquete obligatorio de un servidor; simplemente nunca aparece en los menús de un jugador.
+
+## provides.json
+
+```json
+{
+    "schema": 1,
+    "title": "Utopia surf maps",
+    "kinds": ["map"],
+    "games": "*",
+    "categories": [
+        {"id": "utopia", "name": "Utopia", "icon": "icons/utopia.png"}
+    ],
+    "entries": [
+        {
+            "kind": "map", "id": "surf_utopia", "name": "Utopia",
+            "scene": "maps/surf_utopia/map.tscn", "map_kind": "surf",
+            "thumbnail": "maps/surf_utopia/thumb.png", "category": "utopia"
+        }
+    ]
+}
+```
+
+| Campo | Significado |
+| --- | --- |
+| `schema` | La versión de este formato con la que se escribió el archivo. Escribe `1` |
+| `title` | El nombre del paquete en los menús; con él se crea una categoría por paquete |
+| `kinds` | Cada tipo que contienen las entradas. Un paquete con mapas y props lista ambos; no existe «mixto» |
+| `games` | `"*"` para cualquier juego que acepte tus tipos, o una lista de id de contenido de juegos como `gamemann/game-playlot`. Si lo omites significa `"*"` |
+| `categories` | Agrupaciones opcionales para los menús de aparición: `id`, `name` y un `icon` opcional |
+| `entries` | Un objeto por cada cosa que aporta el paquete |
+
+**Todas las rutas son relativas a la raíz del paquete**, nunca `res://`. El tiempo de ejecución coloca el paquete bajo su propio prefijo de montaje y resuelve las rutas sobre él, así que un paquete nunca necesita saber dónde se montó. El publicador rechaza una ruta absoluta, que contenga `..` o que nombre un archivo que el paquete no incluye.
+
+<Callout type="warning" title="No declares que tu paquete ejecuta código">
+No hay ningún campo para ello. El publicador y el sitio analizan los archivos y ponen la marca ellos mismos; un valor que escribieras se ignoraría. Véase [paquetes que ejecutan código](#paquetes-que-ejecutan-código).
+</Callout>
+
+### Tipos y sus entradas
+
+Cada entrada tiene `kind`, `id` (letras minúsculas, dígitos y guiones bajos, único dentro del paquete y del tipo) y `name`. También puede tener `category` (un id de `categories`), `thumbnail` (ruta a una imagen del paquete), `tags` (lista de cadenas) y `meta` (un objeto libre que define el código que consume ese tipo). El resto depende del tipo:
+
+| Tipo | Campos | Quién lo lee |
+| --- | --- | --- |
+| `map` | `scene`, `map_kind`; opcionalmente `zones`, `min_players`, `max_players`, `tier` | el catálogo de mapas ([gs-map](/learn/godot/addons/gs-map)) |
+| `weapon` | `def` (un recurso de definición de arma); opcionalmente `slot` | el catálogo de armas ([gs-weapon](/learn/godot/addons/gs-weapon)) |
+| `prop` | `def` (una definición de prop) o `scene` | el catálogo de props ([gs-props](/learn/godot/addons/gs-props)) |
+| `npc` | `def` (una definición de NPC) o `scene` | el catálogo de NPC ([gs-npc](/learn/godot/addons/gs-npc)) |
+| `entity` | `script` | el juego, que lo genera |
+| `tool` | `script` | la pistola de herramientas del juego |
+| `sound` | `stream` | el addon de audio, o el juego |
+| `script` | `script`, `hook` | el cargador de hooks del juego |
+
+Hay dos tipos a los que no se puede suscribir. `game` describe un paquete de juego y lleva [`accepts`](#para-desarrolladores-de-juegos-el-bloque-accepts); `addon` sustituye código para todo el proceso, lo cual es una decisión para el conjunto de addons anunciado por un servidor y nunca para la lista de suscripciones de un jugador, así que un addon nunca se monta desde una suscripción.
+
+`kinds` y `map_kind` son conjuntos abiertos. Un tipo que la compilación de un jugador no conoce se conserva y no se ofrece a nadie; un campo desconocido se ignora. Ninguna de las dos cosas es un error, porque un paquete más nuevo en un cliente más antiguo es lo normal. Esta es también la regla del propio formato: solo crece (nuevos tipos, nuevos campos opcionales), y `schema` sube con cada adición.
+
+### Miniaturas y categorías
+
+Un `thumbnail` es una imagen dentro del paquete, mostrada en el menú junto a la entrada. Que sea pequeña: se envía a cada suscriptor, y un menú de cincuenta mapas carga cincuenta. Una `category` agrupa entradas en los menús de aparición; debe ser un `id` que hayas listado en `categories`, y un paquete que no liste ninguna recibe una categoría con el nombre de su `title`.
+
+### Armas que reutilizan el código de la compilación
+
+El `def` de un arma nombra el script de comportamiento que ejecuta. Una ruta de script dentro de tu paquete se reescribe sobre el montaje como cualquier otra. Una ruta bajo `res://addons/` se deja como está: significa la copia de ese addon que ya está en la compilación del jugador, y así un paquete de definiciones de armas y arte puede publicarse **sin ningún script propio**, y por tanto sin necesitar revisión de código.
+
+## Qué juegos lo reciben
+
+El campo `games` es tu declaración de intenciones. El sitio lo lee de la primera versión del paquete que publica y lo convierte en la **compatibilidad** del recurso: cualquier juego que acepte tus tipos, o exactamente los juegos que listaste. A partir de ahí, la compatibilidad la edita el propietario en la página del recurso, y una versión posterior nunca sobrescribe su elección. Un id de contenido que no coincide con ningún juego del sitio se descarta, y el panel de publicación lo informa.
+
+A un juego solo se le ofrece tu paquete cuando el juego dice que acepta tus tipos, que es la mitad del desarrollador del juego, más abajo. Un paquete cuyo único tipo es `map` necesita además que el `map_kind` de una de sus entradas esté en la lista que acepta el juego: un paquete de mapas de surf no se ofrece a un juego que solo acepta mapas sandbox.
+
+## Qué juegos aceptan qué
+
+Cada juego enumera lo que acepta en su propio `provides.json`. Esto es lo que declaran hoy los juegos de la familia; el sitio lee la versión publicada más reciente de un juego, así que toma la tabla como una instantánea.
+
+| Juego | Tipos de paquete | Tipos de mapa (`map_kind`) |
+| --- | --- | --- |
+| Playlot | map, weapon, prop, npc, entity, tool | sandbox, surf, bhop, kz, race |
+| Cronómetro de surf y bhop | map | surf, bhop, kz, race |
+| Fatal Contact (deathmatch) | map | arena |
+| Juego de diseños hungry-hungry | map | arena |
+| Escondite | map | hideseek |
+| Supervivencia zombi | map | survival, exodus |
+| Smash-copter | map | arena |
+| Buses from hell | map | arena |
+| Dangerous delivery | map | delivery |
+| Deathrun | map | deathrun |
+| Look at me | map | lookatme |
+| Prop hunt | map | prophunt |
+| Wipeout | map | obstacle, race |
+
+La mayoría de los juegos solo aceptan mapas, y solo de su propio tipo: un paquete de mapas `arena` se ofrece a los juegos de estilo arena y a ningún otro, y por eso cada entrada de mapa necesita un `map_kind`. La `scene` de una entrada de mapa es lo que el cargador del propio juego lea para ese tipo, así que lee las notas del repositorio del juego antes de crearlo; algunos juegos leen un pequeño documento de datos en lugar de una escena. Un juego que no lista ningún tipo de arma tiene un equipamiento que no lee ningún catálogo, así que no se le ofrece un paquete de armas. Las filas de menú del contenido suscrito se etiquetan con el paquete, por ejemplo `Name [Pack]`, y los id propios del juego siempre ganan a los de un paquete.
+
+## Aprobación, versiones y lo que ven los jugadores
+
+Si el juego para el que se publica tu paquete exige aprobación antes de que el contenido llegue a su bucket, la publicación se retiene igual que con cualquier contenido de juego. Hay dos modos, configurados por juego (y anulables por elemento por el propietario del juego):
+
+- **Aprobación completa**: un revisor aprueba el elemento una vez; después, cada versión que publiques se sincroniza. Las páginas de publicación siguen siendo públicas, solo esperan los paquetes.
+- **Aprobación por publicación**: cada versión espera su propia aprobación, fijada a los archivos revisados, así que cambiar un archivo después vuelve a pedirla.
+
+Una versión retenida no se compila, ni se firma, ni se lista, así que ningún suscriptor la recibe; una vez aprobada se publica y llega a los suscriptores en su siguiente arranque. Una versión que ejecuta código se retiene además para la [revisión de código](#paquetes-que-ejecutan-código), sea cual sea el modo del juego. Tus subidas y su estado están en tu panel (`/dashboard/uploads` y `/dashboard/game-uploads`). Cuánto puedes almacenar es una cuota que el operador fija por rol, así que un paquete que no cabe se rechaza al publicar, no cuando alguien lo descarga.
+
+Cada publicación es una versión nueva e inmutable. Un suscriptor con actualización automática recibe la versión listada más reciente en su siguiente arranque; con ella desactivada se queda en la que vio por última vez, y pasa a la más nueva solo si la suya ya no está listada. Los jugadores ven el nombre, la imagen y la página del paquete, una etiqueta «Ejecuta código» si la tiene, y sus entradas en los menús del juego bajo tus categorías. No ven nada de una versión que aún espera aprobación.
+
+## Probarlo localmente en solitario
+
+No necesitas publicar para verlo funcionar.
+
+1. Compila el paquete como cualquier paquete de [gs-cloud](/learn/godot/addons/gs-cloud) y publícalo en una raíz de contenido local o de desarrollo con el publicador; este lee y valida `provides.json` y falla indicando la ruta o el campo erróneo si algo está mal. Ejecútalo antes que nada, porque cada error del archivo se informa aquí con nombre.
+2. Ejecuta el juego en **solitario** con ese paquete montado. El paquete registra sus entradas en el índice de contenido en tiempo de ejecución, etiquetadas `solo`, y los catálogos del juego las recogen sin más código.
+3. Comprueba los menús: la entrada aparece con su nombre, miniatura y categoría.
+4. Inicia una sesión en línea del mismo juego y comprueba que **no aparece nada de ello**. Es la regla de aislamiento funcionando, y un paquete que aparece en línea es un error que informar, no una característica.
+
+Si publicas scripts, prueba también con el ajuste del dispositivo para paquetes que ejecutan código en `never` y comprueba que el juego se degrada limpiamente sin ellos.
+
+## Publicar a través del sitio
+
+Sube el paquete al sitio como un recurso de contenido de juego. El proceso de paquetes del sitio lee el mismo archivo que el publicador local, lo valida, lo firma en el manifiesto como `provides` y registra lo que encontró: los tipos, los juegos declarados y si el paquete ejecuta código. El flujo de subida se describe en [publicar packs](/learn/api/app/publishing).
+
+Dos cosas sobre la copia del sitio que conviene saber:
+
+- **El manifiesto es la única fuente.** El `provides.json` que también viaja dentro del paquete no lo lee nadie; solo se lee la copia firmada del manifiesto, porque es la única verificada antes de descargar nada.
+- **Un paquete debe estar firmado por el sitio** para ofrecerse a los suscriptores. Un paquete firmado con una clave en la que el dispositivo del jugador no debe confiar para suscripciones se rechaza en el dispositivo, incluso si el sitio lo listó.
+
+Mientras las subidas de paquetes estén desactivadas en una instalación, nada está listo, y el Workshop allí está vacío.
+
+## Qué significa «solo en solitario» para los jugadores
+
+Las suscripciones se aplican solo al juego **en solitario**: una partida iniciada por tu cuenta desde el shell o la app, nunca una conexión a un servidor. Es una elección, no una limitación que haya que sortear.
+
+- Un servidor decide qué mapas, armas y reglas tiene una partida. Si cada jugador trajera los suyos, dos jugadores estarían jugando a juegos distintos. Un servidor que quiere contenido extra lo nombra, y cada jugador que entra lo descarga.
+- Un paquete suscrito lo ha hecho alguien que el servidor nunca eligió. Cargarlo en una partida dejaría que el contenido de un desconocido se ejecutara contra otros jugadores.
+- No se puede desmontar nada de un juego en marcha. Así que las entradas de una suscripción son invisibles, no desaparecen, una vez que la sesión está en línea, y nunca ocupan el lugar de los recursos propios del juego.
+
+Cuando un jugador pasa de solitario a en línea en una misma sesión, los paquetes que **ejecutan código** hacen que el juego se reinicie primero, para que nada de su código siga residente en la partida. Los paquetes que solo llevan datos no necesitan reinicio. Avisa a tus jugadores si tu paquete es de los primeros.
+
+## Paquetes que ejecutan código
+
+<Callout type="info" title="Valor por defecto propuesto, fácil de cambiar">
+Esta política es un valor por defecto propuesto a la espera de confirmación del propietario del sitio. Es una regla en el sitio (si una versión que ejecuta código se lista antes de la revisión) y un ajuste en el dispositivo (`workshop_script_packs`), así que cambiarla no cambia ningún paquete ni formato.
+</Callout>
+
+Un paquete **ejecuta código** cuando incluye un script (`.gd`, `.cs`, una biblioteca nativa), un recurso con un script dentro, o cualquier entrada de los tipos `entity`, `tool` o `script`. La etiqueta se calcula, no se declara, y es una etiqueta para paquetes honestos más que un entorno aislado: un recurso binario manipulado puede esconder un script a cualquier análisis, y por eso la política se basa en la revisión y la firma y no solo en el análisis.
+
+El valor por defecto actual:
+
+- Una versión que ejecuta código **no se lista a los suscriptores hasta que un revisor aprueba esa versión**. El sitio tiene una revisión de código aparte para esto; se aplica sea cual sea la política de aprobación de contenido del juego. Hasta que se apruebe, la versión aparece como «Esperando revisión de código» y los dispositivos de los suscriptores no la reciben.
+- Cada nueva versión se revisa otra vez. La aprobación pertenece a la versión, no al paquete.
+- Una vez listada, la página del recurso y el botón de suscripción muestran **Ejecuta código**, para que los jugadores lo sepan.
+- En el dispositivo, `workshop_script_packs` es `approved` por defecto; `never` desactiva los paquetes con código en ese dispositivo. Un desarrollador que pruebe su propio paquete sin revisar puede poner `any` localmente; no se ofrece en los ajustes del shell.
+- Un paquete que no ejecuta código sigue la política de aprobación habitual del juego y no necesita nada más.
+
+Mantén el código fuera de un paquete cuando basten los datos: un arma que reutiliza el script de comportamiento de la compilación, un prop que es una escena sin script, un mapa cuya lógica es la del juego.
+
+## Colecciones
+
+<Callout type="info" title="Valor por defecto propuesto, fácil de cambiar">
+Pendiente de confirmación por el propietario del sitio.
+</Callout>
+
+Una [colección](/learn/content/collections) del sitio es la colección del Workshop. Suscribirse a una colección suscribe al miembro a los paquetes que contiene, con un alcance elegido para la colección (todos los juegos o algunos). El juego solo ve los paquetes resultantes, cada uno marcado con la colección por la que llegó. Cambiar el alcance de una colección cambia cada paquete que llegó por ella; cambiar a mano el alcance de un paquete lo separa de la colección, de modo que un cambio posterior en toda la colección no sobrescribe la elección del miembro. Si este valor por defecto cambia, las suscripciones a colecciones significarían sin más «todos los juegos».
+
+## Para desarrolladores de juegos: el bloque accepts
+
+El Workshop es **opcional para cada juego**, y la adhesión se escribe en el repositorio del propio juego. El paquete de un juego tiene un `provides.json` con `"kinds": ["game"]`, sin entradas y con un bloque `accepts`:
+
+```json
+{
+    "schema": 1,
+    "kinds": ["game"],
+    "accepts": {
+        "kinds": ["map", "weapon", "prop", "npc", "entity", "tool", "script"],
+        "map_kinds": ["sandbox", "surf", "bhop"]
+    }
+}
+```
+
+| Campo | Significado |
+| --- | --- |
+| `accepts.kinds` | Los tipos de paquete suscrito que acepta el juego. Un paquete se ofrece al juego solo cuando sus tipos coinciden con esta lista |
+| `accepts.map_kinds` | Qué `map_kind` puede ejecutar el juego. Se comprueba para paquetes que solo aportan mapas |
+
+- **Un juego sin `accepts` no acepta ninguna suscripción.** No se ofrece en el selector de alcance de ningún jugador, y el shell de arranque le dice al jugador que el juego no acepta ninguna. Es deliberado: a un juego con un nivel fijo nunca se le debe ofrecer un paquete de mapas que no puede cargar.
+- El sitio lee `accepts` de la **versión lista más reciente** del juego, así que un cambio llega a los jugadores cuando publicas, sin cambiar nada en el sitio ni editar ninguna columna.
+- Trata la lista como una promesa que cumples en el código. La comprobación del sitio es una comodidad y puede haber una lista obsoleta, así que los catálogos del juego vuelven a filtrar en tiempo de ejecución con las mismas listas. Lista solo los tipos para los que tu juego tiene consumidor: `map`, `weapon`, `prop` y `npc` los lee el catálogo de su addon una vez que el juego sigue el índice de contenido, y `entity`, `tool`, `sound` y `script` requieren código en tu juego.
+- Lista `entity`, `tool` o `script` solo si estás dispuesto a que los paquetes de los suscriptores ejecuten código en solitario. Esos tipos siempre ejecutan código, así que siempre pasan por la [revisión de código](#paquetes-que-ejecutan-código).
+
+Para seguir el índice, un catálogo llama una vez a `follow_content`; consulta [gs-cloud](/learn/godot/addons/gs-cloud) y los addons de catálogo para los detalles.
+
+<Related>
+- [El Workshop para jugadores](/learn/account/workshop)
+- [gs-cloud](/learn/godot/addons/gs-cloud)
+- [Publicar packs](/learn/api/app/publishing)
+- [Colecciones](/learn/content/collections)
+- [Suscripciones y la app](/learn/account/subscriptions)
+</Related>

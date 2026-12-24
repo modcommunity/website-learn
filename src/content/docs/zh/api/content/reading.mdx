@@ -1,0 +1,179 @@
+---
+title: "无需密钥的读取"
+description: "匿名接口——哪些请求会应答、具体返回什么、配额，以及为什么返回的是摘要而不是完整记录。"
+order: 10
+source:
+  - docs/api/public-content-api.md
+---
+
+对于完全公开的条目，`GET /api/content/<type>` 和 `GET /api/content/<type>/<id>` **不带任何 `Authorization` 头**也会应答。
+
+```bash
+curl "https://api.moddingcommunity.com/api/content/mod/123"
+```
+
+该接口上其他操作都不会如此——所有写入、所有关系以及非内容类型的读取仍然需要密钥。
+
+## 三道关卡，必须全部通过
+
+<Params>
+  <Param name="网站允许">
+    一个全站开关（`api.anon.enabled`）。
+  </Param>
+  <Param name="该条目完全公开">
+    未隐藏（草稿或审核扣留）、非 NSFW、且不挂在隐藏的父级下——与网站自身列表的规则相同。
+  </Param>
+  <Param name="该条目的团队没有选择退出">
+    条目上的 `apiPublic`，默认开启，可在编辑表单中修改。它只管这个匿名接口：本来就能看到该条目的人所持的认证密钥不受影响。
+  </Param>
+</Params>
+
+## 哪些会应答
+
+七种内容条目：`asset`、`mod`、`server`、`community`、`article`、`collection`、`group`。
+
+关系类型——`comment`、`review`、`media`、`release`、`tag`、`favorite`、`filter`——**不**在范围内。评论是某人附在账户上的话语，它和收藏都不是“内容条目的基本信息”。
+
+## 返回什么
+
+返回**摘要**，而非记录：
+
+```json
+{
+  "data": {
+    "type": "mod",
+    "id": 123,
+    "name": "Better Vehicles",
+    "slug": "better-vehicles",
+    "path": "/example-game/m/better-vehicles",
+    "url": "https://moddingcommunity.com/example-game/m/better-vehicles",
+    "description": "…",
+    "createdAt": "2026-01-04T10:00:00.000Z",
+    "updatedAt": "2026-08-19T22:13:04.000Z",
+    "official": false,
+    "archived": false,
+    "app": { "id": 4, "name": "Example Game", "slug": "example-game" },
+    "categories": [{ "id": 9, "name": "Vehicles", "slug": "vehicles" }],
+    "tags": [{ "id": 812, "name": "vehicles" }],
+    "stats": {
+      "views": 10432,
+      "favorites": 218,
+      "likes": 190,
+      "dislikes": 4,
+      "comments": 61
+    }
+  }
+}
+```
+
+`path` 是站内相对路径。`url` 是同一地址的绝对形式，在未配置自身来源（origin）的部署上为 `null`——该接口没有别的可靠来源，因为应答按不含来源的键缓存，否则第一个调用方的 `Host` 会被发给之后的所有人。只有当条目确实无法定位时 `path` 才为 `null`：即只属于作者本人的文章，其 URL 由本接口不公开的所有者构成。
+
+`tags` 是条目的标签，最多 **12 个**，绝不包含隐藏或 NSFW 标签。标签没有单独的 slug——`name` 是唯一的，也是网站自身 `/blog/tag/<name>` 链接中插入的内容，因此它既是显示名也是键。条目没有标签时，该字段**不存在**，而不是空数组。
+
+**文章**还带有 `image`：卡片图片的绝对 CDN URL，按网站卡片所用的同一回退链选取——文章卡片图，然后横幅图，然后唯一分类的图，然后所属应用的图，最后是其图标。私有上传会被跳过而非公开，因为存储桶会拒绝它们，从而由回退项胜出。链中没有可提供的图片或部署未配置 CDN 时，该字段不存在。其他类型有同样的回退链，可以同样采用；目前只有 `article` 发布。
+
+### 服务器带有实时信息块
+
+仅 `server` 有此项，且其地址字段**只有在该服务器公开地址时**才会填充——即在其页面上模糊地址的那个 `showNetInfo` 开关。否则全部为 `null`。
+
+```json
+"server": {
+  "online": true,
+  "players": 12,
+  "maxPlayers": 64,
+  "bots": 0,
+  "map": "Procedural",
+  "gameMode": "ffa",
+  "version": "1.0",
+  "password": false,
+  "secure": true,
+  "lastOnline": "2026-08-19T22:13:04.000Z",
+  "address": "203.0.113.7",
+  "port": 27015,
+  "connect": "203.0.113.7:27015"
+}
+```
+
+`connect` 是可直接粘贴到控制台的字符串，由网站复制按钮所用的同一辅助函数生成——IPv6 带方括号返回（`[2001:db8::1]:27015`），以主机名展示的服务器则返回该主机名。
+
+它与 `address` 和 `port` **并存**而非取代它们：拼接连接 URL 的调用方需要各部分，显示地址的调用方需要标签。
+
+### 有意不提供的内容
+
+<Params>
+  <Param name="所有者">
+    成员有三个独立的匿名开关，回答“这是谁做的”的接口必须把它们全部重新推导一遍，总有一次会出错。
+  </Param>
+  <Param name="关联表中的任何内容，计数、标签和卡片图片除外">
+    媒体、文件、发布版本、玩家名单。这些是开销大的那一半，也正是密钥的用途。标签和卡片图是例外，因为*渲染*条目的调用方需要它们，且都不算负载：标签是公开的文字，图片只是一个 URL。
+  </Param>
+  <Param name="LIST 端点上的互动计数">
+    一页二十个条目会为这一层级无人索取的数字发起上百次计数查询。要获取 `stats`，请按 id 读取单个条目——列表会在 `note` 字段中说明，免得你猜测该条目是否没有统计。
+  </Param>
+</Params>
+
+## 列表
+
+`GET /api/content/<type>` 接受 `?page`、`?limit`（默认上限 20），对 `asset`、`mod`、`server` 和 `article` 还接受 `?appId` 和 `?official`。按 id 从新到旧排序。
+
+有意**不提供搜索、标签过滤和 `mine`**：匿名接口是为了让集成方了解 API 的形态，而不是当搜索引擎使用。
+
+`?official=1` 把列表限定为网站自身的帖子，`?official=0` 限定为其余内容。之所以提供它，是因为对文章而言该过滤条件**就是**博客——正是这个标记把帖子放进博客——没有它，想要博客的调用方就得翻遍整张文章表并在客户端过滤，而且每当有成员发布，结果都会变化且越来越少：
+
+```
+GET /api/content/article?official=1&limit=20
+```
+
+除 `0`、`false` 或 `no` 以外的值都视为真，对没有该标记的类型，参数会被忽略。
+
+## 服务器列表
+
+`GET /api/content/server/list` 是游戏服务器浏览器的起点：**只返回地址**。浏览器直接询问每台服务器在运行什么、有多满；唯一无法从服务器得知的是这台服务器是否存在。
+
+```
+GET /api/content/server/list?app=hungario&page=1&limit=200
+```
+
+```json
+{
+  "data": [
+    { "id": 703, "host": "203.0.113.7", "port": 6060, "queryPort": null, "protocols": ["A2S"], "app": { "id": 70, "url": "hungario" } }
+  ],
+  "pagination": { "page": 1, "limit": 200, "total": 1, "totalPages": 1 }
+}
+```
+
+<Params>
+  <Param name="host">
+    网站连接按钮使用的地址：团队选择了主机名则用主机名，否则用 IP。
+  </Param>
+  <Param name="queryPort">
+    仅当查询走与 `port` 不同的端口时设置。`null` 表示在 `port` 上查询。
+  </Param>
+  <Param name="protocols">
+    游戏的查询协议，供支持多种协议的客户端参考。
+  </Param>
+  <Param name="appId / app">
+    可选。`?appId=` 或 `?app=<url slug>` 限定到一款游戏，匹配服务器所属的游戏或它同时运行的游戏。两者同时给出时必须指向同一款游戏。不存在或已隐藏的游戏返回 `404 unknown_app`，绝不返回空列表；格式错误的返回 `400 invalid_app`。
+  </Param>
+  <Param name="limit">
+    默认值和上限均为 `api.anon.serverListMax`（200），比一般匿名页面大，因为一行只有两个端口和一个地址。按 id 从新到旧。
+  </Param>
+</Params>
+
+只有满足匿名摘要的全部要求、未被下架、当前没有处罚、在移除窗口内出现过在线记录且公开了地址的服务器才会列出。在线窗口规则避免了从未应答过的手填地址被发给每个玩家的浏览器。行中不含所有者、名称、名单或计数。
+
+这是匿名接口：同一个 `api.anon.enabled` 开关、同样的按地址配额和响应头、同样的应答缓存。带密钥的请求得到相同应答，并计入同一配额。仅支持 `GET` 和 `OPTIONS`。它是静态路径段，因此优先于 `/api/content/server/<id>`；条目 id 是数字，所以从来没有服务器能以 `list` 访问到。
+
+## 配额
+
+按来源地址在两个时间窗口内计算，两者都必须有余量。数值、响应头以及计数器本身不可用时的行为见[速率限制](/learn/api/rate-limits#匿名读取)。
+
+## CORS
+
+`access-control-allow-origin: *`，并应答 `OPTIONS`。该接口不带任何凭据也不设置 cookie，因此其他网站的页面从浏览器调用它正是预期用法。
+
+<Related>
+- [条目](/learn/api/content/items)——需认证的接口
+- [内容模型——API 公开范围](/learn/content/model#api-开放)
+</Related>

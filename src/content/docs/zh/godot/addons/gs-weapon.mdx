@@ -1,0 +1,169 @@
+---
+title: gs-weapon
+description: "玩家手持并使用的东西：一个以路径指定行为脚本的文档目录、五种开火模式、共享弹药池，以及与玩家、配装和背包之间的 duck-typed 桥接。"
+navTitle: gs-weapon
+order: 240
+badge: new
+keywords:
+  - "weapon"
+  - "weapons"
+  - "arsenal"
+  - "fire mode"
+  - "ammo"
+  - "ammunition"
+  - "reload"
+  - "hitscan"
+  - "projectile"
+  - "melee"
+  - "beam"
+source:
+  - dev02:godot/gs-weapon/README.md
+---
+
+`gs-weapon` 是武器库：玩家携带什么、当前拿出哪一件、一次使用要花费什么、何时发生。
+一次使用*做什么*，是游戏自己编写的行为脚本。
+
+依赖 `gs-core`。与 gs-player、gs-loadout 和 gs-inventory 的桥接是 duck-typed 的，
+源码中不会提到其中任何一个的名字。
+
+## 添加武器永远不需要修改插件
+
+过去一件武器是一个资源，带着任何武器可能需要的全部字段：弹丸数、扩散增长、抛射物重力、
+溅射半径。这能描述九种枪，却描述不了弓，因为弓的伤害取决于拉弓的时间长短，而没有
+对应的字段。
+
+所以定义只携带状态机需要的内容，并以路径指定行为：
+
+```gdscript
+extends "res://addons/gs_weapon/behaviour/gs_weapon_behaviour.gd"
+
+func _use(ctx: GSWeaponContext) -> GSWeaponOutcome:
+    var out := GSWeaponOutcome.of(GSWeaponOutcome.KIND_SPAWN)
+    var arrow := GSWeaponSpawn.make(&"arrow", ctx.origin, ctx.direction * lerpf(
+        25.0, 90.0, ctx.charge
+    ), ctx.entity)
+    arrow.damage = lerpf(14.0, 70.0, ctx.charge)
+    out.add_spawn(arrow)
+    return out
+```
+
+定义声明开火模式为 `CHARGE`，武器库累积拉弓量；行为读取 `ctx.charge`。没有弓类，
+武器库里也没有任何知道弓存在的分支。
+
+<Callout type="warning" title="脚本是路径，绝不是 `class_name`">
+以 [gs-cloud](/learn/godot/addons/gs-cloud) 包形式交付的游戏是在运行时挂载的，而挂载包
+中的 `class_name` 全局名不会注册到宿主中。按类名指定的武器只能随构建一起发布。
+</Callout>
+
+## 开火模式
+
+共五种，它们关乎一次使用*何时*发生，而不是它做什么。
+
+| | |
+| --- | --- |
+| `SEMI` | 按下时开火。 |
+| `AUTO` | 按住时重复。 |
+| `BURST` | 每次按下发射固定数量。 |
+| `CHARGE` | 按住时蓄力，松开时开火。 |
+| `HOLD` | 按键按下的每个 tick 都运行。 |
+
+光束和物理枪都是 `HOLD`；它们做的事完全不同，那是行为负责的部分。
+
+## 用法
+
+```gdscript
+var arsenal := GSWeaponArsenal.new()
+arsenal.catalogue = my_catalogue
+arsenal.authority = is_server
+add_child(arsenal)
+arsenal.setup()
+
+arsenal.give(&"rifle")
+```
+
+<Details title="示例：逐 tick 循环">
+
+```gdscript
+# once a tick
+var ctx := GSWeaponContext.make(player_id, tick, eye_position, aim_direction)
+ctx.speed = state.horizontal_speed()
+ctx.airborne = not state.is_grounded()
+
+var outcome := arsenal.simulate_tick(command, ctx, previous_command)
+
+for shot in outcome.shots:
+    combat.resolve_shot(shot)
+
+for spawn in outcome.spawns:
+    my_projectiles.launch(spawn)
+```
+
+使用 `GSWeaponPlayerBridge`，构建上下文只需一次调用而不是四次：
+
+```gdscript
+var ctx := GSWeaponPlayerBridge.context_for(player, tick, index)
+var outcome := arsenal.simulate_tick(command, ctx, previous_command)
+```
+
+</Details>
+
+## 它决定使用是否发生，从不决定打中了什么
+
+行为返回一个结果，不应用任何东西。
+[gs-combat](/learn/godot/addons/gs-combat) 会在回滚到扣下扳机那个 tick 的世界中结算射击，
+游戏负责生成需要生成的东西。正是这种分工，让所属客户端能够预测一次使用，而服务器能够
+依据同样的输入进行权威结算。
+
+## 一切都是上下文的纯函数
+
+行为拿到的是起点和方向，而不是摄像机；是 tick，而不是时钟；是实体 ID，而不是节点。
+因此同一件武器可以在进行预测的客户端、进行结算的服务器、校正重放、没有视口的机器人
+以及 headless 测试套件中运行。
+
+<Callout type="warning" title="散布来自哈希，而不是随机流">
+一次预测使用至少会模拟两次，校正之后每次重放还要再模拟一次，所以任何从随机流取值的
+东西每次都会产生不同的图案：客户端看到弹丸飞向一边，服务器按另一边结算，没有任何报错，
+收到的反馈是命中判定“手感很差”。
+
+散布是射手、tick、使用序号和弹丸序号的哈希。
+</Callout>
+
+## 游戏在哪里接入
+
+<Params>
+  <Param name="行为脚本">
+    自带命中扫描、抛射物、近战、光束和投掷。第六种只需要一个脚本、一个路径和表中的一行。
+  </Param>
+  <Param name="GSWeaponPlayerBridge">
+    从玩家构建上下文。起点是**眼睛**而不是身体（从胶囊体原点射出的子弹会从玩家膝盖处
+    飞出），方向是**视角**所指的方向，而不是身体朝向。两者都是表现为命中判定不佳的
+    缺陷。
+  </Param>
+  <Param name="GSWeaponLoadoutBridge">
+    根据 [gs-loadout](/learn/godot/addons/gs-loadout) 解析出的结果填充武器库。
+  </Param>
+  <Param name="GSWeaponInventoryBridge">
+    让备用弹药与 [gs-inventory](/learn/godot/addons/gs-inventory) 保持一致。背包是事实
+    来源，武器库只是它的视图；反过来做会凭空生出弹药，因为玩家丢下弹匣、换弹再捡起来，
+    子弹就比开始时更多了。
+  </Param>
+</Params>
+
+## 来自挂载包的武器
+
+`GSWeaponCatalogue.follow_content()` 从 `GSContentIndex`（默认是来自 [gs-core](/learn/godot/addons/gs-core) 的共享实例）读取武器条目，因此运行时挂载的武器包无需游戏指名就会出现。只计入当前会话（单人或联机）的包，所以离开服务器时会忘掉它下发的内容；代码中编写的武器保留，且 **ID 冲突时代码优先**。`listings()`、`listing()` 和 `categories()` 为菜单提供 `GSWeaponListing` 行，`weapon_added` 和 `listings_changed` 则通知表格发生了变化。`unfollow_content()` 停止跟随。顺序无关紧要：在第一次挂载之前和之后构建的目录看到的是同一张表。
+
+## tick 计数跟随运行频率
+
+定义中的 tick 计数（使用间隔、换弹、蓄力）是按某个 tick 频率编写的。把 `GSWeaponDef.authored_tick_rate` 设为该频率，武器库就会换算到游戏实际运行的频率（`ticks_at`、`per_tick_at`）；默认值零表示该行按运行频率编写，不做任何改变。大于零的计数绝不会向下取整为零，因为零意味着“每个 tick”或“瞬间”，这并不是所写的内容。自行计 tick 的行为应查询 `scaled_ticks` 和 `running_tick_rate`。
+
+## 弹药按名称汇集
+
+声明同一弹药类型的两件武器从同一份备弹中取用，所以手枪和卡宾枪共享一盒子弹，一个箭袋供两张弓使用。想要独立备弹的武器，就声明一个别人不用的类型。拾取物会返回实际装下的数量，因为假定全部装下的调用方会凭空生出弹药。
+
+<Related>
+- [gs-combat](/learn/godot/addons/gs-combat)：结算射击的部分
+- [gs-loadout](/learn/godot/addons/gs-loadout) · [gs-inventory](/learn/godot/addons/gs-inventory)
+- [gs-player-class](/learn/godot/addons/gs-player-class)：某个职业指定哪个武器库
+- [gs-effects](/learn/godot/addons/gs-effects)：命中可以留下什么
+</Related>

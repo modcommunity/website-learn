@@ -1,0 +1,106 @@
+---
+title: "App-punten"
+description: "De eigen valuta van een game: verdiend met ondertekende gebeurtenissen die de dedicated servers melden, alleen uit te geven in de store van die game."
+navTitle: "App-punten"
+order: 61
+keywords:
+  - "app points"
+  - "points"
+  - "currency"
+  - "POINTS_WRITE"
+  - "signed events"
+source:
+  - docs/app-points.md
+---
+
+`APP_POINTS` is een valuta die bij één app hoort. Spelers verdienen ze met gebeurtenissen die de dedicated servers van de app melden, geven ze alleen uit in de [store](/learn/api/integration/store) van die app en ze worden nooit in iets anders omgezet. De eigen store van een server kan ze niet afschrijven.
+
+De server zegt **wat er gebeurde**; de site bepaalt wat het waard is. Er is geen bedragveld.
+
+## Instellen
+
+1. Een sitebeheerder zet punten aan, en de verdienregels van de app vermelden elke gebeurtenissleutel en zijn bedrag. Een niet-vermelde sleutel levert niets op.
+2. Elke server krijgt inloggegevens met `POINTS_WRITE`; een aangemelde server heeft ze.
+3. Elke server registreert een publieke sleutel, zodat zijn batches geverifieerd kunnen worden. De eigenaar van de app beheert sleutels onder **Dashboard → Apps → Points**, of via `/api/app/v1/apps/<id>/points/keys`. Een nieuwe sleutel trekt de vorige van de server in.
+
+<Callout type="warning" title="Aanmelden registreert geen sleutel">
+De inloggegevens die een server krijgt door zich [aan te melden](/learn/api/integration/enrolment) hebben `POINTS_WRITE`, maar geen publieke sleutel. Registreer die met de hand. Standaard moet de server ook goedgekeurd zijn voor de game.
+</Callout>
+
+## Gebeurtenissen melden
+
+<Endpoint method="POST" path="/api/integration/v1/points/events" auth="Integration" scope="POINTS_WRITE">
+Een ondertekende batch van een dedicated server.
+</Endpoint>
+
+De body is `{batch, sig, ts?, nonce?}`. `batch` is een **string** met deze JSON, en `sig` is de base64-handtekening (Ed25519, of RSA-SHA256 met minstens 2048 bits) over precies die bytes:
+
+```json
+{
+  "v": 1,
+  "app": 3,
+  "server": 4821,
+  "events": [
+    {
+      "eventId": "r42-kill-7",
+      "eventKey": "kill",
+      "player": "<scoped key>",
+      "at": 1766400000,
+      "count": 1,
+      "meta": { "humans": 6, "vsBot": false }
+    }
+  ]
+}
+```
+
+`eventKey` is 1 tot 64 tekens uit `a-z0-9._:-`. `count` is standaard 1. Onderteken de string die je verstuurt; opnieuw serialiseren verandert de bytes.
+
+Het antwoord is `{ok: true, accepted, duplicate, refused, results}`, één resultaat per gebeurtenis:
+
+```json
+{ "eventId": "r42-kill-7", "status": "accepted", "amount": 10, "ledgerId": "…" }
+```
+
+Een geweigerde gebeurtenis heeft `status: "refused"`, een `code` en een `detail`. De codes zijn onder andere `unknown_event`, `rule_disabled`, `too_old`, `in_future`, `bot_match`, `player_unknown`, `player_excluded`, `overflow` en de familie `cap_*`.
+
+<Callout type="info" title="Een batch twee keer sturen is veilig">
+Gebeurtenissen zijn uniek op app, server en `eventId`. Een herhaling komt terug als `duplicate` en levert niets op.
+</Callout>
+
+### Geweigerde batches
+
+Het hele verzoek mislukt met `{ok: false, error, detail}`:
+
+| Status | `error` |
+| --- | --- |
+| `400` | `bad_batch` |
+| `401` | `bad_signature` |
+| `403` | `server_only`, `points_disabled`, `wrong_target`, `no_key`, `not_dedicated`, `excluded`, `pending`, `not_approved` |
+| `404` | `not_found` |
+| `413` | `batch_too_large` |
+| `429` | `rate_limited` |
+
+Probeer alleen opnieuw na een netwerkfout, een `5xx` of een `429`, met dezelfde bytes.
+
+## Limieten
+
+Gebeurtenissen worden standaard na een dag geweigerd. Plafonds per gebeurtenis, per speler per dag, per speler in totaal en per server per uur zijn site-instellingen, onbeperkt bij `0`. Standaard levert een gebeurtenis met `meta.vsBot` gezet, of met één of geen mensen, niets op.
+
+## Vanuit Godot
+
+`GSPointsReporter`, in `gs-achievements`, bundelt, ondertekent en probeert opnieuw voor je. Ondertekenen vereist [`gs-cloud`](/learn/godot/addons/gs-cloud).
+
+```gdscript
+var reporter := GSPointsReporter.new()
+add_child(reporter)
+# set `reporter.client` to your GSBackboneClient, then:
+reporter.configure(config)        # GSPointsReporterConfig; test-signs at boot
+reporter.report(player_key, "kill", 1, {"humans": 6, "vsBot": false})
+```
+
+Hij leest `app_id`, `server_id` en een van `private_key_path` of `private_key_pem` (een PEM wordt geweigerd vanuit de omgeving of opdrachtregel), uit een JSON-bestand, `GS_POINTS_*` of `--points-<key>=`. Niet-verzonden gebeurtenissen worden op schijf gelogd, één wachtrij per serverproces. Een batch die met een andere `4xx` wordt geweigerd, wordt weggegooid, als fout gelogd en aangekondigd met `batch_dropped`.
+
+<Related>
+- [Store-API](/learn/api/integration/store)
+- [Serveraanmelding](/learn/api/integration/enrolment)
+</Related>

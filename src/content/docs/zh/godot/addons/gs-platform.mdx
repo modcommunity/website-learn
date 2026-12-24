@@ -1,0 +1,120 @@
+---
+title: gs-platform
+description: "把 gs-auth、gs-user 和 gs-user-avatar 合并成一个准入流程，并绑定到 gs-server——账户 id 变成限定作用域密钥的唯一场所。"
+navTitle: gs-platform
+order: 120
+keywords:
+  - "admission"
+  - "join flow"
+  - "scoped id"
+  - "onboarding"
+  - "entitlements"
+  - "hub"
+source:
+  - dev02:godot/gs-platform/README.md
+  - dev02:godot/gs-platform/CLAUDE.md
+  - dev02:godot/gs-platform/docs/design.md
+---
+
+`gs-auth` 说明你是谁。`gs-user` 说明我们了解你什么。`gs-user-avatar` 说明你长什么样。它们彼此一无所知——这正是它们可以逐个采用的原因——所以没有东西把它们连起来。这个插件做到了。
+
+需要 `gs-core` 和 `gs-server`。
+
+它需要 `gs-core` 和 [`gs-server`](/learn/godot/addons/gs-server)，并在运行时发现另外三个。**任意子集都能工作，包括一个都没有。**
+
+```gdscript
+var hub := GSPlatformHub.new()
+add_child(hub)
+
+var admitted := await hub.admit(identity)
+var player: GSPlatformPlayer = admitted.value
+
+player.key()            # scoped id — what everything else uses
+player.display_name()   # from the profile, falling back to the identity
+player.avatar           # resolved, conformed, entitlement-checked
+```
+
+在 `gs-server` 上，改为加载模块，它会按每个连接完成这些：
+
+```gdscript
+server.modules.load_module("res://addons/gs_platform/gs_platform_module.gd")
+```
+
+它通过 `GSRegistry` 找到 hub，接纳每个已认证的客户端，把结果放到 `session.data["platform"]`，应用档案中的名字，在玩家离开时释放状态，并向控制台添加 `platform_status` 和 `platform_name`。
+
+在具有 `PROFILE` 签入阶段的 gs-server 上，准入会**拦住生成**：模块在 hub 接纳每个已认证玩家期间把他留在该阶段，然后放行，于是游戏落座的是名字和头像都已解析好的人。必需的准入（`require_avatar` 或 `require_profile`）会一直拦住直到完成，或在该阶段用 `refuse_profile` 拒绝玩家；可选的准入在 `admission_timeout_sec` 之后放玩家进入，并在其身后完成。拦截是在 gs-server 自身的 `client_state_changed` 内同步取得的，因为处理函数一返回服务器就会检查拦截。`gates_spawn()` 说明模块前面的服务器是否有该阶段；在旧版 gs-server 上，或对于在该阶段之后接管的会话，准入在生成**之后**完成，拒绝就是踢出。
+
+由于准入仍可能较晚完成，模块声明了三个服务器事件，各携带 `userid` 和 `peer_id`：`player_admitted`，在档案和头像解析完成时（有拦截时通常在生成之前触发，因此重绘处理函数发现无人落座，什么也不做）；`player_renamed`，当运维的 `platform_name` 修改在线玩家名字时（它也设置会话的显示名）；以及 `player_avatar_changed`。游戏对它们 `hook_post`，用已有的途径重绘。客户端不会被告知拦截：它在自己的登录阶段等待。
+
+## 身份层：`GSPlatformIdentity`
+
+过去每个游戏都自带一份链条副本，按依赖顺序搭建内容分发、backbone 上报、档案、头像和 hub——其中两份分别是 262 行和 215 行，只差一行。`GSPlatformIdentity` 就是只此一份的该链条。游戏交给它一个头像 schema 和一个默认头像函数：
+
+```gdscript
+var identity := GSPlatformIdentity.new()
+identity.avatar_schema = MyAvatars.schema()            # optional: unset, the site's own schema is used
+identity.stock_avatar_fn = MyAvatars.stock_avatar      # what a first-time player wears
+identity.avatar_translate_fn = MyAvatars.from_site      # optional: the site's avatar, in this game's schema
+add_child(identity)
+await identity.setup()
+await server.modules.load_module("res://addons/gs_platform/gs_platform_module.gd")
+```
+
+[gs-game](/learn/godot/addons/gs-game) 模块从 `_make_identity()` 返回一个，并省略最后一行——`GSGameModule` 自己加载平台模块。认证不在其中：证明某人是谁发生在 gs-server 的握手里。
+
+注册了 `gs_backbone_client` 时（server-deploy 会用其列表凭据注册一个），头像存储是**网站**的头像路由，只读，而不是网站永远看不到的本地文件；`avatar_translate_fn` 把网站的 `builtin` schema 映射到游戏的 schema，未设置时成员穿游戏的默认外观。
+
+档案遵循同样的规则。开启 `use_backbone_profiles`（默认）且 backbone 客户端持有集成凭据时，网站为其发放过密钥的玩家（`scoped_key` 声明）的档案经由 `GSPlatformUsers`（仍是 `GSUserManager`）和 `GSPlatformProfileStore` 从网站读取并保存到网站。访客、本地账户或任何从服务器自身密钥派生的密钥留在服务器磁盘上，因为网站从未生成过那个密钥，会对每次读取回 404，并让每次保存失败。被网站拒绝的凭据（401 或 403，例如在具备档案权限之前登记的凭据）在进程的剩余时间回退到本地存储，只提示一次。档案能跟随玩家多远取决于凭据的作用域：绑定到应用的凭据在持有它的所有服务器间共享档案，服务器自己的凭据则把档案留在该服务器上。
+
+## 它存在的意义：这一次转换
+
+```
+identity.uid          "backbone:acc-1"     global; a server must never see this
+   -> profile.user_key  "sWrM4ym4beWFH0Nx"  scoped; what everything else keys on
+   -> avatar filed under the SAME scoped key
+```
+
+改用账户 id 存放头像在测试里运行完美，却悄悄把每个玩家的全局标识交给了每个服务器运营者。`GSPlatformHub` 是发生这种转换的唯一场所，而 `GSPlatformPlayer.account_uid()` 的命名就是要让它在调用处格外显眼。
+
+## 所有可选项保持可选
+
+| 已安装 | 会发生什么 |
+| --- | --- |
+| 三个都有 | 档案、头像、权益、引导标志 |
+| 仅 `gs-user` | 一个档案和一个作用域密钥；没人有头像，也没有任何东西去索要 |
+| 都没有 | 一个使用身份名字、没有作用域密钥的玩家 |
+| 存储损坏 | 玩家仍能进入且可见，任何数据都不会被覆盖 |
+
+一个需要三者齐备才能启动的沙盒，在项目第一天根本没法用，而那正是人们决定是否采用某样东西的日子。
+
+## 游戏在哪里接入
+
+<Params>
+  <Param name="GSPlatformModule">
+    把它加载进 `gs-server`，准入就接好了。需要不同的加入流程时，可以派生子类，
+    或直接调用 `GSPlatformHub.admit`。
+  </Param>
+  <Param name="GSPlatformHub.entitlement_source" type="Callable">
+    “这个玩家拥有什么”的来源——购买、季票、网站群组。未设置时玩家一无所有，这是
+    响亮的默认值而非悄无声息的默认值。
+  </Param>
+  <Param name="GSPlatformConfig">
+    超时、是否要求引导流程，以及缺少某个子系统意味着什么。
+  </Param>
+  <Param name="信号">
+    `player_admitted`、`player_refused`、`player_released`、`avatar_changed`。
+  </Param>
+</Params>
+
+<Callout type="info" title="真正跑通接缝才能发现缺陷">
+`seam_selftest` 用真实的 RSA 密钥、真实的票据和真实的存储把四个插件放进同一进程；
+`sandbox_server` 启动一个真实的 `GSServer`，加载模块，并通过真实套接字连接一个真实的
+`GSClientLink`。第一次运行就发现了 `gs-server` 的两个缺陷，**两者都让任何配置下都无法
+加入**，而且都无法从 gs-server 自己的 300 项检查套件中触达。
+</Callout>
+
+<Related>
+- [`gs-auth`](/learn/godot/addons/gs-auth)
+- [`gs-user`](/learn/godot/addons/gs-user)
+- [`gs-user-avatar`](/learn/godot/addons/gs-user-avatar)
+</Related>

@@ -1,0 +1,166 @@
+---
+title: "Éléments"
+description: "Créer, lire, mettre à jour et supprimer des éléments de contenu : les points de terminaison, les champs acceptés par chaque type, les filtres et la sémantique des opérations en masse."
+order: 20
+source:
+  - docs/api/public-content-api.md
+---
+
+## Points de terminaison
+
+```
+GET    /api/content/{type}          list          ?page=1&limit=1000&mine=1&…
+POST   /api/content/{type}          create        one object, or an array (≤ 25)
+PUT    /api/content/{type}          bulk update   array of { id, … } (≤ 25)
+DELETE /api/content/{type}          bulk delete   [1,2,3] or { "ids": [1,2,3] } (≤ 100)
+
+GET    /api/content/{type}/{id}     read one
+PUT    /api/content/{type}/{id}     update one (partial)
+DELETE /api/content/{type}/{id}     delete one
+```
+
+## Liste
+
+<Endpoint method="GET" path="/api/content/{type}" auth="API key" scope="canRead">
+Lister les éléments d'un type.
+</Endpoint>
+
+`page` vaut `1` par défaut. `limit` vaut `api.list.limitDefault` (500) par défaut et est borné : relevé à au moins 1 et **abaissé** à `api.list.limitMax` (1000) plutôt que refusé. Ce sont deux réglages de l'opérateur, et le plafond est **par rôle**, ce qui permet à un opérateur d'accorder à un rôle une page plus grande sans modifier le code. Demandez ce que vous voulez et lisez ce qui revient ; `pagination.total` est dans tous les cas le nombre total de correspondances.
+
+`?mine=1` restreint une liste aux lignes qui vous appartiennent, et c'est **le seul moyen de lister vos propres éléments masqués**. Sinon, les listes excluent les lignes masquées pour les non-membres de l'équipe.
+
+### Filtres
+
+Les listes d'éléments de contenu acceptent ces paramètres de requête facultatifs, et seuls ceux que le type prend en charge sont appliqués :
+
+| Paramètre | Exemple | Signification |
+| --- | --- | --- |
+| `search` | `?search=rust` | Le nom ou le titre contient le texte, sans tenir compte de la casse |
+| `tags` | `?tags=pvp,vanilla` | Possède **au moins un** de ces tags |
+| `categoryIds` | `?categoryIds=3,7` | Dans l'une de ces catégories |
+| `communityId` | `?communityId=12` | Appartient à cette communauté |
+| `nsfw` | `?nsfw=0` | Indicateur NSFW |
+
+Les réponses de liste sont mises en cache pendant `api.list.cacheSec` (30 secondes par défaut).
+
+## Création
+
+<Endpoint method="POST" path="/api/content/{type}" auth="API key" scope="canWrite">
+Un objet, ou un tableau de 25 au maximum.
+</Endpoint>
+
+```bash
+curl -X POST https://api.moddingcommunity.com/api/content/asset \
+  -H "Authorization: Bearer $TMC_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+        "name": "My Tool",
+        "description": "Does a thing",
+        "hidden": true,
+        "tags": ["tooling", "gamedev"],
+        "media": [{ "externalUrl": "https://example.com/shot.png", "title": "Screenshot" }]
+      }'
+```
+
+## Champs
+
+`id` et `ownerId` / `userId` sont **rejetés** : la colonne du propriétaire est injectée à partir de l'utilisateur de la clé, et l'id vient de l'URL. Les schémas sont stricts : un champ mal orthographié donne un `400` au lieu d'être ignoré en silence.
+
+Quelques champs sont acceptés par le schéma puis résolus **selon votre rôle** : `isOfficial`, `officialPack` sur les assets, la paire d'antidatage `createdAt` / `lastEdit`, `primary` sur les groupes et l'état `flagged` d'une communauté. Une clé qui n'appartient pas à l'équipe ne peut pas les définir.
+
+### Partout
+
+Tous les éléments de contenu acceptent cet ensemble ; les tableaux par type ci-dessous ne mentionnent donc que ce qui est propre au type :
+
+| Champ | |
+| --- | --- |
+| `url` | Le slug. Le modifier laisse une redirection |
+| `description`, `content` | Le texte de la carte et le corps |
+| `hidden` | Un brouillon. Pour les autres, il se comporte comme s'il n'existait pas |
+| `delist` | **Non répertorié, mais pas masqué** : absent des navigateurs, des carrousels, de la recherche et du sitemap, tout en conservant sa page et tout ce qui y est rattaché |
+| `nsfw` | |
+| `usesAi` | Déclaration « contient de l'IA ou a été créé avec ». Simple divulgation : ne filtre et ne bloque rien |
+| `archived` | Pas sur les articles ni les collections |
+| `apiPublic` | Accès en lecture anonyme via cette API. Activé par défaut, voir [Lire sans clé](/learn/api/content/reading) |
+| `allowRatings`, `allowReviews`, `allowComments`, `allowMedia` | Les bascules d'engagement. Les collections n'ont pas `allowRatings` : il n'y a rien à y aimer |
+| `bannerId`, `iconId`, `cardId` | Ids de fichiers. **Les serveurs les nomment `banner` / `icon` / `card`** |
+| `categoryIds` | L'ensemble de la taxonomie. **Remplace tout l'ensemble** lorsqu'il est présent |
+| `tags` | Noms de tags, jusqu'à 100. `undefined` les laisse ; `[]` les vide |
+
+<Callout type="warning" title="`categoryId` et `categoryIds` sont des champs différents">
+`categoryId` est la catégorie unique, souvent détectée automatiquement, qu'un type peut porter ; `categoryIds` est la sélection multiple du propriétaire, et elle remplace tout l'ensemble. Les deux existent parce que le formulaire d'édition envoie les deux. **Les groupes n'ont que `categoryIds`** : un `categoryId` sur un groupe était auparavant accepté et ne faisait rien, en silence.
+</Callout>
+
+### Par type
+
+| Type | Requis à la création | Accepte aussi |
+| --- | --- | --- |
+| `asset` | `name` | `appId`, `communityId`, `categoryId`, `environment`, `license`, `virusScanLink`, `repoName`, `subDisabled`, `media`, `releases`, `sourceItems` |
+| `mod` | `name`, `content`, `appId` | `install`, `communityId`, `categoryId`, `environment`, `license`, `virusScanLink`, `subDisabled`, `media`, `releases`, `links`, `sourceItems`, `team`, `redirect` |
+| `server` | `appId` | Voir [les serveurs](#les-serveurs-sont-une-liste-dautorisation-à-trois-niveaux) ci-dessous |
+| `community` | `name` | `ageRequirement`, `appIds`, `categoryId`, `media`, `links` |
+| `article` | `title`, `content` | `appId`, `communityId`, `categoryId`, `modId`, `serverId`, `assetId`, `userTargetId`, `media` |
+| `collection` | `name` | `appId`, `items`, `media`, `includeItemMedia`, `subDisabled` |
+| `group` | `name` | `inviteOnly`, `appIds`, `appId`, `articleId`, `collectionId`, `communityId`, `modId`, `serverId`, `assetId`, `serverMapId` |
+
+<Callout type="warning" title="Trois pièges d'orthographe">
+Les **articles** utilisent `title` là où tous les autres types utilisent `name`.
+
+Les **serveurs** nomment leurs relations d'image `icon` / `banner` / `card` ; tous les autres types utilisent `iconId` / `bannerId` / `cardId`.
+
+**Le tableau de sources en ligne s'appelle `sourceItems`**, pas `sources` : c'est [la sous-ressource de relation](/learn/api/content/relations) qui s'appelle `sources`.
+</Callout>
+
+Les champs `appId`, `modId`, `serverId` et autres d'un groupe disent **de quoi parle le groupe** ; `appIds` est la relation plusieurs-à-plusieurs distincte des jeux qu'il couvre. Ce ne sont pas les mêmes champs, et définir l'un ne définit pas l'autre.
+
+### Les serveurs sont une liste d'autorisation à trois niveaux
+
+Le serveur est le seul type dont l'API **choisit** les champs au lieu d'en omettre. Ses données d'entrée sont partagées avec le scanner de requêtes et portent toute la télémétrie de ce scanner ; un nouveau champ du scanner ne peut donc jamais fuiter sur la surface publique simplement parce qu'il a été ajouté en amont.
+
+<Params>
+  <Param name="Champs ordinaires du propriétaire">
+    `name`, `description`, `content`, `rules`, `srcUrl`, `url`, the address (`ip4`, `ip6`, `port`, `portQuery`, `hostName`, `useHostName`), `countryId`, `appId`, `communityId`, `showNetInfo`, `showUsers`, `showVars`, `showSlideshow`, `icon`, `banner`, `card`, `tags`, `media`, `links`, `releases`.
+  </Param>
+  <Param name="Faits descriptifs que le propriétaire peut indiquer">
+    `gameMode`, `version`, `password`, `secure`, `os`, `dedicated`. Le formulaire d'édition les a toujours affichés, et aucun ne fait monter un serveur dans un classement : corriger un système d'exploitation mal détecté est légitime.
+  </Param>
+  <Param name="Télémétrie protégée">
+    `online`, `curUsers`, `maxUsers`, `bots`, `avgUsers`, `vars`, `map` et `users`. Acceptés par le schéma puis vérifiés, **au moment de la requête**, par rapport aux déblocages propres à ce serveur, car la réponse dépend de la ligne et non de la charge utile.
+  </Param>
+</Params>
+
+<Callout type="warning" title="La télémétrie est refusée tant que le serveur ne l'a pas débloquée">
+Le nombre de joueurs, l'indicateur en ligne, la carte actuelle, la liste des joueurs et le dump brut des règles sont **mesurés, pas déclarés** : l'API les refuse à tout le monde, propriétaire et équipe compris. Un serveur capable de saisir son propre `curUsers` dépasserait gratuitement tous les serveurs honnêtes.
+
+Il y a exactement deux façons d'être digne de confiance pour cela : une **intégration** sur le serveur détenant `SERVER_STATS` / `SERVER_USERS`, ou le propriétaire qui active le **remplacement de requête** correspondant, qui retire le champ au scanner. Le refus nomme les champs refusés et les deux voies. Voir [Déclarer vos propres statistiques](/learn/servers/reporting).
+</Callout>
+
+Jamais modifiables, par qui que ce soit : `lastScanned`, `retryCnt`, `locLat` / `locLon`, `isOfficial` et les curseurs de détection du scanner. C'est de la comptabilité interne sans signification pour le propriétaire, et aucun déblocage ne les rend modifiables.
+
+La **lecture** d'un serveur est volontairement l'opposé de son écriture : tout ce que nous savons d'un serveur est public sur sa page, donc `GET /api/content/server/{id}` résout la carte, le pays, les catégories, le jeu de règles et la liste des joueurs (jusqu'à 512 lignes) au lieu de vous obliger à analyser la page pour connaître la carte actuelle. Les bascules `showUsers` et `showVars` du propriétaire s'appliquent toujours aux deux derniers ; le propriétaire et l'équipe voient toujours les deux.
+
+## Mise à jour
+
+<Endpoint method="PUT" path="/api/content/{type}/{id}" auth="API key" scope="canWrite">
+Une mise à jour **partielle** : les valeurs scalaires omises conservent leur valeur enregistrée.
+</Endpoint>
+
+**Les tableaux de relations font exception.** Un tableau de relations en ligne est toujours l'ensemble *complet* : un `PUT` sans clé `media` ne touche pas aux médias, mais un `PUT` avec `"media": [ … ]` remplace toute la galerie. Il n'existe aucun moyen de dire « ajoutez-en un » en ligne : utilisez [la sous-ressource de relation](/learn/api/content/relations).
+
+## Sémantique des opérations en masse
+
+La création et la mise à jour en masse **valident et autorisent chaque élément avant d'en écrire un seul** ; une faute de frappe dans le dernier ne peut donc pas laisser les neuf premiers à moitié créés.
+
+Les écritures elles-mêmes s'exécutent les unes après les autres et ne sont *pas* enveloppées dans une transaction : les écrivains canoniques se ramifient dans leur propre synchronisation des relations et invalidation du cache. Si une écriture échoue en cours de route, la réponse signale l'échec et renvoie ce qui a bien été enregistré :
+
+```json
+{ "error": "…", "index": 3, "data": [ /* the items created before the failure */ ] }
+```
+
+**La suppression en masse autorise d'abord tout le lot** et ne supprime rien si un id vous est interdit.
+
+<Related>
+- [Relations](/learn/api/content/relations)
+- [Fichiers](/learn/api/content/files)
+- [Erreurs](/learn/api/errors)
+</Related>

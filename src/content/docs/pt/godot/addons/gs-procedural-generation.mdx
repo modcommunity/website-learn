@@ -1,0 +1,93 @@
+---
+title: "gs-procedural-generation"
+description: "Níveis gerados como uma sequência ordenada de passos determinísticos sobre um documento: salas, cavernas, corredores com ciclos propositados, marcadores e um validador que recusa um mapa que ninguém conseguiria terminar."
+navTitle: "gs-procedural-generation"
+order: 470
+badge: new
+keywords:
+  - "procedural"
+  - "generation"
+  - "levels"
+  - "rooms"
+  - "caves"
+  - "corridors"
+  - "seed"
+  - "validator"
+  - "flood fill"
+source:
+  - dev02:godot/gs-procedural-generation/README.md
+---
+
+O `gs-procedural-generation` gera um nível como um **documento** (uma grelha, uma lista de salas, uma lista de ligações e uma lista de marcadores) e deixa a construção para o jogo.
+
+Requer `gs-core`.
+
+## Porquê um documento em vez de uma árvore de cena
+
+Um gerador que instancia nós à medida que avança não pode ser comparado entre duas máquinas, verificado por uma suite, partilhado por um jogo 2D e um 3D, nem interrompido a meio. Trabalhar sobre o `GSProcGenDoc` dá, em troca, quatro coisas, por ordem de importância:
+
+- **Dois pares chegam a acordo comparando um hash.** Uma semente e um `fingerprint()`, não um mapa.
+- **«É possível terminar?» é uma pergunta que se pode fazer.** É um preenchimento por inundação sobre uma grelha.
+- **Um gerador, duas dimensões.** Um jogo visto de cima lê a grelha como mosaicos; um jogo na primeira pessoa extrude-a.
+- **Pode ser gerado ao longo de vários frames** sem que ninguém entre num mundo meio construído.
+
+## Utilização
+
+```gdscript
+var p := GSProcGenPipeline.new()
+p.width = 64
+p.height = 64
+p.add(rooms).add(corridors).add(spawns).add(validate)
+p.seed_source = rng                       # optional; takes the session's seed
+
+var res := p.generate(seed)
+if res.ok:
+    build(res.value as GSProcGenDoc)
+```
+
+Ou repartido por frames, um passo de cada vez na thread principal, porque um modelo web sem threads é a maioria deles. A execução repartida e a bloqueante produzem exatamente o mesmo mapa, o que torna a repartição um pormenor de implementação.
+
+<Details title="Exemplo: o executor repartido">
+
+```gdscript
+runner.pipeline = p
+runner.finished.connect(_build)
+runner.begin(seed)
+```
+
+</Details>
+
+## O validador
+
+Gerar é fácil. O problema é gerar sem poder produzir uma ronda impossível de jogar. Uma caverna de autómato telemóvel tem bolsas seladas *por construção*; um colocador de salas pode emparedar um início que escavou antes; um objetivo espalhado cai numa câmara sem porta em cerca de uma semente em cada trinta. Cada um destes casos é invisível a qualquer outro tipo de verificação: o mapa está bem formado, as contagens estão certas, as salas têm o tamanho devido, e um jogador entra e não consegue terminar.
+
+```gdscript
+var check := GSProcGenValidate.new()
+check.from_kind = &"spawn"
+check.min_connected_fraction = 0.6     # connected AND not mostly wasted
+check.fill_unreachable = true          # usually better than failing
+```
+
+<Callout type="info" title="Uma falha volta a tentar com uma semente misturada, não com a seguinte">
+`seed + 1` é o mundo de outra pessoa, por isso uma falha na semente 41 entregaria em silêncio a um jogador o mapa que a semente 42 devia ter produzido.
+</Callout>
+
+## Cada passo tira do seu próprio fluxo
+
+Com um gerador partilhado, inserir um passo desloca todos os números aleatórios seguintes, pelo que acrescentar uma passagem de «espalhar entulho» altera a disposição das salas. O `GSProcGenRandom` deriva um fluxo filho fazendo o hash de um nome, e dois filhos nunca se perturbam.
+
+O `GSProcGenRandom` são os nomes deste complemento (`stream(name)`, `at(index)`) sobre o `GSRandomStream` do [gs-core](/learn/godot/addons/gs-core#aleatoriedade-reproduzível), que tira todos os números; `core()` chega ao fluxo subjacente. Em tempos tinha a sua própria cópia do misturador. Comparando os dois com várias sementes, revelaram-se idênticos, por isso nenhum mapa mudou quando passou a ser um invólucro, e não deve voltar a ter um misturador próprio. O que quem chama fornece é a **semente**, através de uma `seed_source` por duck typing com um método `seed_for(name)`.
+
+## Uma árvore de cobertura é um mau nível
+
+O `GSProcGenConnect` constrói uma árvore de cobertura mínima (os corredores mais baratos que garantem uma só peça) e depois acrescenta mais `extra_loops`. Uma árvore tem exatamente um caminho entre duas salas quaisquer, por isso cada combate é um corredor, cada retirada é o caminho por onde veio, e o mapa lê-se como uma sequência em vez de um lugar.
+
+<Callout type="info" title="`to_ascii()` vale mais do que parece">
+Todos os erros de gerador que este tipo de código tem são visíveis em dez linhas de texto e invisíveis em qualquer asserção que não imprima uma. Imprima o mapa quando uma verificação falhar.
+</Callout>
+
+<Related>
+- [gs-core](/learn/godot/addons/gs-core#aleatoriedade-reproduzível) — os fluxos com semente da coleção, e uma das coisas que `seed_source` pode ser
+- [gs-map](/learn/godot/addons/gs-map) — mapas como conteúdo, a metade feita à mão
+- [gs-npc](/learn/godot/addons/gs-npc) — navegação sobre um mapa construído por código
+</Related>

@@ -1,0 +1,97 @@
+---
+title: "gs-stats"
+description: "ゲームが一度だけ宣言するプレイヤーごとの統計（カウンター、ゲージ、最高値、最低値）を、まとめた差分として、アプリまたはサーバーの連携で TMC の基盤に報告します。"
+navTitle: "gs-stats"
+order: 400
+keywords:
+  - "statistics"
+  - "stats"
+  - "counters"
+  - "kills"
+  - "deaths"
+  - "telemetry"
+  - "deltas"
+  - "merge"
+source:
+  - dev02:godot/gs-stats/README.md
+  - dev02:godot/gs-stats/CLAUDE.md
+  - dev02:godot/gs-stats/docs/design.md
+---
+
+リーダーボードはプレイヤー 1 人につき 1 つの数値を順位付けしたものです。ゲームが数えるものの大半はそうではありません。キル、デス、ジャンプ、移動距離、プレイ秒数、最高速度、レベル。プレイヤーごとに多くの数値が累積されます。
+
+`gs-core` が必要です。`gs-auth` は任意で、インポートされることはありません。
+
+**全員が合意すべきことはただ 1 つ、新しい値と古い値をどう合わせるかです。** そのため統計は*種類*（加算、置き換え、大きい方を保持、小さい方を保持）を宣言し、そのルールは数えるゲーム、まとめるレポーター、保存するサイトで同じように適用されます。
+
+```gdscript
+var schema := GSStatsSchema.new()
+schema.define(&"kills").publish = true
+schema.define(&"top_speed", GSStatsDef.Kind.BEST, "Top speed").publish = true
+schema.define(&"level", GSStatsDef.Kind.GAUGE)          # kept, never reported
+
+var tracker := GSStatsTracker.new()
+tracker.schema = schema
+tracker.report_to_backbone = true
+tracker.reporter.client = backbone      # gs-auth's GSBackboneClient
+add_child(tracker)
+
+tracker.begin(player_key, display_name) # the SCOPED key, never the account id
+tracker.record(player_key, &"kills")
+tracker.record(player_key, &"top_speed", 41.2)
+tracker.end(player_key)
+```
+
+30 秒ごと、そして終了時にもう一度、トラッカーは各プレイヤーの前回の報告からの差分を送ります。**通信されるのは差分**なので、2 台のサーバーが同じプレイヤーを報告しても互いに上書きしません。
+
+## もう 1 つの経路
+
+プレイヤー自身のクライアントは、プレイヤーのトークンで自分の数値を送ります。連携資格情報は一切関わりません。
+
+```gdscript
+var mine := GSStatsClient.new()
+mine.schema = schema
+mine.client = auth_client        # gs-auth's GSAuthClient
+add_child(mine)
+
+mine.record(&"launches")
+var held := await mine.fetch_mine()
+```
+
+どちらも**同じ行**に入ります。クライアントはアプリ自身のスコープのメンバーキーで送るためです。競技に関わるものはサーバーに置いてください。この経路は日記のためのものです。
+
+## ゲームとの接続点
+
+<Params>
+  <Param name="GSStatsSchema / GSStatsDef">
+    各統計は一度だけ宣言します。id、`Kind`（`COUNTER`、`GAUGE`、`BEST`、`LOWEST`）、表示名、`publish` です。`publish` を切った統計はローカルに保持され、報告されません。
+  </Param>
+  <Param name="GSStatsTracker">
+    サーバー側の経路。`begin`、`record`、`end` と、`GSBackboneClient` に向けるレポーターです。
+  </Param>
+  <Param name="GSStatsClient">
+    `GSAuthClient` 上のプレイヤー側の経路。
+  </Param>
+  <Param name="GSStatsValues">
+    累積された値の集合と、`GSStatsDef.merge` が定義する統合。
+  </Param>
+  <Param name="シグナル">
+    `recorded`, `refused`, `reported`.
+  </Param>
+</Params>
+
+終了直前のサーバーには未送信の差分があります。[gs-game](/learn/godot/addons/gs-game) 上のゲームは、サーバーが正常に終了するときにそれを送ります。プロセスを kill すると省略されます。独自の `GSStatsBoards` を配置するホストは、終了前にその `drain()` を `await` します。
+
+<Callout type="warning" title="アカウント ID をプレイヤーキーとして受け付けません">
+サーバーから出る前に拒否します。キーはスコープごとに派生させたものである必要があります。[`gs-user`](/learn/godot/addons/gs-user#識別の問題とその答え) を参照してください。
+</Callout>
+
+<Callout type="info" title="統合ルールは意図的に二重化しています">
+アドオンの `GSStatsDef.merge` とサイト側の統合は、意図的に同じ関数です。ゲームにしかないルールはサイトがバッチに適用できず、両者が食い違えば何も失敗しないまま数値が誤ります。両側で直接テストしています。
+</Callout>
+
+<Related>
+- [`gs-leaderboard`](/learn/godot/addons/gs-leaderboard): 統計は事実で、リーダーボードはその見せ方です
+- [統計カタログ JSON](/learn/godot/stats-deployment): 公開する統計をリポジトリで管理し、サイトに取り込みます
+- [連携 API](/learn/api/integration/stats)
+</Related>

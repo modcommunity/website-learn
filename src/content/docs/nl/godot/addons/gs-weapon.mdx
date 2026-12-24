@@ -1,0 +1,188 @@
+---
+title: gs-weapon
+description: "Wat een speler vasthoudt en gebruikt — een catalogus van documenten die een gedragsscript via een pad benoemen, vijf vuurmodi, gedeelde munitie en duck-typed bruggen naar de speler, de loadout en de tas."
+navTitle: gs-weapon
+order: 240
+badge: new
+keywords:
+  - "weapon"
+  - "weapons"
+  - "arsenal"
+  - "fire mode"
+  - "ammo"
+  - "ammunition"
+  - "reload"
+  - "hitscan"
+  - "projectile"
+  - "melee"
+  - "beam"
+source:
+  - dev02:godot/gs-weapon/README.md
+---
+
+`gs-weapon` is het arsenaal: wat een speler bij zich draagt, wat daarvan getrokken
+is, wat een gebruik kost en wanneer er een plaatsvindt. Wat een gebruik *doet* is
+een gedragsscript dat het spel schrijft.
+
+Vereist `gs-core`. De bruggen naar gs-player, gs-loadout en gs-inventory zijn
+duck-typed en geen daarvan wordt in de broncode genoemd.
+
+## Een wapen toevoegen betekent nooit de addon aanpassen
+
+Een wapen was vroeger één resource met elk veld dat een wapen maar zou kunnen
+willen: hagelkorrels, toename van de spreiding, zwaartekracht van het projectiel,
+splashradius. Dat beschrijft negen soorten vuurwapens en kan geen boog beschrijven,
+want de schade van een boog komt voort uit hoe lang hij gespannen is, en daar is
+geen veld voor.
+
+Een definitie bevat dus alleen wat de toestandsmachine nodig heeft, en benoemt een
+gedrag via een pad:
+
+```gdscript
+extends "res://addons/gs_weapon/behaviour/gs_weapon_behaviour.gd"
+
+func _use(ctx: GSWeaponContext) -> GSWeaponOutcome:
+    var out := GSWeaponOutcome.of(GSWeaponOutcome.KIND_SPAWN)
+    var arrow := GSWeaponSpawn.make(&"arrow", ctx.origin, ctx.direction * lerpf(
+        25.0, 90.0, ctx.charge
+    ), ctx.entity)
+    arrow.damage = lerpf(14.0, 70.0, ctx.charge)
+    out.add_spawn(arrow)
+    return out
+```
+
+De definitie zegt dat de vuurmodus `CHARGE` is en het arsenaal telt het spannen op;
+het gedrag leest `ctx.charge`. Er is geen boogklasse en geen vertakking in het
+arsenaal die weet dat er bogen bestaan.
+
+<Callout type="warning" title="Het script is een pad, nooit een `class_name`">
+Een spel dat als [gs-cloud](/learn/godot/addons/gs-cloud)-pack wordt geleverd, wordt
+tijdens het draaien gemount, en de `class_name`-globals van een gemount pack worden
+niet in de host geregistreerd. Een wapen dat via zijn klasse wordt benoemd, zou
+alleen binnen de build geleverd kunnen worden.
+</Callout>
+
+## Vuurmodi
+
+Vijf, en ze gaan over *wanneer* een gebruik plaatsvindt, niet over wat het doet.
+
+| | |
+| --- | --- |
+| `SEMI` | Vuurt bij het indrukken. |
+| `AUTO` | Herhaalt zolang je vasthoudt. |
+| `BURST` | Vuurt een vast aantal per druk. |
+| `CHARGE` | Bouwt op zolang je vasthoudt, vuurt bij loslaten. |
+| `HOLD` | Draait elke tick dat de knop ingedrukt is. |
+
+Een straal en een physics gun zijn allebei `HOLD`; dat ze totaal verschillende
+dingen doen, is het deel van het gedrag.
+
+## Gebruik
+
+```gdscript
+var arsenal := GSWeaponArsenal.new()
+arsenal.catalogue = my_catalogue
+arsenal.authority = is_server
+add_child(arsenal)
+arsenal.setup()
+
+arsenal.give(&"rifle")
+```
+
+<Details title="Voorbeeld: de lus per tick">
+
+```gdscript
+# once a tick
+var ctx := GSWeaponContext.make(player_id, tick, eye_position, aim_direction)
+ctx.speed = state.horizontal_speed()
+ctx.airborne = not state.is_grounded()
+
+var outcome := arsenal.simulate_tick(command, ctx, previous_command)
+
+for shot in outcome.shots:
+    combat.resolve_shot(shot)
+
+for spawn in outcome.spawns:
+    my_projectiles.launch(spawn)
+```
+
+Met `GSWeaponPlayerBridge` is de context één aanroep in plaats van vier:
+
+```gdscript
+var ctx := GSWeaponPlayerBridge.context_for(player, tick, index)
+var outcome := arsenal.simulate_tick(command, ctx, previous_command)
+```
+
+</Details>
+
+## Het bepaalt dat er een gebruik was, nooit wat het raakte
+
+Een gedrag geeft een uitkomst terug en past niets toe.
+[gs-combat](/learn/godot/addons/gs-combat) lost de schoten op tegen een wereld die
+is teruggedraaid naar de tick waarop de trekker werd overgehaald, en het spel
+spawnt de spawns. Die scheiding maakt het mogelijk dat de eigen client een gebruik
+voorspelt en de server het met gezag oplost uit dezelfde invoer.
+
+## Alles is een pure functie van de context
+
+Een gedrag krijgt een oorsprong en een richting, geen camera; een tick, geen klok;
+een entity-id, geen node. Hetzelfde wapen draait zo op een voorspellende client,
+op een oplossende server, in een reconciliation-replay, voor een bot zonder
+viewport en in een headless suite.
+
+<Callout type="warning" title="Spreiding komt uit een hash, niet uit een willekeurige reeks">
+Een voorspeld gebruik wordt minstens twee keer gesimuleerd, en na een correctie nog
+eens per replay, dus alles wat uit een willekeurige reeks trekt, geeft elke keer een
+ander patroon: de client ziet de korrels de ene kant op gaan, de server lost ze op
+alsof ze de andere kant op gaan, niets geeft een fout, en de melding is dat de
+hitregistratie "slecht aanvoelt".
+
+Spreiding is een hash van de schutter, de tick, de gebruiksindex en de
+korrelindex.
+</Callout>
+
+## Waar een game inplugt
+
+<Params>
+  <Param name="Gedragsscripts">
+    Hitscan, projectiel, melee, straal en werpen worden meegeleverd. Een zesde is
+    een script, een pad en een rij in een tabel.
+  </Param>
+  <Param name="GSWeaponPlayerBridge">
+    Bouwt een context uit een speler. De oorsprong is het **oog**, niet het
+    lichaam — een schot vanuit de oorsprong van een capsule komt uit de knieën van
+    de speler — en de richting is waar de **blik** naartoe wijst, niet waar het
+    lichaam naartoe staat. Beide zijn bugs die zich voordoen als slechte
+    hitregistratie.
+  </Param>
+  <Param name="GSWeaponLoadoutBridge">
+    Vult een arsenaal met wat [gs-loadout](/learn/godot/addons/gs-loadout) heeft
+    bepaald.
+  </Param>
+  <Param name="GSWeaponInventoryBridge">
+    Houdt de reservemunitie in overeenstemming met
+    [gs-inventory](/learn/godot/addons/gs-inventory). De tas is de waarheid en het
+    arsenaal is er een weergave van; de andere richting schept munitie, want een
+    speler die een magazijn laat vallen, herlaadt en het weer opraapt, heeft meer
+    patronen dan waarmee hij begon.
+  </Param>
+</Params>
+
+## Wapens uit gemounte packs
+
+`GSWeaponCatalogue.follow_content()` leest wapenvermeldingen uit een `GSContentIndex` (standaard de gedeelde, uit [gs-core](/learn/godot/addons/gs-core)), zodat een wapenpack dat tijdens het draaien wordt gemount verschijnt zonder dat het spel het benoemt. Alleen de packs van de huidige sessie tellen (solo of online), dus als je een server verlaat, wordt vergeten wat die leverde; in code geschreven wapens blijven, en **de code wint bij een id-botsing**. `listings()`, `listing()` en `categories()` geven `GSWeaponListing`-rijen voor een menu, en `weapon_added` en `listings_changed` melden wanneer de tabel verandert. `unfollow_content()` stopt met volgen. De volgorde maakt niet uit: een catalogus die vóór de eerste mount is gebouwd en een die erna is gebouwd, zien dezelfde tabel.
+
+## Tickaantallen volgen de lopende snelheid
+
+De tickaantallen van een definitie (gebruiksinterval, herladen, opladen) zijn geschreven voor een bepaalde tickrate. Zet `GSWeaponDef.authored_tick_rate` op die rate en het arsenaal schaalt ze om naar de rate waarop het spel draait (`ticks_at`, `per_tick_at`); nul, de standaard, betekent dat de rij voor de lopende rate is geschreven en dat er niets verandert. Een aantal boven nul wordt nooit naar nul afgerond, want nul betekent "elke tick" of "onmiddellijk", en dat is niet wat er geschreven stond. Een gedrag dat zelf ticks telt, vraagt `scaled_ticks` en `running_tick_rate` op.
+
+## Munitie wordt op naam gedeeld
+
+Twee wapens die hetzelfde munitietype declareren, putten uit één reserve, dus een pistool en een karabijn delen een doos patronen en één pijlkoker bedient twee bogen. Een wapen dat een eigen reserve wil, declareert een type dat niemand anders gebruikt. Een pickup geeft terug hoeveel patronen er werkelijk in pasten, omdat een aanroeper die aanneemt dat alles erin ging, munitie schept.
+
+<Related>
+- [gs-combat](/learn/godot/addons/gs-combat): wat een schot oplost
+- [gs-loadout](/learn/godot/addons/gs-loadout) · [gs-inventory](/learn/godot/addons/gs-inventory)
+- [gs-player-class](/learn/godot/addons/gs-player-class): welk arsenaal een klasse benoemt
+- [gs-effects](/learn/godot/addons/gs-effects): wat een treffer kan achterlaten
+</Related>

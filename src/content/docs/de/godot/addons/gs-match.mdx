@@ -1,0 +1,100 @@
+---
+title: "gs-match"
+description: "Die Match-Schleife: Warmup, Countdown, Runden, Wertung, Teams, Autobalance, Spawn-Auswahl und Respawn, in Ticks gezählt und von einem Aufruf angetrieben."
+navTitle: "gs-match"
+order: 290
+keywords:
+  - "match"
+  - "rounds"
+  - "game mode"
+  - "scoreboard"
+  - "teams"
+  - "autobalance"
+  - "respawn"
+  - "spawn point"
+  - "kill feed"
+  - "warmup"
+source:
+  - dev02:godot/gs-match/README.md
+  - dev02:godot/gs-match/CLAUDE.md
+  - dev02:godot/gs-match/docs/design.md
+---
+
+Ein Match ist eine Zustandsmaschine (`WARMUP → COUNTDOWN → LIVE → INTERMISSION → MATCH_END`), und **ein einziger Aufruf bewegt sie**. Kein `Timer`, kein `_process`, keine Wanduhr.
+
+Benötigt `gs-core`.
+
+```gdscript
+var match_node := GSMatch.new()
+match_node.rules = GSMatchRules.deathmatch(30)
+match_node.position_fn = func(key): return player_position(key)
+add_child(match_node)
+
+match_node.respawn_due.connect(func(key, spawn, tick):
+    spawn_player(key, spawn.spawn_transform()))
+
+match_node.tick(tick)                       # once per simulated tick
+match_node.report_kill(killer, victim, &"rifle", tick, headshot)
+```
+
+Ein Match, das sich selbst tickt, tickt nach dem Zeitplan der Engine, nicht nach dem der Simulation, und ein Server, dessen Rundentimer und Netcode sich über die Uhrzeit uneinig sind, erzeugt eine Runde, die für jeden Client auf einem anderen Tick endet.
+
+Was *Gewinnen* bedeutet, steht in einer `GSMatchRules`-Ressource. `GSMatch` fragt nie, welchen Modus es ausführt.
+
+## Wo ein Spiel ansetzt
+
+<Params>
+  <Param name="GSMatchRules-Unterklasse">
+    `_points_for_kill`, `_round_outcome`, `_round_winner`, `_respawn_delay`. `GSRulesElimination` ist ein ausgearbeitetes Beispiel und behandelt **null** verbliebene Teams als Rundenende, nicht als „weiter“, denn eine Granate, die auf beiden Seiten den letzten Spieler tötet, kommt oft genug vor, und auf eine Seite zu warten, die nicht mehr existiert, ergibt einen Server, der neu gestartet werden muss.
+  </Param>
+  <Param name="GSSpawnPoint / GSSpawnSelector">
+    `danger_fn` und `filter_fn` sind die zwei Hooks. Die Standardregel ist der unter den verfügbaren Punkten am weitesten von der nächsten Bedrohung entfernte, und Bedrohungen sind **nur Gegner**: Leute vom eigenen Team weg zu spawnen verstreut einen Trupp über die Karte. Punkte haben eine Abklingzeit, damit nicht zwei Spieler ineinander spawnen.
+  </Param>
+  <Param name="GSMatch.position_fn" type="Callable">
+    Wo ein Spieler ist. `gs-match` weiß nichts von deiner Szene.
+  </Param>
+  <Param name="GSTeam / GSTeamManager">
+    Seiten, Zuweisung, deterministisches Autobalance und `spawn_tag`, damit jedes Team in seiner Basis spawnt.
+  </Param>
+  <Param name="GSScoreboard / GSPlayerScore / GSKillFeed">
+    Wer spielt und wie er abschneidet. Der Killfeed ist **Daten, keine formatierten Strings**.
+  </Param>
+  <Param name="GSMatchNetSync">
+    Was zu replizieren ist, ohne einen `gs-net`-Typ zu nennen.
+  </Param>
+  <Param name="Signale">
+    `state_changed`, `round_started`, `round_ended`, `match_ended`, `round_preparing`, `players_released`, `freeze_changed`, `player_added`, `player_left`, `player_idle`, `score_changed`, `team_changed`, `balanced`, `kill_recorded`, `respawn_due`.
+  </Param>
+</Params>
+
+## Der Countdown stellt alle auf und lässt dann los
+
+Jeder Runde geht ein Countdown voraus, betreten aus dem Warmup und aus einer Pause oder einem Matchende mit anwesenden Spielern. Die Runde wird zurückgesetzt und alle werden platziert, wenn der Countdown *beginnt*; `round_started` bei LIVE platziert niemanden. Ein Spiel baut seine Karte oder sein Rundenlayout bei `round_preparing(round_number)`, das die Rundennummer erhöht und kurz vor der Platzierung feuert, und hält Körper still, solange `is_frozen()` wahr ist (`freeze_during_countdown` der Regeln; `freeze_changed(frozen)` ist die Flanke, und wer mitten im Countdown spawnt, spawnt auch eingefroren). `GSMatchNetSync` repliziert das Flag als `net_frozen`, sodass ein Client seinen Spieler hält, ohne den Server zu fragen. `countdown_sec` 0 behält die ältere Reihenfolge erst live, dann platzieren, für Spiele, die ihre Runde in `round_started` bauen.
+
+`players_released(tick)` feuert kurz vor `round_started`, wenn Spieler in einem Countdown platziert wurden. Ein bei der Platzierung gewährter Spawnschutz kann während des Einfrierens auslaufen, ein Spiel aktiviert ihn daher hier neu, ab diesem Tick.
+
+`begin_round_now()` startet auf diesem Tick aus jedem Zustand außer Leerlauf eine frische Runde, was ein Kartenwechsel braucht. Es sendet kein `round_ended` für die ersetzte Runde, denn sie wurde abgesagt, nicht gewonnen, und eine beendete Runde erreicht Fortschritt, Achievements und das „X gewinnt“-Banner. In einem Countdown geht es nur auf der vorbereiteten Runde live, ohne zweites Zurücksetzen oder Platzieren. `stop()` in einem Countdown gibt die Rundennummer zurück und leert die Platzierungswarteschlange.
+
+Ein unter dem Match freigegebener Spawnpunkt wird vergessen statt zurückgesetzt. Ohne `spawns_ref` sammelt das Match jeden `GSSpawnPoint` unter der aktuellen Szene, was in einem Prozess mit zwei Spielen die des anderen einschließt; das Zurücksetzen eines freigegebenen Punkts ließ die Engine abstürzen.
+
+## Drei Fehlerarten, um die es gebaut ist
+
+**Ein Scoreboard, das Ragequit belohnt.** Einträge überstehen eine Trennung, und ein wiederverbundener Spieler bekommt seine Kills zurück. Sie sind nach einem stabilen Spielerschlüssel indiziert, **nie nach einer Peer-id**: Eine Peer-id wird neu vergeben, sobald jemand neu verbindet, und ein so indiziertes Scoreboard gibt dem nächsten Beitretenden die Kills des vorigen.
+
+**Zwei Rechner, die sich uneinig sind.** Jede Reihenfolgeentscheidung hat einen expliziten Tie-Break: Ranglisten fallen auf den Spielerschlüssel zurück, Spawn-Auswahl auf den Node-Namen, Teamzuweisung auf die niedrigere Team-id, Respawn-Batches auf eine Sortierung. Der Dictionary-Iterationsreihenfolge überlassen, liefern Server und Client verschiedene Antworten, bei der Teamzuweisung also Uneinigkeit über Friendly Fire.
+
+**Eine Runde, die nie endet.** Siehe `GSRulesElimination` oben.
+
+<Callout type="info" title="Schlecht spawnen schlägt gar nicht spawnen">
+Ist jeder Punkt in Abklingzeit oder belegt, fällt der Selektor zurück und spawnt trotzdem jemanden. Die Alternative ist ein Spieler, der tot bleibt, bis ein Punkt frei wird, was auf einer vollen Karte mit kurzer Runde der Rest des Matches ist.
+</Callout>
+
+<Callout type="warning" title="`respawn_due` feuert nur auf der Autorität">
+Es kommt aus der Respawn-Warteschlange, die auf dem Server läuft, ebenso jedes `player_spawned`, das ein Spiel daraus sendet. Ein spiegelnder Client, der darauf wartet, seinen Spieler zu finden, wartet ewig, und das Symptom führt in die Irre: Das HUD bindet per id und funktioniert, das Scoreboard funktioniert, die Verbindung lebt, und es gibt weder Kamera noch Welt. Nutze auf einem Client das eigene `player_added` des Spiels.
+</Callout>
+
+<Related>
+- [`gs-combat`](/learn/godot/addons/gs-combat)
+- [`gs-ui`](/learn/godot/addons/gs-ui): zeichnet Scoreboard und Feed
+- [game-fatal-contact](/learn/godot/games#game-fatal-contact)
+</Related>

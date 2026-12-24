@@ -1,0 +1,93 @@
+---
+title: "gs-lighting"
+description: "De belichting van een wereld als document in plaats van als scène — zon, omgevingslicht, mist, een procedurele lucht en de bijbehorende nabewerking, gelezen uit wat een mapbestand of een contentpack meebrengt, met kwaliteitsprofielen zodat een wereld op een desktop en in een browser hetzelfde oogt."
+navTitle: "gs-lighting"
+order: 465
+badge: new
+keywords:
+  - "lighting"
+  - "sun"
+  - "fog"
+  - "sky"
+  - "tone mapping"
+  - "glow"
+  - "bloom"
+  - "post-processing"
+  - "map conversion"
+source:
+  - dev02:godot/gs-lighting/README.md
+---
+
+Belichting die in een `.tscn` zit, kan alleen met de build mee. Belichting die een dictionary is, kan uit een mapbestand komen, een tijdens runtime gedownload contentpack, een serverconfiguratie of een level-editor — en een game die er één leest, leest ze alle vier.
+
+```gdscript
+var doc := GSLightDocument.from_dictionary(manifest.get("lighting", {}))
+GSLightRig.apply(world_root, doc, GSLightProfile.web())
+```
+
+Vereist `gs-core`.
+
+<Callout type="info" title="Dit is met opzet geen gs-fx">
+[`gs-fx`](/learn/godot/addons/gs-fx) is gebouwd op de regel dat je een effect veilig kunt laten vallen — het wordt gepoold, gebudgetteerd en op afstand weggelaten, en niets breekt als er één nooit afspeelt. Belichting is geen van beide: het is geen gebeurtenis, en een wereld die haar stilletjes laat vallen, is een wereld die niemand kan zien.
+</Callout>
+
+## Waarom een document
+
+Het telt het meest voor **geconverteerde werelden**. Een map uit een andere engine beschrijft zijn eigen belichting — waar de zon staat, welke kleur ze heeft, hoe ver de mist reikt, welke lucht erachter zit — en een importer die de geometrie leest en dat achterlaat, levert een geometrisch perfecte wereld die nergens op lijkt. Elke map belandt onder de ene zon die de game toevallig had hardgecodeerd.
+
+## Afwezig is niet nul
+
+Elk veld is optioneel, en een document dat niets over de zon zegt, verschilt van een dat zegt dat de zon zwart is. Het eerste houdt de standaardwaarde van de gebruiker aan; het tweede betekent zwart. `has_sun` en `has_ambient` bestaan zodat een renderer die uit elkaar kan houden, want het zijn verschillende instructies, en een wereld die door de verkeerde wordt belicht, ziet er kapot uit op een manier die niets meldt.
+
+## Een document is de wereld; een profiel is de machine
+
+`GSLightDocument` zegt wat de wereld **is**, en is op elke machine die haar laadt hetzelfde. `GSLightProfile` zegt wat **deze** machine ervan tekent. Die twee samenvoegen is hoe een wereld er anders uit gaat zien omdat iemand zijn instellingen verlaagde — wat bij een wereld waarvan je de oppervlakken op snelheid leest geen cosmetisch verschil is.
+
+| | `high()` | `web()` | `low()` |
+| --- | --- | --- | --- |
+| tone mapping | ja | ja | ja |
+| glow | ja | ja | nee |
+| mist | ja | ja | ja |
+| zonschaduwen | ja | **nee** | nee |
+
+Een vierde profiel, `GSLightProfile.painted()`, begint in een browser bij `web()` en elders bij `high()` en voegt een zachtere look toe voor vlak gekleurde werelden: een hoger tone-map-wit, wat contrast en verzadiging, ambient occlusion, een invullicht, en onder de Compatibility-renderer een zwakkere zon en lagere belichting.
+
+**De browser laat de dure helft vallen en niet de goedkope.** Een schaduwpass schaalt met hoeveel geometrie in beeld is, wat in een groot level alles is; glow is een vaste kost in schermpixels die een GPU van telefoonklasse aankan. Glow als eerste schrappen is de fout die de profielen moeten voorkomen.
+
+Een profiel zegt ook of de lucht **onder de horizon** doorloopt. `sky_below_horizon` staat standaard uit, omdat een gesloten level geometrie onder de horizon heeft en een lichte band daar als een gat leest; zet het aan voor een wereld die in haar skybox zweeft — de platforms-in-de-lucht-vorm van elke ride-the-ramp- en jump-the-gap-map —, anders kijkt elke blik omlaag tussen twee platforms naar een donkere vloer die er niet is.
+
+**Tone mapping overleeft elke trap**, ook de laagste. Godots standaard is `LINEAR`, wat geen tone map is — het clipt. Een filmische schouder is waarom een heldere lucht en een donkere muur in één frame allebei leesbaar kunnen zijn in plaats van de een wit en de ander zwart, en het is een curve op een pixel die toch al geschreven zou worden.
+
+## Wat het kan veranderen, en wat niet
+
+Een wereld die uit een **gebakken lightmap** wordt getekend, heeft haar belichting in haar texturen: haar materialen zijn unshaded, en een richtlicht ernaast belicht niets van hen.
+
+De zon hier belicht dus de **personages**, de props en al het andere met een gewoon materiaal. Wat het uiterlijk van de gebakken wereld zelf verandert, is de nabewerking — de tone map, de mist, de glow en de kleur achter alles. Dat is niet zozeer een beperking als de taakverdeling die een gebakken wereld al heeft, en die vier zijn het grootste deel van het verschil tussen een trouwe conversie en een die aanvoelt als de engine waar ze vandaan komt.
+
+## Een contactschaduw waar boxen elkaar raken: `GSContactShade`
+
+De Compatibility-renderer heeft geen ambient occlusion, dus in een wereld van vlakke boxen raakt een krat de vloer en een muur het plafond zonder schaduw in de hoek, en lijkt niets ergens op te staan. Geef `GSContactShade` de boxen één keer bij het laden, `GSContactShade.box(transform, size, casts, shaded)` voor elke, en `GSContactShade.node(boxes)` geeft één `MeshInstance3D` terug met dunne banden die beide vlakken van elke holle vouw verdonkeren. Het is een eigen mesh en niet die van de game, één unshaded draw call voor de hele map, en niets draait per frame. `casts` is false voor glas en water; `shaded` is false voor een prop wiens bounding box de vloer eromheen moet verdonkeren maar zelf geen banden krijgt. `mesh()`, `material()` en `build()` zijn er voor een game die de banden zelf tekent.
+
+## Gebakken licht voor een in code gebouwde wereld: `GSLightBake`
+
+Een map die bij het laden uit een document wordt gegenereerd, bestaat niet in de editor, dus heeft de editor niets te bakken. De game bouwt haar precies zoals een client en kopieert de getekende meshes naar een scène met een `LightmapGI` (`GSLightBake.prepare`), en de editor bakt die scène via de runner achter de vlag `--gs-bake-lightmaps=`. `GSLightBake.store` slaat één `LightmapGIData` per map op. Tijdens runtime bouwt de client dezelfde meshes onder dezelfde namen met dezelfde tweede UV-set opnieuw (`GSLightmapSheet`, een deterministische packer voor meshes van platte quads) en roept `GSLightBake.attach(map_node, path, GSLightBake.fingerprint(parts))` aan, dat een `GSResult` teruggeeft. Een bake van andere geometrie wordt geweigerd en de wereld wordt met haar live lichten getekend; een headless proces weigert en raakt niets aan, en `can_draw()` zegt of dit proces het kan. Bakken vereist Vulkan.
+
+## Drie dingen die makkelijk misgaan
+
+- **Een helderheid is geen energie.** Werelden uit de oudere BSP-formaten schrijven de gecompileerde intensiteit van een licht naast de kleur, en die loopt over acht gewone maps van 20 tot 600. Geef je dat aan `Light3D.light_energy`, dan is de zon op de ene map zeshonderd keer te fel en op de volgende twintig keer. Het wordt ongeconverteerd in het document meegedragen en door de rig tegen een referentie gekromd, want wat je met 600 doet is een beslissing van de renderer.
+- **Een yaw in de ene handigheid is geen yaw in de andere.** Pitch en yaw apart omzetten tussen een linkshandige Z-up-wereld en de rechtshandige Y-up-wereld van Godot geeft een zon die in het noorden opkomt, en niets aan het resultaat ziet er fout genoeg uit om te betwijfelen. `GSLightRig.sun_rotation` bouwt de richting in de bronconventie en verwisselt de assen één keer, op de vector.
+- **Een zon recht boven heeft geen `looking_at`.** Ze is evenwijdig aan de standaard up-vector, en uit twee evenwijdige vectoren kun je geen basis bouwen. Werelden met een exact verticale zon zijn gewoon, geen randgeval, en de suite controleert dat het resultaat een getal is en geen `NaN`.
+
+<Callout type="info" title="De glow-drempel ligt met opzet onder 1.0">
+Een wereld belicht door een gebakken 8-bits lightmap heeft nergens iets boven wit, dus een HDR-glowdrempel vindt op geen enkele map ooit iets om te laten bloomen. Verlagen zorgt dat de helderste oppervlakken — de lichtstrips en borden waarmee een level is bewegwijzerd — als licht lezen in plaats van als verf. Verhoog haar boven 1.0 voor een wereld waarvan de materialen echt emitteren.
+</Callout>
+
+## Geen autoloads
+
+Een belichtingsrig hoort bij een wereld. Een proces dat een server en een client draait, of twee werelden vasthoudt terwijl de ene over de andere laadt, heeft er twee nodig — en een global zou dat de enige opstelling maken die deze familie niet kan hebben.
+
+<Related>
+- [gs-map](/learn/godot/addons/gs-map) — waar een geconverteerde wereld en haar belichting vandaan komen
+- [gs-fx](/learn/godot/addons/gs-fx) — de effecten die je *wel* veilig kunt laten vallen
+- [gs-settings](/learn/godot/addons/gs-settings) — waar een kwaliteitsprofiel wordt gekozen
+</Related>

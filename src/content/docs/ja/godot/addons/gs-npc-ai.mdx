@@ -1,0 +1,125 @@
+---
+title: "gs-npc-ai"
+description: "NPC の意思決定の仕組み — 手書きのツリーが間違えがちなルールを基底が強制するビヘイビアツリー、ステートマシン、忘れるブラックボード、群衆のステアリング、そして難易度設定の代わりの特性テーブル。"
+navTitle: "gs-npc-ai"
+order: 330
+badge: new
+keywords:
+  - "npc"
+  - "ai"
+  - "behaviour tree"
+  - "behavior tree"
+  - "state machine"
+  - "blackboard"
+  - "steering"
+  - "difficulty"
+  - "aim"
+source:
+  - dev02:godot/gs-npc-ai/README.md
+---
+
+`gs-npc-ai` は [gs-npc](/learn/godot/addons/gs-npc) の意思決定側です。実行中状態を本当に記憶するビヘイビアツリー、ツリーでは大げさな多くのケース向けのステートマシン、忘れる NPC ごとのブラックボード、そして出入口で群衆に必要なステアリングを備えます。
+
+`gs-core` と `gs-npc` が必要です。gs-npc の名前を指定するのは 1 ファイルだけです。
+
+## 使い方
+
+ブレインはステートマシン、ツリー、またはその両方を構築します。
+
+```gdscript
+extends "res://addons/gs_npc_ai/runtime/gs_npc_ai_brain.gd"
+
+func _build() -> void:
+    initial_state = &"idle"
+
+    tree = GSNpcAiSelector.new(&"root", [
+        GSNpcAiSequence.reactive_with(&"chase", [
+            GSNpcAiLeaf.Condition.new(&"has a target", func(_c): return npc.has_target()),
+            GSNpcAiLeaf.Action.new(&"walk at it", _chase),
+        ]),
+        GSNpcAiLeaf.Action.new(&"wander", _wander),
+    ])
+```
+
+<Details title="例: ステートマシンとアクション">
+
+```gdscript
+    machine = GSNpcAiMachine.new()
+    machine.add(GSNpcAiState.make(&"idle")
+        .when(func(_c): return npc.has_target(), &"chasing"))
+    machine.add(GSNpcAiState.make(&"chasing")
+        .when(func(_c): return not npc.has_target(), &"searching"))
+    machine.add(GSNpcAiState.make(&"searching")
+        .when(func(_c): return npc.has_target(), &"chasing")
+        .after(3.0, &"idle"))
+```
+
+```gdscript
+func _chase(ctx: GSNpcAiContext) -> int:
+    ctx.put(&"last_seen", target_position(), 6.0)      # remembered for six seconds
+    steer_with_spacing(target_position(), 4.0, ctx.delta)
+    return GSNpcAiNode.Status.RUNNING
+```
+
+</Details>
+
+## ツリーの 2 つのルール
+
+<Callout type="warning" title="RUNNING を返したノードは、再起動ではなく再開される">
+これを間違えてもエラーは出ません。NPC が同じドアを毎秒 60 回開け直したり、予備動作が何度も最初からになって攻撃が終わらなかったりします。すべて生きているように見えて、何も完了しません。
+
+ここでは `tick()` をオーバーライドできず、再開インデックスはコンポジットが持つため、ノードが忘れることはありません。
+</Callout>
+
+<Callout type="warning" title="終わらないアクションを守るガードにはリアクティブシーケンスが必要">
+そうしないと、ガードは一度しか問われません。それが `GSNpcAiSequence.reactive_with()` です。通常のシーケンスは順番に行う手順向けです。
+</Callout>
+
+## マップ注釈
+
+インポートしたマップのボットは、バルコニーの端まで歩いて止まります。バルコニーと床の間の空中にメッシュのポリゴンがないからです。`GSNpcAiNavAnnotator`（API 2）は、読み込み後のマップにあるもの、つまりベイク済みの `NavigationMesh` と物理空間を測定し、オーサリングは不要です。メッシュがつないでいないリンク（飛び降り、飛び上がり、隙間の飛び越え）、壁際の隠れ場所と遮蔽、経路が集中する難所を見つけます。体が到達できる床だけを残します（シード、屋根、ソリッドの判定）。
+
+```gdscript
+var job := GSNpcAiNavAnnotator.new(nav.mesh, map.get_world_3d())
+var cached := GSNpcAiNavAnnotations.load_file("user://nav/%s.json" % job.cache_key(), job.cache_key())
+if cached.ok:
+    annotations = cached.value
+else:
+    scheduler.submit(job)
+    var res: GSResult = await job.finished
+    if res.ok:
+        annotations = res.value
+        annotations.save("user://nav/%s.json" % annotations.key)
+```
+
+これは分割して進める `GSJob` です。物理クエリはメインスレッドでしか行えず、ブラウザにはそのスレッドしかないためです。各ステップは `slice_ms`（既定 4）でも終了します。これがないと大きなマップで 1 ステップに 40〜80 ms かかり、以前の固定分割は密なマップで疎なマップの 10 倍のコストでした。決定的なので、キャッシュキー（メッシュ、コライダー、設定、`random_seed` の SHA-256）により、キャッシュファイルと新規実行は一致します。`GSNpcAiNavAnnotations` は `hiding_spots()`、`cover_from(threat, near)`、`links_of(kind)` に答え、`GSNpcAiNavDebug` が描画します。ガラスや植生が視界は遮るがレイは通すゲームでは `los_fn` を設定し、`_keep_link` と `_hide_score` をオーバーライドするか、ジオメトリから分からないリンク（はしご、テレポート）を `declare()` してください。これらの設定は cvar `npc_nav_jump_up`、`npc_nav_drop`、`npc_nav_gap`、`npc_nav_spot_spacing` でもあります。
+
+## 分隊はティックごとに 1 回だけ問う
+
+以前の `surround` は、待機中の各メンバーが全メンバーを走査し、各保持者リストをコピーしていました。ゾンビ 80 体では二乗のコストです。今は分隊がクロック読み取りごとの回答を保持し（`GSNpcAiSquad.memo` / `remember`）、最初の待機者が待機グループ、その位置、ターゲットの向きを算出して残りが再利用します。`holder_ids()` は保持者を列挙します。間隔を保って移動中に `stuck_seconds`（1.5）進めないブレインは、gs-npc の `GSNpcPath.go_rough` に平滑化しない角を要求し、それ以前の gs-npc も許容します。
+
+## 難易度ではなく個性
+
+ツリーは NPC が何をするかを決めます。2 体を別人のように感じさせはしません。同じツリー、同じ NPC なら、同じ瞬間に気づき、同じ精度で撃ちます。
+
+```gdscript
+brain.character = GSNpcAiCharacter.hard().with_seed(npc.seed)
+
+# In the "shoot at it" branch:
+if not ctx.has_reacted(npc.engaged_at):
+    return GSNpcAiNode.Status.RUNNING       # seen it, not acted on it yet
+
+var at := ctx.character.aim_point(muzzle, target.position, target.velocity, 900.0, shot)
+```
+
+`GSNpcAiCharacter` は反応時間、照準精度、照準スキル、視点の回転速度、攻撃性、自己保存、執念深さ、キャンプ傾向などを設定し、`easy()`、`normal()`、`hard()`、`nightmare()` の 4 つのプリセットがあります。個性が NPC ごとの難易度なので、ゲームは混在させられます。
+
+サーバー運営者がさらに得るのは調整であり、数値を置き換える難易度設定ではありません。`GSNpcAiSkill`（cvar `npc_skill`、-1〜1 またはプリセット名、0 は作成時のまま）は各個性を `easy()` か `nightmare()` に一定割合近づけるため、難しいサーバーのブルートでも、同じサーバーのストーカーより気づくのは遅いままです。
+
+内部の乱数はすべて、個性のシードと渡す数値のハッシュです。同じ射撃は常に同じ外れ方をし、リプレイは記録したサーバーと一致します。**NPC ごとに固有のシードを与えてください**。そうしないと 20 体が一斉射撃になります。オブジェクト id ではなく、スポナーがスポーンごとに付ける番号 `npc.seed` を使います（[gs-npc](/learn/godot/addons/gs-npc) API 2 が必要）。オブジェクト id は先に何かが確保されるとずれるため、無関係な変更で全 NPC の選択が変わっていました。ブレイン自身の抽選（`hold_range` のストレイフ周期、巡回先の選択）もここから引きます。
+
+<Related>
+- [gs-npc](/learn/godot/addons/gs-npc) — 何のために判断するのか
+- [gs-npc-ai-director](/learn/godot/addons/gs-npc-ai-director) — 何体を、どこに
+- [gs-core](/learn/godot/addons/gs-core#再現可能な乱数) — シード付きストリーム全般
+</Related>

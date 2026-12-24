@@ -1,0 +1,294 @@
+---
+title: gs-core
+description: "すべての GameSpice アドオンの共通基盤 — 結果型、機能検出、ノード参照、階層化した設定、フレーム予算付きのジョブ、差し替え可能なトランスポート、HTTP、ログ。"
+navTitle: gs-core
+order: 10
+badge: updated
+keywords:
+  - "GSResult"
+  - "GSError"
+  - "GSPlatform"
+  - "GSNodeRef"
+  - "GSConfig"
+  - "GSScheduler"
+  - "GSTransport"
+  - "GSHttp"
+  - "GSRegistry"
+  - "GSRandomStream"
+  - "random"
+  - "randomness"
+  - "seed"
+  - "deterministic"
+  - "loot table"
+  - "pity"
+  - "foundation"
+  - "GSAddonApi"
+  - "GSContent"
+  - "requires.json"
+  - "api level"
+  - "CODE_CONFLICT"
+source:
+  - dev02:godot/gs-core/README.md
+  - dev02:godot/gs-core/CLAUDE.md
+  - dev02:godot/gs-core/docs/addon-api.md
+  - dev02:godot/gs-core/docs/transports.md
+  - dev02:godot/gs-core/docs/randomness.md
+  - dev02:godot/gs-core/docs/engine-traps.md
+---
+
+**これは何か。** ほかのすべての下にある共通層であり、**コレクション内で唯一の必須依存**です。失敗しうる操作のための結果型、ログ、ファイル・環境変数・コマンドラインを重ねる設定、トランスポート、HTTP、パス、ハッシュを提供します。
+
+**いつ使うか。** 常に使います。ほかに何を持っていくにしても、まずこれをコピーしてください。どんな Godot プロジェクトでも使える小さな道具一式として、単独で使うこともできます。
+
+**最小の使い方。** null の代わりに `GSResult` を返し、メッセージではなくコードで分岐します。
+
+```gdscript
+func load_save(path: String) -> GSResult:
+    if not FileAccess.file_exists(path):
+        return GSResult.fail(GSError.CODE_IO, "no save at %s" % path)
+    return GSResult.success(FileAccess.get_file_as_string(path))
+
+var res := load_save("user://save.json")
+if res.ok:
+    print(res.value)
+elif res.error.code == GSError.CODE_IO:
+    start_new_game()
+```
+
+もう少し詳しく言うと、一つのコードベースでデスクトップ、モバイル、ブラウザを対象とし、
+ブラウザの制約を、存在しないふりをするのではなく、そのまま組み込んでいます。
+
+```bash
+cp -r gs-core/addons/gs_core my-game/addons/
+godot --headless --path . res://examples/capability_report.tscn
+```
+
+## 中身
+
+| | |
+| --- | --- |
+| `GSResult` / `GSError` | 失敗しうるすべての戻り値型。呼び出し側が分岐する安定した `CODE_*` 値を持ち、失敗時に `.value` を読むと、既定値を返すのではなくエラーになります。 |
+| `GSPlatform` | キャッシュ付きの機能検出 — スレッド、UDP、待ち受け、パックのマウント、ストレージ系統、一意の ID。プラットフォーム名ではなく機能を問い合わせます。 |
+| `GSNodeRef` | *どのノードか* をインスペクターで編集できる記述。相対、絶対、グループ、レジストリ、型による祖先・子孫、または無ければ作成。 |
+| `GSConfig` | 階層化した設定。export した既定値 < ファイル < 環境変数 < コマンドライン。キーはリフレクションで検出し、秘密のキーを保護します。 |
+| `GSRegistry` / `GSRegistryBus` | 名前による検索と、静的クラスでは宣言できないシグナル。 |
+| `GSScheduler` / `GSJob` | 長い処理を分割します。使える場合はワーカースレッド、使えない場合はフレームごとの時間予算。 |
+| `GSTransport` | 差し替え可能なマルチプレイヤートランスポート。`GSTransportDual` は一つのサーバーで、ブラウザには WebSocket、ネイティブクライアントには ENet で応じます。`GSTransportAuto` はクライアント向けに二つのどちらかを選び、理由をログに残します。 |
+| `GSHttp` | 再試行、ジッター付きバックオフ、`Retry-After`、Range による再開ダウンロード、接続プールを備えた `HTTPRequest` ベースのクライアント。 |
+| `GSLog` / `GSLogBus` / `GSLogSink` | レベルとチャンネルを持つログ。構造化フィールド、ローテーションするファイル、UDP 転送に対応します。[`gs-log`](/learn/godot/addons/gs-log) はファイル以外すべての出力先を担う層です。 |
+| `GSPaths` | トラバーサルを掃除するのではなく *拒否* するパスの検査、アトミックな書き込み、Web ファイルシステムのフラッシュ。 |
+| `GSHash` / `GSHashJob` | SHA-256、HMAC、定数時間比較、base64url、CSPRNG トークン。 |
+| `GSRateLimiter` | トークンバケット。クライアントが動かせるすべての経路で使われます。 |
+| `GSSemVer` | コンテンツとエンジンの最低バージョンのためのバージョン比較。 |
+| `GSWeb` | ブラウザ専用の呼び出し。ファイルシステム同期、セキュアコンテキストの検出、ストレージの見積もり。 |
+| `GSRandomStream` / `GSRandomTable` / `GSRandomSchedule` | 別のマシンが再現できる乱数。下記を参照してください。 |
+| `GSContent` | ファミリー全体でダウンロード可能なコンテンツを要求する唯一の場所。下記を参照してください。 |
+| `GSAddonApi` | 各アドオンの API レベルと、それに照らしたパックの `requires.json` の検査。下記を参照してください。 |
+| `GSRenderWarmup` | シーンのメッシュとマテリアルを画面外で一度描画し、シェーダーが最初の射撃ではなくロード画面の裏でコンパイルされるようにします。初回使用時の引っかかりのほとんどは消えますが、すべてではありません(後から現れるライトは、誰も描いていないバリアントを追加します)。何も描画できない場合(headless)でも `timeout_sec` 後に終了します。 |
+| `GSCollisionAudit` | `audit(root)` は、ノード配下で何とも衝突しない可視ジオメトリを列挙します。プレイヤーがそのまま通り抜けるレベルの部品です。 |
+
+## ゲームが接続する場所
+
+<Params>
+  <Param name="GSTransport のサブクラス">
+    `_create_server`、`_create_client`、`_transport_name`、`_is_available`、
+    `supports_web_clients`、`scheme`。利用可否は使用*前*に確認するため、使えない
+    トランスポートは三つ先の呼び出しで null の peer になるのではなく、起動時に理由を
+    示して失敗します。
+  </Param>
+  <Param name="GSJob のサブクラス">
+    `_step`(区切られた一回分。まだ残っていれば true を返します)、`_progress`、
+    `_setup`、`_teardown`、`is_thread_safe`。ファイル全体ではなくチャンクをハッシュ
+    してください。スケジューラーは `_step` の呼び出しをやめることはできますが、実行中の
+    一回を中断することはできません。
+  </Param>
+  <Param name="GSConfig のサブクラス">
+    `env_prefix()`、`cli_prefix()`、`sensitive_keys()`、`validate()`。`@export`
+    プロパティを宣言すれば、階層化、リフレクション、設定画面はすべて付いてきます。
+  </Param>
+  <Param name="GSLogSink、または GSLog.add_sink(callable)">
+    レコードの行き先。`Callable` 形式なら一行で済み、クラス形式はファイル、
+    ローテーション、転送を扱います。
+  </Param>
+  <Param name="すべてのコンポーネントの GSNodeRef">
+    「どのノードか」へのコレクション共通の答え。各アドオンのノードは少なくとも一つ
+    export しています。
+  </Param>
+</Params>
+
+## `GSResult` は任意の礼儀ではありません
+
+```gdscript
+var res := await cloud.acquire(url)
+if not res.ok:
+    if res.error.code == GSError.CODE_RATE_LIMITED:
+        retry_after(res.error.retry_after)
+    return
+var scene_path: String = res.value
+```
+
+`GSError.CODE_*` で分岐し、メッセージでは決して分岐しないでください。`res.wrap(...)`
+は原因を捨てずに文脈を加えるので、三層下の失敗でも、各層で何をしていたかが分かります。
+
+`CODE_CONFLICT` は、二つの別のものが一つの識別子を主張していることを意味します。たとえば、
+別のパックがすでに持っている uid を欲しがるパックです。`CODE_STATE`(「まだダウンロード
+していない」)でも `CODE_INTEGRITY`(ハッシュと食い違うバイト列)でもなく、再試行も
+できません。再試行すれば同じ競合になるだけなので、呼び出し側が要求内容を変える必要が
+あります。
+
+## `GSScheduler` とブラウザ
+
+`GSScheduler` は、ビルドにワーカースレッドがあればその上でジョブを実行し、無ければメイン
+スレッド上でフレーム予算内に分割して実行します。Web エクスポートは、テンプレートがその
+ようにビルドされていない限りスレッドを持たないからです。尋ねるべきは `OS.get_name()`
+ではなく `GSPlatform.has_threads()` です。
+
+<Callout type="warning" title="ジョブの `finished` シグナルは常にメインスレッドで届きます">
+以前はそうではありませんでした。`await` がワーカースレッド上で再開し、次の行がスレッド外
+からシーンツリーに触れていました。`_teardown` はジョブを確定させたスレッドで実行され、
+スレッドセーフな API 専用です。ツリーに触れる処理は `finished` ハンドラーに書いてください。
+</Callout>
+
+## 再現可能な乱数
+
+`gs-core` の `random/` モジュールは、`RandomNumberGenerator` を名前付きのストリームに
+置き換えます。その抽選は `(key, index)` の純粋関数です。もとは `gs-randomness` という
+別のアドオンとして公開され、ここに統合されました。決定性を求めるほかのすべてのアドオンが
+それを持ち込まねばならず、必須依存がちょうど一つのコレクションに二つ目ができていたからです。
+
+ほかのアドオンは今も `gs_random_source` という名前で
+[`GSRegistry`](/learn/godot/conventions#オートロードではなく-gsregistry)
+経由で見つけて `stream(name)` を呼ぶので、このメソッドを持つものなら代役になれます。
+
+```gdscript
+var world := GSRandomStream.new(seed)
+var spread := world.stream(&"spread")
+var loot := world.stream(&"loot")
+
+spread.at(tick)             # the same number on every machine, for ever
+loot.next_range_i(1, 6)     # and drawing it does not move `spread`
+```
+
+`at()` は何も進めないため、クライアントはまだシミュレートしていない tick でサーバーが
+何をするかを知ることができ、リプレイは逆方向にもたどれます。
+
+共有の乱数生成器が一つだけだと、呼び出し側が全員で進める可変状態になり、ネットワーク
+ゲームでは三つのバグになります。
+
+- **異なる順番で抽選する二つの peer は食い違います。** サーバーが武器の拡散、次に戦利品を
+  抽選し、射撃を予測するが戦利品を見ないクライアントがいると、そのセッションの残りは抽選
+  一回分ずれます。目に見える症状は*射撃*が合わなくなることで、ネットコードが疑われます。
+- **機能を追加すると過去が変わります。** 抽選が一回増えると以降の数値がすべてずれ、昨日の
+  リプレイは違う展開になり、共有したシードは目的の世界を生成しなくなります。
+- **誰も再開できないストリーム。** 受け取る側の peer は index を割り当てるのではなく、
+  *引き継ぐ*必要があります。
+
+<Callout type="info" title="シードは秘密ではありません">
+シードは共有できることを意図したもので、サーバーが計算する数値はすべてクライアントも
+計算できます。プレイヤーから隠すべきものは、クライアントが持たない値の背後に置いて
+ください。
+</Callout>
+
+### テーブル
+
+`GSRandomTable` は id を抽選するだけで、それが何かは知りません。そのため戦利品テーブルは、
+コンテンツの無いサーバー上でも検証と抽選ができます。
+
+| | |
+| --- | --- |
+| `WITH_REPLACEMENT` | 独立した抽選。正直な方式ですが、箱を四十個開けたプレイヤーがゲームは壊れていると結論づける方式でもあります。 |
+| `WITHOUT_REPLACEMENT` | シャッフルした山札で、空になったら切り直します。ローテーションやカードゲーム向きで、プレイヤーが数えられるので戦利品テーブルには向きません。 |
+| `PITY` | 外れるたびに重みが上がり、当たると戻ります。長い裾を断ち切ります。 |
+
+<Callout type="warning" title="`pity_after` は省略できません">
+このアドオン自身のテストスイートでの測定では、**最初の外れから重みが上がり始める 2% の
+エントリは、実際には 14.5% になります**。ほとんどの不運は短く、傾斜がそのすべてを水増し
+していたためです。表示している平均間隔より後で傾斜を始めれば、通常のケースには影響
+しません。
+
+それでも実際の確率は基準値を上回ります。分布の裾を取り除けば平均が上がるからです。
+どれだけ上がるかを正直に知る方法は `measure_rate()` だけです。
+</Callout>
+
+### tick 単位のイベント
+
+```gdscript
+var s := GSRandomSchedule.new()
+s.mean_interval_ticks = 64 * 30     # about every thirty seconds at 64 Hz
+s.min_gap_ticks = 64 * 8            # never two in eight seconds
+s.max_gap_ticks = 64 * 90           # and never a gap longer than ninety
+
+if s.fires_at(stream, tick, last_fired_tick):
+    ...
+```
+
+`fires_at` は純粋関数なので、tick 0 から N-1 を実行しなくても tick N について答えます。
+これにより、クライアントはサーバーを先読みでき、リプレイは自由に移動でき、再起動した
+サーバーは元のスケジュールに戻れます。状態を持つカウントダウンはどれもできず、その故障は
+固定化します。クールダウン中に期限の来たイベントが捨てられ、二度と提示されません。
+
+## ダウンロード可能なコンテンツ: `GSContent`
+
+開発者が何かを配信できるアドオン — アバターのパーツ、小道具、NPC、乗り物、アイテム、
+マップ — はすべて `content_id` を宣言します。`GSContent` はそれを取得する唯一の共有の
+呼び出し元です。`client()`、`available()`、`ensure()`、`ensure_all()`、`resolve()` は
+`GSRegistry` を通じたダックタイピングなので、どのアドオンにも
+[`gs-cloud`](/learn/godot/addons/gs-cloud) への依存は生じず、全コンテンツを同梱した
+ビルドもそのまま動きます。
+
+<Callout type="warning" title="フォールバックは設計どおりの動作なので、誰も気づきませんでした">
+以前は、自分のコンテンツを取得していたのは `gs-map` だけでした。ほかのアドオンは id を
+宣言して送信し、何もダウンロードしていないコンテンツに対して解決していました。そのため
+永遠にフォールバックし続けましたが、まだ届いていないコンテンツは*まさに*そう動くはず
+なのです。エラーも警告も出ず、どのテストスイートにも見えませんでした。
+</Callout>
+
+## アドオンの API レベル: `GSAddonApi`
+
+配信されたパックのスクリプトは、**ホスト**のアドオンに対してコンパイルされます。
+クライアントやサーバーより新しい `gs-net` に対して作られたパックは、文章で失敗を
+伝えません。読み込みの途中で、識別子が "not declared in the current scope" だと言って
+パースに失敗します。`GSAddonApi` はこれを *"This game needs gs-net API level 3 or
+newer; this server has level 2."* という形にし、パック内のスクリプトが一つも読み込まれる
+前に尋ねます(`gs-cloud` はダウンロードとマウントの間に尋ねます)。
+
+- **どのアドオンも `addons/<addon>/<addon>_api.gd` を持てます**。中身は `const LEVEL` と
+  `const OLDEST` です。ゲームが呼べるものを**追加**したら `LEVEL` を上げ、何かを
+  **削除・変更**したら `OLDEST` をそこまで引き上げます。以前に作られたパックはすべて
+  コンパイルできなくなるからです。api ファイルの無いアドオンはレベル 1 です。
+- **パックは必要なものをルートの `requires.json` に記載します** —
+  `{"format": 1, "addons": {"gs_net": 3}}` — 手書きする人はいません。
+  `addons/gs_core/tools/gs_requires.gd` が、ビルドした checkout のレベルでゲーム自身の
+  ファイルから導き出し、ci がパックに書き込みます。自前のファイルをコミットしている
+  ゲームは、代わりに監査されます。
+
+<Callout type="info" title="リリースバージョンではなく API レベル">
+開発者の checkout の `plugin.cfg` は中身が何であれ 0.1.0 と書かれ、エクスポートには
+`plugin.cfg` がそもそも含まれず、タグは API を変えない修正でも動きます。そのため
+「needs 0.4.1」とすると、パックを問題なく実行できる 0.4.0 のホストを拒否してしまいます。
+アドオン自身のソースにコミットしたレベルはコードなので、どこでも同じ数値です。
+</Callout>
+
+## トランスポート
+
+- **ブラウザには UDP がなく**、`ENetMultiplayerPeer` は Web テンプレートに含まれません。
+  そのため `GSTransportENet` は名前ではなく `ClassDB.instantiate` と `Object.call` で
+  ENet に到達します。この識別子に*触れる*だけのスクリプトも Web エクスポートでは
+  コンパイルに失敗します。
+- **待ち受けソケット一つは一つのプロトコルしか話さないので、両方の利用者向けのサーバーは二回待ち受けます。** `GSTransportDual` は TCP 上の WebSocket と UDP 上の ENet(既定では同じポート番号)を一つの `MultiplayerPeer` の背後に置きます。ブラウザとネイティブクライアントは同じ試合で遊び、トランスポートより上の層は peer がどちらから来たかを知りません。これは gs-server の既定です。このビルドに ENet が無いか UDP ポートが使用中なら、起動に失敗せず WebSocket だけで提供して警告を記録します。
+- **平文の WebSocket リスナーに届いた TLS の hello はすぐに閉じます。** ネイティブクライアントは公開 `host:port` ではまず `wss://` を試します。ふるい分けが無いと、証明書の無いサーバーに対する推測が外れるたびに TLS のタイムアウトがかかりました。`GSTcpScreen` は最初のバイトを読み、HTTP リクエストでないものを閉じ、残りはループバック上の WebSocket サーバーへ中継します。ループバックにバインドしたリスナー(TLS 終端のバックエンド)では省略され、混雑した接続ごとにスクリプト時間を少し消費します。
+- **UDP ポートは問い合わせプロトコルと共有できます。** A2S と DQP もゲームポートで応答しますが、ENet はそれらとソケットを共有できないため、ポートは `GSUdpDemux` が所有します。問い合わせはそのハンドラーへ、それ以外はすべてループバックで ENet へ中継され、BAN とレート制限のためにクライアントの実アドレスが保持されます。
+- **クライアントが使うトランスポートは一つです。** `GSTransportAuto` はブラウザ上、および `require_web_clients` が設定されている場合(既定。まだ決めていないプロジェクト向け)に WebSocket を選びます。gs-server のクライアント接続は、ネイティブビルドではまず ENet を試し、失敗したら WebSocket に切り替えます。
+
+<Callout type="info" title="`GSWeb.is_secure_context()` は &quot;ページが HTTPS&quot; という意味ではありません">
+ブラウザは `http://localhost` と `http://127.0.0.1` を信頼できるオリジンとして扱うため、
+素の HTTP ページでも true になります。一方、`ws://` を許可するかを実際に決めるルールである
+混在コンテンツのブロックは、まさにそれらのオリジンを除外しています。誤った問いをもとに
+アップグレードしていたことが、ここで何一つブラウザで読み込めなかった原因です。
+</Callout>
+
+<Related>
+- [規約](/learn/godot/conventions) — このページの大部分をルールにしたもの
+- [拡張ポイント](/learn/godot/extending)
+- [`gs-cloud`](/learn/godot/addons/gs-cloud)、[`gs-net`](/learn/godot/addons/gs-net)
+</Related>

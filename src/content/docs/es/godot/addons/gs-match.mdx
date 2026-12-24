@@ -1,0 +1,100 @@
+---
+title: "gs-match"
+description: "El bucle de partida: calentamiento, cuenta atrás, rondas, puntuación, equipos, autobalance, selección de spawn y reaparición, contado en ticks y movido por una llamada."
+navTitle: "gs-match"
+order: 290
+keywords:
+  - "match"
+  - "rounds"
+  - "game mode"
+  - "scoreboard"
+  - "teams"
+  - "autobalance"
+  - "respawn"
+  - "spawn point"
+  - "kill feed"
+  - "warmup"
+source:
+  - dev02:godot/gs-match/README.md
+  - dev02:godot/gs-match/CLAUDE.md
+  - dev02:godot/gs-match/docs/design.md
+---
+
+Una partida es una máquina de estados (`WARMUP → COUNTDOWN → LIVE → INTERMISSION → MATCH_END`) y **una sola llamada la mueve**. Sin `Timer`, sin `_process`, sin reloj de pared.
+
+Requiere `gs-core`.
+
+```gdscript
+var match_node := GSMatch.new()
+match_node.rules = GSMatchRules.deathmatch(30)
+match_node.position_fn = func(key): return player_position(key)
+add_child(match_node)
+
+match_node.respawn_due.connect(func(key, spawn, tick):
+    spawn_player(key, spawn.spawn_transform()))
+
+match_node.tick(tick)                       # once per simulated tick
+match_node.report_kill(killer, victim, &"rifle", tick, headshot)
+```
+
+Una partida que se avanza sola avanza según el calendario del motor, no el de la simulación, y un servidor cuyo temporizador de ronda y netcode discrepan sobre la hora produce una ronda que acaba en un tick distinto para cada cliente.
+
+Lo que significa *ganar* vive en un recurso `GSMatchRules`. `GSMatch` nunca pregunta qué modo ejecuta.
+
+## Dónde se conecta un juego
+
+<Params>
+  <Param name="Subclase de GSMatchRules">
+    `_points_for_kill`, `_round_outcome`, `_round_winner`, `_respawn_delay`. `GSRulesElimination` es un ejemplo resuelto y trata **cero** equipos en pie como fin de ronda, no como «seguir», porque una granada que mata al último jugador de ambos bandos pasa lo bastante a menudo, y esperar a un bando que ya no existe es un servidor que hay que reiniciar.
+  </Param>
+  <Param name="GSSpawnPoint / GSSpawnSelector">
+    `danger_fn` y `filter_fn` son los dos hooks. La regla por defecto es el punto disponible más lejano de la amenaza más cercana, y las amenazas son **solo enemigos**: separar a la gente de su equipo dispersa la escuadra por el mapa. Los puntos tienen enfriamiento, que evita que dos jugadores aparezcan uno dentro del otro.
+  </Param>
+  <Param name="GSMatch.position_fn" type="Callable">
+    Dónde está un jugador. `gs-match` no sabe nada de tu escena.
+  </Param>
+  <Param name="GSTeam / GSTeamManager">
+    Bandos, asignación, autobalance determinista y `spawn_tag` para que cada equipo aparezca en su base.
+  </Param>
+  <Param name="GSScoreboard / GSPlayerScore / GSKillFeed">
+    Quién juega y cómo le va. El feed de bajas son **datos, no cadenas formateadas**.
+  </Param>
+  <Param name="GSMatchNetSync">
+    Qué replicar, sin nombrar un tipo de `gs-net`.
+  </Param>
+  <Param name="Señales">
+    `state_changed`, `round_started`, `round_ended`, `match_ended`, `round_preparing`, `players_released`, `freeze_changed`, `player_added`, `player_left`, `player_idle`, `score_changed`, `team_changed`, `balanced`, `kill_recorded`, `respawn_due`.
+  </Param>
+</Params>
+
+## La cuenta atrás coloca a todos y luego suelta
+
+Cada ronda va precedida de una cuenta atrás, a la que se entra desde el calentamiento y desde un intermedio o fin de partida con jugadores presentes. La ronda se reinicia y todos se colocan cuando la cuenta *empieza*; `round_started` en LIVE no coloca a nadie. Un juego construye su mapa o disposición en `round_preparing(round_number)`, que incrementa el número de ronda y se emite justo antes de colocar, y mantiene quietos los cuerpos mientras `is_frozen()` sea verdadero (`freeze_during_countdown` de las reglas; `freeze_changed(frozen)` es el flanco, y quien aparece a mitad de cuenta aparece congelado). `GSMatchNetSync` replica el flag como `net_frozen`, así el cliente retiene a su jugador sin preguntar al servidor. `countdown_sec` 0 mantiene el orden antiguo (en vivo y luego colocar) para juegos que arman la ronda en `round_started`.
+
+`players_released(tick)` se emite justo antes de `round_started` cuando los jugadores se colocaron en una cuenta atrás. La protección de spawn dada al colocar puede agotarse dentro del congelado, así que el juego la rearma aquí, contando desde este tick.
+
+`begin_round_now()` inicia una ronda nueva en este tick desde cualquier estado salvo inactivo, que es lo que necesita un cambio de mapa. No emite `round_ended` por la ronda que sustituye, porque se canceló, no se ganó, y una ronda terminada llega al progreso, logros y el cartel «gana X». Dentro de una cuenta solo pasa a vivo con la ronda preparada, sin segundo reinicio ni colocación. `stop()` en una cuenta devuelve el número de ronda y vacía la cola de colocación.
+
+Un punto de spawn liberado bajo la partida se olvida en vez de reiniciarse. Sin `spawns_ref`, la partida recoge todo `GSSpawnPoint` bajo la escena actual, lo que en un proceso con dos juegos incluye los del otro; reiniciar un punto liberado hacía caer el motor.
+
+## Tres modos de fallo en torno a los que está hecho
+
+**Un marcador que premia el abandono por rabia.** Los registros sobreviven a una desconexión y quien reconecta recupera sus bajas. Se indexan por una clave estable de jugador, **nunca por id de peer**: el id se reasigna en cuanto alguien reconecta, y un marcador así entrega al siguiente las bajas del anterior.
+
+**Dos máquinas que discrepan.** Cada decisión de orden tiene desempate explícito: los marcadores caen en la clave de jugador, la selección de spawn en el nombre del nodo, la asignación de equipo en el id menor, los lotes de reaparición en una ordenación. Dejado al orden de iteración del diccionario, servidor y cliente responden distinto, y en equipos eso es discrepar sobre el fuego amigo.
+
+**Una ronda que no termina.** Ver `GSRulesElimination` arriba.
+
+<Callout type="info" title="Aparecer mal es mejor que no aparecer">
+Cuando todos los puntos están en enfriamiento u ocupados, el selector recurre a un plan B y hace aparecer a alguien igualmente. La alternativa es un jugador muerto hasta que se libere un punto, que en un mapa lleno con ronda corta es el resto de la partida.
+</Callout>
+
+<Callout type="warning" title="`respawn_due` solo se emite en la autoridad">
+Sale de la cola de reaparición, que corre en el servidor, igual que cualquier `player_spawned` que un juego emita desde él. Un cliente espejo que lo espere para hallar a su jugador espera para siempre, y el síntoma engaña: el HUD enlaza por id y funciona, el marcador funciona, la conexión vive, y no hay cámara ni mundo. En un cliente usa el `player_added` propio del juego.
+</Callout>
+
+<Related>
+- [`gs-combat`](/learn/godot/addons/gs-combat)
+- [`gs-ui`](/learn/godot/addons/gs-ui): dibuja el marcador y el feed
+- [game-fatal-contact](/learn/godot/games#game-fatal-contact)
+</Related>

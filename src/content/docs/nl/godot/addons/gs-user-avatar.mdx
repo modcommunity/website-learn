@@ -1,0 +1,120 @@
+---
+title: gs-user-avatar
+description: "Avatars als data: een begrensd document van onderdeel-id's en kleuren dat een dedicated server controleert tegen een schema en de rechten van een speler zonder ooit een mesh te laden."
+navTitle: gs-user-avatar
+order: 110
+keywords:
+  - "avatar"
+  - "cosmetics"
+  - "skins"
+  - "customisation"
+  - "entitlements"
+  - "schema"
+  - "conform"
+  - "digest"
+source:
+  - dev02:godot/gs-user-avatar/README.md
+  - dev02:godot/gs-user-avatar/CLAUDE.md
+  - dev02:godot/gs-user-avatar/docs/integration.md
+  - dev02:godot/gs-user-avatar/docs/document.md
+---
+
+Een avatar is een schema-id, een verzameling onderdeel-id's en een verzameling kleuren: een paar tientallen bytes. Een server controleert hem tegen het schema en de rechten van de speler. Een client zet de onderdeel-id's via [`gs-cloud`](/learn/godot/addons/gs-cloud) om in echte assets.
+
+Vereist `gs-core`.
+
+```gdscript
+var a := GSAvatar.make(&"humanoid")
+a.set_part(&"hair", &"hair_long")
+a.set_colour(&"hair", 0, Color("6b4423"))
+```
+
+```gdscript
+var avatars := GSAvatarManager.new()
+avatars.schema = preload("res://avatars/humanoid.tres")
+add_child(avatars)
+
+var resolved := await avatars.resolve(user_key, entitlements)
+var published := await avatars.publish(user_key, incoming, entitlements)
+```
+
+## Het deel dat bepaalt of dit werkt
+
+**De server mag nooit een avatar vertrouwen die de client beschrijft, en mag nooit de assets nodig hebben om er een te controleren.**
+
+Validatie bestaat uit vier vragen die uit id's te beantwoorden zijn: bestaat het slot, bestaat het onderdeel en past het in dat slot, heeft de speler er recht op, passen de kleuren binnen het aantal kanalen van het onderdeel. Geen ervan laadt iets. Een server die avatar-*assets* laadt om een match te draaien, is een server die elk cosmetisch item dat iemand bezit moet meeleveren.
+
+## Twee faalwijzen waaromheen het gebouwd is
+
+**Een speler wiens cosmetica nog niet is gedownload, moet toch zichtbaar zijn.** Een onzichtbare speler is een competitief voordeel. Onderdelen declareren een `fallback_id`, de catalogus loopt de keten af (begrensd, zodat een circulaire fallback de renderer niet kan laten hangen) en het plan meldt wat vervangen is of ontbreekt, zodat de game een plaatsvervanger kan tekenen in plaats van niets.
+
+**Een schemawijziging mag niet elke opgeslagen avatar onlaadbaar maken.** Een onderdeel uitfaseren, een verplicht slot toevoegen of een recht intrekken maakt bestaande documenten ongeldig. `conform()` **repareert** in plaats van te weigeren: het laat vallen wat niet meer bestaat, vult verplichte slots met standaardwaarden en meldt wat er veranderd is, zodat de speler het hoort in plaats van stilletjes omgekleed te worden. Het weigert precies één ding: een document voor een ander schema.
+
+<Callout type="info" title="`conform()` op de weg naar buiten, `validate()` op de weg naar binnen">
+Dezelfde splitsing die [`gs-loadout`](/learn/godot/addons/gs-loadout) maakt. Een client die de server zich naar een geldig document kan laten repareren, kan alles overal neerzetten.
+</Callout>
+
+## Waar een game inplugt
+
+<Params>
+  <Param name="GSAvatarSchema, GSAvatarSlot, GSAvatarPart">
+    Een `Resource`, geen hardcoded enum. Daardoor kunnen een low-poly shooter en een blokkerige sandbox totaal verschillende onderdelensets leveren zonder dat een van beide dit forkt. Lagen, standaardwaarden, fallbacks en het recht zitten op het onderdeel. Op `choices_for` zou een editor-UI gebouwd worden.
+  </Param>
+  <Param name="GSAvatarEntitlements">
+    Een verzameling onderdeel-id's en niets anders. Waar ze vandaan komen, is zaak van de game. **Standaard bezit een speler niets**: een onderdeel is alleen te dragen als het als gratis is gemarkeerd of in de verzameling zit. Andersom als standaard betekent dat een bug in wat de verzameling levert stilletjes alles ontgrendelt, en niemand meldt dat als bug.
+  </Param>
+  <Param name="Subklasse van GSAvatarStore">
+    `_fetch`, `_store`, `_remove`, `_open`, `_close`, `_writable`, `_store_name`. `Memory`, `Local` en `Backbone` worden meegeleverd.
+  </Param>
+  <Param name="GSAvatarCatalogue.resolver" type="Callable">
+    Hoe een onderdeel-id een asset wordt. Bereikt `gs-cloud` via het register wanneer dat geïnstalleerd is.
+  </Param>
+  <Param name="GSAvatarBuilder">
+    `plan()` is puur en `apply()` raakt nodes aan, dus een server kan plannen zonder scenetree en een client kan het plan inspecteren vóór het tekenen.
+  </Param>
+  <Param name="GSAvatarSync">
+    Het bit-gepakte netwerkformaat en de backbone-endpoints.
+  </Param>
+  <Param name="GSAvatarManager.default_avatar_fn" type="Callable">
+    `func(user_key)`: het standaarduiterlijk van de game voor een speler zonder iets opgeslagen, opgevraagd met de scope-sleutel zodat twee nieuwe spelers niet identiek zijn. Gevalideerd als een opgeslagen avatar; `null` betekent geen mening en valt stil terug op de standaard van het schema.
+  </Param>
+  <Param name="GSAvatarManager.translate_fn" type="Callable">
+    Zet een document voor een ander schema (het `builtin`-schema van de website) om naar dat van deze game, **vóór** conform en validate, zodat het net als al het opgeslagene aan dit schema en zijn rechten wordt gehouden. Zonder dit is elke siteavatar een ander schema, wordt hij door `conform` geweigerd en als standaard getekend. Een lid dat de editor van de site nooit heeft geopend, komt terug met `saved: false` en wordt behandeld als zonder avatar, en krijgt dus het standaarduiterlijk per speler in plaats van één gedeelde standaardpersoon.
+  </Param>
+  <Param name="GSAvatarConfig.enforce_entitlements">
+    Uit voor een creator-sandbox. Waarschuwt luid bij het opstarten, omdat een server die ermee uit draait helemaal geen rechtensysteem heeft.
+  </Param>
+  <Param name="Signalen">
+    `avatar_resolved`, `avatar_published`, `avatar_refused`, `avatar_conformed`.
+  </Param>
+</Params>
+
+## Avatars die een speler tussen servers volgen
+
+```gdscript
+manager.config.backend = "backbone"
+manager.config.backbone_url = "https://moddingcommunity.com/api/integration/v1"
+manager.config.backbone_token = OS.get_environment("AVATAR_TOKEN")
+manager.config.read_only = true    # most servers should read and never publish
+```
+
+Het protocol bestaat uit drie adressen (`GET` / `PUT` / `DELETE /user/{key}/avatar`) plus een openbaar schema-endpoint. Het is open en gespecificeerd, en TMC draait er één instantie van in plaats van het te zijn.
+
+Twee eigenschappen waar het allemaal om draait en die makkelijk ongedaan te maken zijn:
+
+- **De server houdt zijn eigen inloggegevens, nooit die van de speler.** Een server die het accounttoken van een speler zou kunnen tonen, is een server waarvan de beheerder op de hele site als elk van zijn spelers kan optreden.
+- **`{key}` is een scope-afleiding, geen account-id.** Zie [`gs-user`](/learn/godot/addons/gs-user#het-identiteitsprobleem-en-het-antwoord).
+
+<Callout type="warning" title="Kleuren worden gekwantiseerd bij het instellen, niet op de lijn">
+Anders verschillen het document dat een client valideerde en het document dat een server opsloeg in hun lage bits, dus verschillen hun digests, en de digest is het hele mechanisme waarmee een client weet dat zijn gecachte kopie van een andere speler verouderd is.
+</Callout>
+
+<Callout type="warning" title="De digest sorteert slots op tekst, en de backbone-opslag heeft de tree nodig">
+De digest loopt de gevulde slots af in alfabetische volgorde van hun tekst. `sort()` op `StringName`s ordent ze naar het moment waarop ze geïnterneerd zijn, wat per proces verschilt, dus de digests klopten niet met die van de site en een client haalde bij elke join elke avatar opnieuw op zonder dat er iets faalde. De backbone-opslag hangt ook de `GSHttp` die hij bij het openen bouwt aan de root (een HTTP-client buiten de tree laat elk verzoek mislukken voor het netwerk wordt geraakt, en elk lid kreeg het standaarduiterlijk), geeft bij het sluiten alleen die client vrij en voert één `open()`-poging tegelijk uit, zodat de eigen setup van een manager en de expliciete setup van zijn host niet racen.
+</Callout>
+
+<Related>
+- [`gs-user`](/learn/godot/addons/gs-user)
+- [`gs-platform`](/learn/godot/addons/gs-platform)
+- [`gs-loadout`](/learn/godot/addons/gs-loadout): dezelfde afweging, voor uitrusting
+</Related>

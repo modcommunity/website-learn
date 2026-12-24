@@ -1,0 +1,103 @@
+---
+title: "Bestanden"
+description: "Bestanden uploaden via de API: de twee verzoekvormen, maximale groottes en direct aan een release koppelen bij het uploaden."
+order: 40
+source:
+  - docs/api/public-content-api.md
+---
+
+```
+POST   /api/content/file        upload
+GET    /api/content/file/{id}   metadata + CDN URL
+PUT    /api/content/file/{id}   update title / description
+PATCH  /api/content/file/{id}   same as PUT
+DELETE /api/content/file/{id}   delete the object and its row
+```
+
+Bestanden zijn altijd eigendom van de gebruiker van de sleutel en staan in een namespace per gebruiker.
+
+| Limiet | Standaardaccount | Supporter en hoger |
+| --- | --- | --- |
+| Per bestand | 20 MB | 1 GB |
+| Bestanden per verzoek | 20 | 20 |
+
+Dit is dezelfde ruimte als bij de uploader in de browser. Het mechanisme verschilt: de browser ondertekent vooraf een directe upload naar de opslag, terwijl **de API de bytes zelf ontvangt**, zodat er nooit uploadgegevens worden uitgedeeld.
+
+## multipart/form-data
+
+Het normale geval. Elk bestandsdeel wordt opgepikt, hoe het veld ook heet:
+
+```bash
+curl -X POST https://api.moddingcommunity.com/api/content/file \
+  -H "Authorization: Bearer $TMC_TOKEN" \
+  -F "file=@dist/mod.zip" \
+  -F "file=@dist/readme.txt"
+```
+
+Multipart **antwoordt altijd met een array**, ook bij één bestand:
+
+```json
+{
+  "data": [
+    {
+      "id": "…",
+      "key": "uploads/public/…/mod.zip",
+      "type": "FILE_ZIP",
+      "size": 1024,
+      "title": "mod.zip",
+      "description": null
+    }
+  ]
+}
+```
+
+Met precies één bestandsdeel kun je ook de velden `title` en `description` meesturen. Bij meerdere houdt elk bestand zijn eigen bestandsnaam als titel (de velden zouden dubbelzinnig zijn) en stel je ze daarna in met `PUT /api/content/file/{id}`.
+
+## Ruwe bytes
+
+De body **is** het bestand. Het goedkoopst om vanuit een shellscript aan te roepen:
+
+```bash
+curl -X POST "https://api.moddingcommunity.com/api/content/file?name=mod.zip" \
+  -H "Authorization: Bearer $TMC_TOKEN" \
+  -H "Content-Type: application/zip" \
+  --data-binary @dist/mod.zip
+```
+
+De naam komt uit de header `x-file-name` of `?name=`; `?title=` en `?description=` zijn optioneel.
+
+Deze vorm antwoordt met **één object**, niet met een array. Dat verschil is geen inconsistentie om omheen te werken: zo weet de aanroeper welke vorm hij gebruikte.
+
+## Aan een release koppelen
+
+Geef `releaseId` mee (als queryparameter in beide coderingen, of als formulierveld bij multipart) om de upload bij het aanmaken aan een release te koppelen:
+
+```bash
+curl -X POST "https://api.moddingcommunity.com/api/content/file?releaseId=42" \
+  -H "Authorization: Bearer $TMC_TOKEN" -F "file=@dist/mod.zip"
+```
+
+<Callout type="warning" title="Aan een release koppelen is het bovenliggende item bewerken">
+Een release hoort bij een content-item, dus je hebt **schrijftoegang tot het bovenliggende asset, de mod of de server** nodig; de release hebben aangemaakt is niet genoeg. De toegang wordt gecontroleerd *voordat* er iets in de opslag belandt.
+</Callout>
+
+Het alternatief is eerst uploaden en de id's vanuit de releaserelatie verwijzen, wat beter past als je de hele bestandsset van een release vervangt:
+
+```bash
+curl -X PUT https://api.moddingcommunity.com/api/content/asset/10/releases \
+  -H "Authorization: Bearer $TMC_TOKEN" -H "Content-Type: application/json" \
+  -d '[{ "id": 5, "version": "1.0.1", "files": ["<file-id>"] }]'
+```
+
+## Een bestand lezen
+
+`GET /api/content/file/{id}` geeft de rij terug plus een `url` op basis van het CDN, `null` als er geen CDN is ingesteld.
+
+## Opslag niet beschikbaar
+
+Een `503` betekent dat op deze installatie geen objectopslag is ingesteld. Het ligt niet aan je verzoek.
+
+<Related>
+- [Releases en bestanden](/learn/content/relations/releases)
+- [Relaties](/learn/api/content/relations)
+</Related>

@@ -1,0 +1,72 @@
+---
+title: "gs-spectate"
+description: "Wer wem zuschaut, was der Server ihn sehen lässt und wo die Kamera steht: Beobachtermodi, eine Force-Camera-Regel, die Todeskamera-Kette und eine Sendeverzögerung."
+navTitle: "gs-spectate"
+order: 210
+badge: new
+keywords:
+  - "spectate"
+  - "spectator"
+  - "observer"
+  - "camera"
+  - "death cam"
+  - "freeze cam"
+  - "broadcast delay"
+source:
+  - dev02:godot/gs-spectate/README.md
+---
+
+`gs-spectate` entscheidet, wem ein Zuschauer zusehen darf, und berechnet, wo seine Kamera sein soll. Es ist zuerst ein System für faires Spiel und erst dann eine Kamera: Die Kamera sind vier Zeilen Vektorrechnung, und der Rest existiert, weil Zuschaueransichten zum Cheaten benutzt werden.
+
+Benötigt `gs-core`.
+
+## Verwendung
+
+```gdscript
+var spectate := GSSpectatorManager.new()
+spectate.participants_fn = roster.keys
+spectate.team_fn = match_node.team_of
+spectate.alive_fn = world.is_alive
+spectate.pose_fn = world.eye_transform_of     # eyes, not the body's origin
+spectate.setup()
+add_child(spectate)
+
+spectate.next_target(me)
+spectate.set_mode(me, GSSpectatorView.Mode.CHASE)
+```
+
+Dann separat, einmal pro Tick und einmal pro Frame:
+
+```gdscript
+spectate.advance(tick)
+camera.global_transform = spectate.camera_of(me)
+```
+
+Es berechnet eine Transformation und fasst keine Kamera an. So kann ein Manager ein 3D-Rig, ein 2D-Rig (`camera_2d_of` liefert Position und Winkel) und eine Headless-Suite bedienen.
+
+Ein Client bildet seine Durchschaltliste aus `targets_for(me)` und graut Einträge mit `may_watch(me, them)` aus, zeigt also nie einen Namen, den der Server ablehnen würde.
+
+## Die zwei serverseitigen Regeln
+
+| | |
+| --- | --- |
+| **Force Camera** | `all`, nur das eigene Team oder niemand, mit der Nummerierung, die Betreiber schon auswendig tippen. „Nur eigenes Team" erzwingt außerdem die Ich-Perspektive, weil eine Verfolgerkamera hinter einem Teamkameraden um Ecken sieht, um die er selbst nicht sehen kann. |
+| **Sendeverzögerung** | Die Kamera tastet einen Tick in der Vergangenheit ab, damit ein Zuschauer keine Live-Aufklärung liefert. Neunzig Sekunden sind der übliche Standard bei Übertragungen, bei einem Wettkampfserver sind es wenige. |
+
+## Die Todeskamera-Kette
+
+```gdscript
+spectate.on_death("ada", where_they_fell, "bob", tick)
+```
+
+Todeskamera auf die Leiche, Standbild auf den Killer, dann ein echtes Ziel: drei Timer, die aneinander übergeben. Die letzte Übergabe ist die, die ein Spiel beim Selberschreiben meist vergisst, sodass der Spieler bis zum Respawn seinen Killer anschaut.
+
+Eine blind berechnete Verfolger- oder Todeskamera kann in einer Wand landen. Setze `camera_world` (und `camera_mask` auf die Kollisionsebenen des Levels) auf jedem Client, der eine 3D-Zuschauerkamera zeichnet; beide werden dann über die `GSCameraProbe` von gs-core aus dem Level gezogen: die Verfolgerkamera in Richtung der Augen des Ziels, die Todeskamera zu einem Punkt über der Sturzstelle und dann neu auf den Killer gerichtet. Liegt das Level zwischen Todeskamera und Killer, weicht sie auf der dem Killer abgewandten Seite von der Leiche zurück und schaut stattdessen auf die Leiche. Das wird einmal pro Tod entschieden, damit ein Killer, der durch eine Tür tritt, die Kamera nicht zwischen zwei Orten hin- und herschneidet. Es gibt eine Probe je Betrachter, die bis `forget` erhalten bleibt. Ihre Glättung dient nur dazu, nicht in eine Wand zu geraten; sie ist keine Kameraglättung. Nicht gesetzt, bleibt die Transformation genau wie zuvor, was ein Server oder ein 2D-Spiel will.
+
+Rufe es dort auf, wo die Timer laufen: bei der Autorität. Ein spiegelnder Client führt keine Timer aus, daher wird `on_death` dort abgelehnt; die Kette erfährt der Client stattdessen über die Wire-Form der View, die die Todesposition mitträgt, damit eine Todeskamera nicht vom Weltursprung aus gezeichnet wird.
+
+<Related>
+- [gs-team](/learn/godot/addons/gs-team): die darüber liegende, seitenbewusste Regel
+- [gs-player](/learn/godot/addons/gs-player): ein Zuschauer ist ein Teilnehmer ohne Körper
+- [gs-match](/learn/godot/addons/gs-match): woher „die Runde ist vorbei" kommt
+</Related>

@@ -1,0 +1,100 @@
+---
+title: "云存档"
+description: "已登录玩家在你应用中的存档数据，存储在网站上，由你的游戏服务器写入。"
+navTitle: "云存档"
+order: 56
+keywords:
+  - "cloud save"
+  - "save data"
+  - "progress"
+  - "SAVES_READ"
+  - "SAVES_WRITE"
+  - "if_sha256"
+source:
+  - docs/api/cloud-saves.md
+---
+
+云存档是为某个应用中的某个玩家保存的一份小型文本文档。游戏服务器在玩家加入时读取它，并在游玩过程中写入，因此进度会跟随玩家到下次访问以及你的其他服务器。
+
+保存什么由服务器决定。玩家自己的令牌无法读取或修改这些存档，所以读回的内容可以信任。
+
+## 在 Godot 中使用
+
+在基于 [`gs-game`](/learn/godot/addons/gs-game) 构建的游戏中，在服务器模块里为存档槽命名：
+
+```gdscript
+func _cloud_save_slot() -> String:
+    return "main"
+
+func _cloud_save_loaded(session: GSClientSession, payload: Dictionary) -> void:
+    _gold[session.userid] = int(payload.get("gold", 0))    # {} on a first visit
+
+func _gold_changed(session: GSClientSession) -> void:
+    save_to_cloud(session, {"gold": _gold[session.userid]})
+```
+
+当什么都没有存储时，`save_to_cloud` 返回 `false`：玩家是访客，或者其存档尚未读取。在 `_cloud_save_loaded` 运行之前，应将玩家进度视为未知，而不是零。
+
+不使用 `gs-game` 时，使用 `gs-save` 插件中的 `GSSaveCloud`：
+
+```gdscript
+var opened := await cloud.open(scoped_key)    # the key the site gave you for the player
+if opened.ok:
+    var slots: GSSaveSlots = opened.value
+    slots.save("main", {"gold": 120})
+await cloud.close(scoped_key)                 # they left
+```
+
+写入会被合并，每隔几秒、在玩家离开时以及服务器退出时发送。被强制结束的服务器可能丢失最后几秒的数据。
+
+## 通过 HTTP
+
+使用带有 `SAVES_READ` 和 `SAVES_WRITE` 的集成凭据。完成[注册](/learn/api/integration/enrolment)的服务器两者都有。`player` 是玩家加入时网站发给该凭据的限定范围密钥，与[档案](/learn/api/integration/profiles)相同。
+
+<Endpoint method="GET" path="/api/integration/v1/saves" auth="Integration" scope="SAVES_READ">
+`?player=` 列出该玩家的存档。添加 `&key=` 读取其中一个；没有时 `save` 为 `null`。
+</Endpoint>
+
+<Endpoint method="POST" path="/api/integration/v1/saves" auth="Integration" scope="SAVES_WRITE">
+存储 `{player, key, text, if_sha256?}`。
+</Endpoint>
+
+<Endpoint method="POST" path="/api/integration/v1/saves/delete" auth="Integration" scope="SAVES_WRITE">
+删除 `{player, key}`。
+</Endpoint>
+
+```json
+{ "player": "<scoped key>", "key": "main", "text": "{\"gold\":120}", "if_sha256": "" }
+```
+
+`key` 为 1 到 128 个 `A-Za-z0-9._/-` 中的字符。`text` 可以是任意文本；二进制数据请用 base64 编码。
+
+<Callout type="info" title="发送 if_sha256，避免两台服务器互相覆盖">
+传入你最后一次读到的 `sha256`。如果此后存档发生了变化，会返回 `409` `conflict`，且不写入任何内容。空字符串表示“仅当尚无存档时”。
+</Callout>
+
+## 谁能访问存档
+
+- 应用来自凭据而非请求，因此没有人能指定其他应用的存档。
+- 应用凭据使用该应用的存档。
+- 服务器凭据使用该服务器自己的存档。仅当应用所有者允许共享档案且服务器参与时，才共享应用的存档。
+- 未知玩家返回 `404` `unknown_player`。访客没有限定范围密钥，因此没有存档。
+
+## 限制
+
+每一项限制都由网站管理员设置，`0` 表示无限制：单个存档的大小、存档数量、每个玩家的总大小，以及每个玩家每分钟的读写次数。
+
+| 状态 | `code` |
+| --- | --- |
+| `403` | `server_not_allowed` |
+| `404` | `unknown_player` |
+| `409` | `conflict`, `too_many_saves` |
+| `413` | `payload_too_large`, `quota_exceeded` |
+| `429` | `rate_limited`；请按 `Retry-After` 等待 |
+
+遇到网络故障、`5xx` 或 `429` 时重试。其他任何拒绝再次请求都会得到同样的结果。
+
+<Related>
+- [玩家档案](/learn/api/integration/profiles)
+- [应用积分](/learn/api/integration/points)
+</Related>

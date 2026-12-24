@@ -1,0 +1,184 @@
+---
+title: gs-player-char
+description: "Qual é o aspeto de um jogador e como se anima: medidas corporais partilhadas por cinco sistemas, um documento de personalização validado apenas com ids, um rig 3D com pontos de fixação nomeados, uma folha 2D, uma máquina de estados de locomoção, pessoas animadas construídas a partir de um visual e ragdolls para os mortos."
+navTitle: gs-player-char
+order: 40
+badge: new
+keywords:
+  - "character"
+  - "model"
+  - "sprite"
+  - "animation"
+  - "customisation"
+  - "cosmetics"
+  - "rig"
+  - "mounts"
+  - "eye height"
+  - "locomotion"
+source:
+  - dev02:godot/gs-player-char/README.md
+---
+
+O `gs-player-char` abrange a definição da personagem (medidas corporais e o
+documento de personalização), um rig 3D com pontos de fixação nomeados, uma folha de sprites 2D com
+sobreposições em camadas, uma máquina de estados de locomoção que move qualquer um dos dois e duas coisas
+construídas por cima: pessoas animadas prontas a usar e ragdolls para quando morrem.
+
+Requer `gs-core` e `gs-player`. As duas metades de desenho vêm num só addon e
+nenhuma carrega nada até um catálogo a apontar para conteúdo, por isso um jogo 3D paga
+pela metade 2D um punhado de scripts por usar e nenhum recurso.
+
+## Utilização
+
+Uma única definição leva todas as medidas corporais, e o nó aplica-a:
+
+```gdscript
+var ch := GSPlayerChar.new()
+ch.catalogue = GSPlayerCharCatalogue.three_builds()
+player.add_child(ch)
+
+ch.set_char(&"heavy")     # the capsule resizes with the model
+ch.set_crouched(true)     # so does the crouched one
+ch.eye_height()           # asked by the camera, the muzzle and the trace
+```
+
+A altura decide a cápsula de colisão, a altura dos olhos onde ficam a câmara e
+a boca da arma, a altura agachado sob o que cabe, o raio por onde
+cabe, e a escala da hitbox quão difícil é acertar-lhe. Na maioria dos projetos são cinco
+números em cinco ficheiros; aqui, um único `GSPlayerCharDef`.
+
+<Callout type="warning" title="`validate()` recusa três configurações sem sintoma evidente">
+Agachado mais alto do que de pé (o jogador fica preso ao sair de cada fresta onde entrou agachado), olhos acima da cabeça (vê por cima de paredes atrás das quais está) e o par equivalente agachado.
+</Callout>
+
+## O que contém
+
+| | |
+| --- | --- |
+| `GSPlayerCharDef` / `GSPlayerCharCatalogue` | Medidas corporais, ranhuras e opções. Vêm três compleições predefinidas. |
+| `GSPlayerCharLook` | O documento de personalização: escolhas por ranhura e cores de tonalidade. |
+| `GSPlayerChar` | O nó. Aplica uma definição ao corpo e guarda o visual. |
+| `GSPlayerModelBuilder` / `GSPlayerModelVisual` / `GSPlayerModelCatalogue` | A metade 3D: um plano construído a partir de ids, aplicado a um rig. |
+| `GSPlayerSpriteVisual` / `GSPlayerSpriteFacing` | A metade 2D: sobreposições em camadas numa grelha e a procura de orientação. |
+| `GSPlayerAnimDriver` / `GSPlayerAnimState` / `GSPlayerAnimSet` | A locomoção e a tabela de clips que as duas metades partilham. |
+| `GSPlayerAnimPlayerSink` / `GSPlayerAnimSpriteSink` | Onde a decisão de animação é aplicada: um `AnimationPlayer` ou uma folha. |
+| `GSHumanoidLook` / `GSHumanoidFigure` / `GSHumanoidClips` | Pessoas animadas: quatro personagens com skin num rig, coloridas por um visual. |
+| `GSPlayerRagdolls` / `GSPlayerDeath` | Ragdolls e a reação à morte que o servidor escolhe. |
+
+## Validar um visual
+
+```gdscript
+var res := look.validate(def)   # does the slot exist, is the option real,
+                                # are there no more colours than channels
+```
+
+Nada na validação de um visual carrega arte, por isso um servidor pode verificar um sem
+ter os cosméticos: a mesma regra do
+[gs-user-avatar](/learn/godot/addons/gs-user-avatar).
+
+`conform()` é a outra metade, e a separação é propositada:
+
+- **`validate` é para a fronteira de confiança.** Um documento mau é recusado.
+- **`conform` é para carregar uma personagem guardada** depois de uma opção ser retirada.
+  Recusar aí deixaria um jogador fora da sua própria personagem, por isso remove o que
+  é ilegal e mantém o resto.
+
+`fill_defaults()` completa um visual parcial, para que um jogador que nunca abriu o
+ecrã de personalização tenha na mesma um válido.
+
+## Desenhá-lo em 3D
+
+```gdscript
+var plan := GSPlayerModelBuilder.plan(model_def, look)
+GSPlayerModelBuilder.apply(plan, rig, placeholder)
+```
+
+O planeamento nunca toca no sistema de ficheiros. `missing` significa *a definição não indica
+caminho para esta peça*, não *o ficheiro está ausente*: um servidor dedicado planeia a partir
+de ids e não tem nenhum do conteúdo, por isso um plano que consultasse
+`ResourceLoader.exists` responderia de forma diferente em cada máquina.
+
+O `GSPlayerModelVisual` guarda uma assinatura ranhura→cena, pelo que uma mudança de cor ou de postura
+escreve nas instâncias já existentes em vez de reconstruir a
+figura. As tonalidades são parâmetros de shader por instância, nunca uma troca de material: dois
+jogadores com a mesma peça não podem recolorir-se um ao outro.
+
+`GSPlayerModelCatalogue.humanoid()` traz nove nomes de fixação (`head`, `face`,
+`chest`, `back`, `waist`, `left_hand`, `right_hand`, `left_foot`, `right_foot`) e
+nenhum caminho de cena. Concordar na grafia é o que permite que uma arma escrita para
+um jogo se fixe noutro.
+
+## Desenhá-lo em 2D
+
+Uma folha é uma grelha: uma linha é um estado, uma direção desloca essa linha e uma coluna
+é um fotograma. `def.frame_index(row, direction, frame)` resolve um, e as sobreposições
+são cortadas na grelha da base para que um único índice sirva todas as camadas.
+
+`GSPlayerSpriteFacing.resolve(angle, count, mirror)` devolve o deslocamento de linha
+**e a inversão**, porque uma folha de oito direções espelhada tem cinco linhas desenhadas e
+três derivadas.
+
+## Animá-lo
+
+```gdscript
+GSPlayerAnimDriver           anim_set = GSPlayerAnimSet.locomotion()
+  GSPlayerAnimPlayerSink     3D: drives an AnimationPlayer
+  GSPlayerAnimSpriteSink     2D: calls set_row / set_frame
+```
+
+`GSPlayerAnimState.advance(motion, delta)` é puro (sem nó, sem relógio, sem
+dispositivo de entrada), por isso um servidor pode correr a mesma máquina de estados que um cliente e verificar
+o que o cliente afirma estar a fazer.
+
+<Callout type="warning" title="As transições precisam de histerese, não de um épsilon menor">
+`speed > run_speed ? "run" : "walk"` pisca para um jogador que mantém o manípulo no
+limiar. Cada transição usa **dois** limiares. `air_grace` é a mesma
+ideia no tempo: um degrau deixa o chão durante um tick, e uma personagem que
+iniciasse uma animação de salto de cada vez subiria as escadas aos solavancos.
+</Callout>
+
+Os eventos de animação vêm da própria linha temporal do clip em vez de um `Timer`, como
+frações, por isso `0.25` é o mesmo ponto no clip de um rig e no de uma folha.
+
+## Pessoas
+
+```gdscript
+var look := GSHumanoidLook.from_site(site_avatar)   # or GSHumanoidLook.stock(hash(player_id))
+var person := GSHumanoidFigure.new()
+world.add_child(person)
+person.build(look.with_side(team_colour, 0.6), 1.8)
+
+# every frame:
+person.set_motion({"on_floor": on_floor, "vertical": velocity.y, "crouched": crouched})
+person.set_hold(GSHumanoidFigure.Hold.GUN)
+person.pose(drawn_position, yaw, ground_speed)
+```
+
+Jogadores, bots e NPC podem ser quatro pessoas animadas num rig, coloridas por um visual: um corpo e a sua pele, cabelo, parte de cima e de baixo. O avatar do site de um membro torna-se um visual, a cor da equipa vai na parte de cima, e todos os vestidos de igual partilham um material. A figura escolhe o clip pela forma como o jogador se move (parado, andar, correr, agachar, saltar, cair, aterrar, rastejar quando está caído, nadar, escalar, sentar, conduzir, morte), segura uma arma com os clips de arma, dobra a parte superior do corpo para apontar para cima e para baixo (`aim`) e reproduz golpes, sobressaltos e gestos por cima das pernas. As chaves de movimento `sit` e `driving` sentam-na, com `driving` a recorrer ao clip de sentado se faltar o de condução, e um chapéu, crista ou semelhante fixa-se no ponto `head_top`.
+
+Duas definições importam para um corpo que se move aos passos, como um transportado em ticks de física ou instantâneos de rede. A velocidade por fotograma alterna entre zero e o dobro e o clip alterna entre parado, andar e correr, por isso defina `auto_smooth_time` para fazer a média da velocidade medida num curto intervalo. Um jogo cujo ritmo de andar está perto da predefinição sobe `set_run_speeds(run_speed, run_exit_speed)` para que andar não reproduza o clip de corrida curvada.
+
+## Quando alguém morre
+
+```gdscript
+var yard := GSPlayerRagdolls.new()     # one per world, on a client
+yard.rules.follow_cvars(link)           # sv_ragdoll and friends
+world.add_child(yard)
+
+# the server, on a kill:
+var death := GSPlayerDeath.decide(reactions, headshot, damage, direction, seed, weapon_def)
+
+# every client, on that message:
+yard.spawn(victim_figure, GSPlayerDeath.from_dict(kill_message), victim_velocity)
+```
+
+A figura morta torna-se uma ragdoll: as suas partes em corpos rígidos unidos nas ancas, ombros e pescoço, empurradas na direção do tiro, depois assentando, congelando e desvanecendo, com a mais antiga a dar lugar quando há demasiadas. Uma figura com skin cai pelos ossos. As reações à morte são dados (uma queda simples, um tiro na cabeça que atira o corpo, uma arma potente que o leva ao longo do tiro, uma queda de cara, um desabar), e **o servidor escolhe** e envia a escolha com a morte, pelo que todos os ecrãs mostram a mesma queda. Um servidor também pode tornar as ragdolls uma única peça rígida, uma queda guionada sem física, ou desligá-las.
+
+Um pack que desenha uma ragdoll ou uma pessoa precisa de um shell com o nível de API de addons que a tem (nível 2 para ragdolls, 3 para pessoas, 4 para conduzir), e di-lo no seu `requires.json`.
+
+<Related>
+- [gs-player](/learn/godot/addons/gs-player) — a linha a que se liga
+- [gs-player-class](/learn/godot/addons/gs-player-class) — o que é um jogador
+- [gs-user-avatar](/learn/godot/addons/gs-user-avatar) — o avatar de toda a plataforma
+- [gs-cloud](/learn/godot/addons/gs-cloud) — de onde vem o conteúdo que um id nomeia
+</Related>

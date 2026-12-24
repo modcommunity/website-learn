@@ -1,0 +1,208 @@
+---
+title: "Lançamentos e ficheiros"
+description: "Versões e os ficheiros que as pessoas transferem — envios, limites de tamanho, status de varredura e espelhamento automático de lançamentos a partir de um repositório que provou ser seu."
+order: 10
+badge: updated
+keywords:
+  - "release"
+  - "version"
+  - "mirror"
+  - "sync"
+  - "repository"
+  - "GitHub"
+  - "prerelease"
+  - "artifact"
+source:
+  - prisma/models/release.prisma
+  - prisma/models/file-upload.prisma
+  - prisma/models/content-release-sync.prisma
+  - src/worker/jobs/content/release-sync.ts
+  - src/types/content/repo_ownership.ts
+---
+
+Um **lançamento** (release) é uma versão de um item: uma string de versão, notas opcionais e um conjunto de ficheiros. Mods, assets e servidores podem criar.
+
+## Adicionar um lançamento no navegador
+
+1. Abra o editor do seu item. Num mod é **Distribuição**, num asset **Publicação**. O separador **Lançamentos** da página do item também tem **Adicionar versão**.
+2. Clique em **Adicionar versão**. Um bloco chamado **Release 1** abre na página.
+3. Informe a **Versão** (até 191 caracteres) e quaisquer notas.
+4. Adicione seus ficheiros. Uma conta normal pode enviar **20 MB por ficheiro**; supporters e acima têm 1 GB. Um lançamento comporta até 200 ficheiros.
+5. Uma pasta inteira pode ser enviada com **Carregar uma pasta**, que a empacota num ficheiro compactado.
+6. Espere cada ficheiro mostrar **Carregado**.
+7. Deixe o interruptor **Oculto** desligado para publicar o lançamento. Ligue para segurá-lo. Depois clique em **Guardar alterações**.
+
+![Um novo bloco de lançamento com o interruptor Hidden desligado, Version, Title e Description](/learn/img/publish/mod-release-form.webp)
+
+Abaixo da lista também pode vincular um repositório de onde compilar, espelhar lançamentos publicados no seu repositório e limitar quantos lançamentos antigos são mantidos.
+
+Eliminar um lançamento pede confirmação e não pode ser desfeito. Um lançamento pode ser retido para um moderador, por exemplo quando traz um tipo de ficheiro arriscado.
+
+## O lançamento em si
+
+<Params>
+  <Param name="version" type="string" required>
+    A string de versão. Texto livre — não impomos semver, porque muitos projetos não o usam.
+  </Param>
+  <Param name="title" type="string">
+    Um título para o lançamento ("Bug fixes", "The Vehicles Update").
+  </Param>
+  <Param name="description" type="string">
+    Uma linha, para listas.
+  </Param>
+  <Param name="content" type="markdown">
+    As notas completas do lançamento.
+  </Param>
+  <Param name="hidden" type="boolean" default="false">
+    Um lançamento em rascunho. Comporta-se como um item oculto: invisível para todos sem acesso.
+  </Param>
+  <Param name="files" type="string[]">
+    Ids dos ficheiros anexados a este lançamento.
+  </Param>
+</Params>
+
+Seguidores do item podem ser notificados quando um lançamento sai — vem ativado por predefinição para quem segue algo. Veja [Seguidores](/learn/content/relations/following).
+
+## Ficheiros
+
+Ficheiros são enviados separadamente e anexados por id. Eles sempre pertencem a quem enviou e ficam num namespace por utilizador.
+
+| Limite | Conta padrão | Supporter e acima |
+| --- | --- | --- |
+| Por ficheiro | 20 MB | 1 GB |
+| Ficheiros por requisição de API | 20 | 20 |
+
+O enviador do navegador e a API aplicam a mesma cota. Eles diferem no mecanismo: o navegador pré-assina um envio direto ao armazenamento, enquanto a **API recebe os próprios bytes**, de modo que nenhuma credencial de envio é entregue a um script.
+
+### Status de varredura
+
+Cada ficheiro enviado carrega um **status de varredura** — nossa varredura, executada do nosso lado.
+
+Isso é diferente de `virusScanLink` no item, que é um link **fornecido pelo autor** para um relatório de terceiros. A página do item mostra os dois separadamente, para que o leitor distinga "o autor diz que verificou" de "nós verificamos". Não os confunda e não apresente um como se fosse o outro.
+
+## Enviando pela API
+
+Bytes brutos — a coisa mais simples de chamar de um script shell:
+
+```bash
+curl -X POST "https://api.moddingcommunity.com/api/content/file?name=mod.zip" \
+  -H "Authorization: Bearer $TMC_TOKEN" \
+  -H "Content-Type: application/zip" \
+  --data-binary @dist/mod.zip
+```
+
+Ou multipart, que aceita vários ficheiros de uma vez:
+
+```bash
+curl -X POST https://api.moddingcommunity.com/api/content/file \
+  -H "Authorization: Bearer $TMC_TOKEN" \
+  -F "file=@dist/mod.zip" \
+  -F "file=@dist/readme.txt"
+```
+
+<Callout type="info" title="As duas formas respondem de modo diferente">
+Multipart **sempre** responde com um array, mesmo para um ficheiro. Bytes brutos respondem com um único objeto. Não é uma inconsistência a contornar — é o que permite ao chamador saber qual forma usou.
+</Callout>
+
+### Anexando no envio
+
+Passe `releaseId` para anexar o envio diretamente a um lançamento:
+
+```bash
+curl -X POST "https://api.moddingcommunity.com/api/content/file?releaseId=42" \
+  -H "Authorization: Bearer $TMC_TOKEN" -F "file=@dist/mod.zip"
+```
+
+Um lançamento pertence a um item de conteúdo, então anexar a ele é uma **edição desse item**: precisa de acesso de escrita ao mod, asset ou servidor pai, não apenas ter criado o lançamento. O acesso é verificado *antes* de qualquer coisa chegar ao armazenamento.
+
+A alternativa — enviar primeiro e depois referenciar os ids — serve melhor quando está substituindo todo o conjunto de ficheiros de um lançamento:
+
+```bash
+curl -X PUT https://api.moddingcommunity.com/api/content/asset/10/releases \
+  -H "Authorization: Bearer $TMC_TOKEN" -H "Content-Type: application/json" \
+  -d '[{ "id": 5, "version": "1.0.1", "files": ["<file-id>"] }]'
+```
+
+## Espelhando lançamentos de um repositório
+
+Um autor publica `v1.2.0` no repositório com notas, e o separador Releases do item não diz nada até ele lembrar de escrever de novo. Uma **fonte de lançamentos** lê o primeiro e produz o segundo.
+
+Disponível em **mods** e **assets**. Um item tem no máximo uma fonte de lançamentos.
+
+### Quatro interruptores, e eles não têm o mesmo peso
+
+<Params>
+  <Param name="auto" default="false">
+    Importar lançamentos toda noite. Este é o benefício de **supporter**, e o papel é relido na conta que configurou a cada passada, em vez de carimbado quando a linha foi escrita — a fonte de um supporter expirado para de importar sozinha. A **busca manual** no editor está disponível para todos que podem editar o item.
+  </Param>
+  <Param name="prereleases" default="false">
+    Espelhar pré-lançamentos como lançamentos **ocultos** em vez de pulá-los, para que ativar isto depois não deixe silenciosamente um buraco no histórico de versões.
+  </Param>
+  <Param name="assets" default="false">
+    Também buscar os **ficheiros** que a CI da forja anexou a cada lançamento. Este é o interruptor que transforma um espelho de notas num pipeline de artefatos: seu próprio workflow compila o lançamento e nós armazenamos o que ele produziu em vez de compilar.
+  </Param>
+  <Param name="publish" default="false">
+    Depois que esses ficheiros chegarem, publicar o lançamento como **pacote assinado**. Só para assets — um pacote é endereçado como `<owner>/<repo>` e montado num jogo em execução, e um mod não tem id de conteúdo para resolver. Num mod fica inerte em vez de dar erro.
+  </Param>
+</Params>
+
+De propósito não há configuração de branch ou ref. Um lançamento é nomeado pela própria tag; "os lançamentos de um branch" não é uma pergunta que alguma forja responda, e um campo que parece restringir algo e não restringe é pior que campo nenhum.
+
+### Provando que o repositório é seu
+
+**Anexar** um repositório exige acesso de escrita no item e nada mais — igual a qualquer outro recurso que lê uma URL de repositório. Espelhar as *notas* de lançamento é o mesmo: já pode escrever um lançamento à mão, com notificação e tudo, então automatizar algo que já pode fazer não concede nada a ninguém.
+
+O que precisa de prova é o passo seguinte. Transferir os **artefatos** de lançamento de um repositório e publicá-los como pacote assinado coloca os ficheiros de alguém nos processos dos jogadores, em seu nome, assinados com a chave deste site. "Sei colar uma URL" não dá direito a isso.
+
+<Callout type="info" title="A prova é uma comparação de identidade, não uma caça a token">
+Diferente de [reivindicar um servidor](/learn/servers/listing), não há token para colocar. Vincule sua conta do GitHub no separador Ligações — o mesmo fluxo de login — e comparamos o id de utilizador permanente do GitHub com o dono do repositório. Para uma organização, verificamos os membros públicos.
+
+Não precisa fazer nada, não há janela de expiração, e sobrevive a uma renomeação, porque um id não é um nome.
+</Callout>
+
+Seis respostas, cada uma acionável:
+
+| | |
+| --- | --- |
+| `no-link` | Nenhuma conta do GitHub está vinculada ao seu perfil. |
+| `unsupported-host` | GitLab e Codeberg anexam e espelham notas sem problema — mas este site tem vínculo OAuth só com o GitHub, então não há com o que comparar para publicar. |
+| `not-yours` | O dono do repositório não é você. |
+| `org-private` | Sua participação naquela organização é privada. O GitHub responde "não é membro" e "não pode ver" do mesmo jeito, então informamos o caso em que pode agir: torne sua participação pública. |
+| `no-such-owner` | O dono não existe. |
+| `unreachable` | Não conseguimos perguntar. |
+
+<Callout type="warning" title="Não conseguir *perguntar* não é uma resposta negativa">
+Só `unreachable` é passageiro, e uma falha passageira deixa intacta uma prova existente. Uma noite ruim no GitHub desverificar todos os repositórios do site é uma falha pior do que uma noite sem importações.
+</Callout>
+
+A prova é pedida de novo quando fica **obsoleta** — uma semana por predefinição — e não a cada passada, porque custa uma requisição ao GitHub. A lista de hosts permitidos e o papel de supporter são leituras locais e são reverificados a cada ciclo.
+
+Um **colaborador externo** não pode ser verificado assim de forma alguma. Esse caso é listado em vez de escondido.
+
+### O que a passada noturna faz e não faz
+
+<Params>
+  <Param name="Uma fonte nunca lida importa todo o seu histórico em silêncio">
+    Apontar um projeto existente para o repositório dispararia de uma vez uma notificação para cada seguidor por cada tag histórica.
+  </Param>
+  <Param name="Depois disso, no máximo dez versões por item e por passagem">
+    Um lançamento se espalha — cada seguidor e assinante fica sabendo — então o ritmo é limitado mesmo quando um repositório publica uma rajada.
+  </Param>
+  <Param name="Uma versão que o item já tem nunca é alterada">
+    Quem escreveu. Lançamentos espelhados carregam a tag de origem, e é assim que uma passada posterior pode atualizar o próprio trabalho e deixar em paz um lançamento escrito à mão — e que pode editar as notas de um lançamento espelhado sem que a próxima passada reverta.
+  </Param>
+  <Param name="Uma falha nunca remove uma versão">
+    O item mantém o histórico que tem. O motivo da última falha aparece no painel da fonte e é apagado no sucesso.
+  </Param>
+  <Param name="Remover a fonte não elimina as suas versões">
+    Eles viram lançamentos comuns escritos à mão.
+  </Param>
+</Params>
+
+Um repositório cuja tag mais recente não mudou desde a última passada não custa nada, e é isso que mantém gratuito um trabalho noturno sobre um projeto concluído.
+
+<Related>
+- [Fontes](/learn/content/relations/sources) — onde o próprio link do repositório fica
+- [Ficheiros pela API](/learn/api/content/files)
+- [Publicando pacotes](/learn/api/app/publishing) — o que é um pacote assinado e suas regras de namespace
+</Related>

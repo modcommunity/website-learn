@@ -1,0 +1,122 @@
+---
+title: "把客户端迁移到 GSGameClient"
+description: "GSGameClient 是游戏客户端以一个子节点方式添加的平台层（加载遮罩、设置与 Escape 菜单、控制台、记分板、指针和输入拦截）；本页说明客户端如何迁移到它上面，以及即将推出的手机屏幕适配。"
+navTitle: GSGameClient
+order: 35
+badge: new
+keywords:
+  - "GSGameClient"
+  - "client"
+  - "loading cover"
+  - "settings menu"
+  - "input block"
+  - "phone"
+  - "touch"
+  - "screen fit"
+  - "migration"
+source:
+  - dev02:godot/gs-game/docs/client-migration.md
+  - dev02:godot/gs-game/docs/design.md
+  - dev02:godot/gs-game/addons/gs_game/runtime/gs_game_screen_fit.gd
+---
+
+[`gs-game`](/learn/godot/addons/gs-game) 一次性接好*服务器*。`GSGameClient` 对*客户端*做同样的事：加载遮罩、设置与 Escape 菜单、控制台、HUD 主题、按 Tab 的记分板、按 M 的地图列表、指针、输入拦截以及浏览器文件系统的落盘。过去每个游戏都在手写这些，还没来得及做加载遮罩的游戏就干脆没有。
+
+**它是子节点，不是基类**，所以客户端保留原有的根节点。游戏添加它，把自己拥有的部件交给它，调用 `setup()`，然后删除现在由平台完成的代码。
+
+<Callout type="info" title="开始一个新游戏">
+从 `game-template` 仓库起步，用 `ci` 中的解析脚本链接所需插件，按下面的步骤操作，然后运行游戏的 `./game.sh test`。迁移现有客户端也是同样的步骤。
+</Callout>
+
+## 步骤
+
+1. **在 `_ready` 里最先添加它**，在构建世界、HUD 或摄像机之前，让加载遮罩成为第一个绘制出来的东西。
+
+   ```gdscript
+   platform = GSGameClient.new()
+   platform.name = "Platform"
+   platform.spawned_fn = func() -> bool: return player != null
+   add_child(platform)
+   link = platform.link
+   offline = platform.offline
+   ```
+
+   `platform.link` 和 `platform.offline` 取代游戏自己查找客户端链接和判断离线的逻辑。任何额外的等待（地图下载、正在搭建的赛道）都挂到 `platform.gate` 上。2D 游戏关闭 `require_camera` 和 `capture_pointer`。
+
+2. **把部件交给它，然后调用 `setup()`**，在 HUD、聊天框以及设置要绑定的一切都存在之后。
+
+   ```gdscript
+   platform.settings = MySettings.new()   # your GSMenuSettings subclass; unset is the stock one
+   platform.hud = hud_root
+   platform.chat = chat
+   platform.board_snapshot_fn = board_snapshot
+   GSLog.result(CHANNEL, "the platform", platform.setup())
+   platform.input_blocked_changed.connect(_suspend_input)
+   ```
+
+3. **在 `setup()` 之后**，像以前一样把设置绑定到摄像机、音频、特效和视角，并设置记分板的列和排序。
+
+4. **在 `input_blocked_changed` 上暂停输入。** 为客户端的每个采样器用一个处理函数，取代旧的菜单状态和聊天输入处理函数。
+
+5. **重新导入项目。** `GSGameClient` 是一个新的 `class_name`，而每个项目都有自己的类缓存。
+
+## 游戏可以删掉什么
+
+加载门的构建、控制台构建及其跟随 HUD 的调用、菜单的忙碌标志、记分板数据供给与按住 Tab 的处理、地图列表的设置、所有手动设置鼠标模式的地方，以及只用来暂停输入的聊天钩子。保留下来的是游戏自己的东西：HUD、Tab 和 M 以外的按键、记分板的列、采样器和摄像机。
+
+## 游戏想按自己方式处理时的钩子
+
+每个钩子都是附加式的。不动它就保持默认行为。
+
+<Params>
+  <Param name="set_hud / set_chat">
+    在平台之后才构建 HUD 或聊天框的游戏，在它们存在时交给平台，而不是自己接菜单。
+  </Param>
+  <Param name="cover_scene / cover">
+    你自己的加载遮罩，在添加节点之前设置。不设置则使用自带的。
+  </Param>
+  <Param name="pointer_fn">
+    平台每次要收回指针时都会询问它。返回 false 让指针保持自由。
+  </Param>
+  <Param name="hold_pointer / release_pointer">
+    用于游戏自己绘制的模态窗口。按键名而非计数管理，所以两个模态窗口不会让计数下溢。
+  </Param>
+  <Param name="menu / adopt_menu">
+    自己做了菜单的游戏仍然能获得输入拦截、HUD 主题、Tab 和 M，而无需交出设置节点。
+  </Param>
+  <Param name="gate_only">
+    只接聊天键盘和输入拦截：没有设置、菜单、控制台、记分板或指针捕获。
+  </Param>
+  <Param name="escape_releases_pointer">
+    指针被捕获时，第一次按 Escape 释放它；再按一次打开菜单。
+  </Param>
+</Params>
+
+## 容易踩的坑
+
+- **遮罩在撤下之前会拦截输入。** 启动客户端的测试必须等遮罩消失后再操控或移动鼠标。
+- **只有当玩家可以被显示时 `spawned_fn` 才能返回 true。** 3D 游戏要把摄像机算进去；除非关闭了 `require_camera`，加载门还会等待当前摄像机。
+- **绝不要按路径查找加载门。** 用 `platform.gate`。
+- **`setup()` 只运行一次。** 第二次调用返回状态错误。
+- **绝不要用菜单或控制台的类名代替基类名。** 在旧客户端外壳中运行的下发游戏仍然必须能被解析。
+
+## 手机屏幕适配（即将推出）
+
+<Callout type="warning" title="尚未发布">
+这部分在 `gs-game` 的一个尚未合并的分支上。下面的名称在发布前仍可能变化。
+</Callout>
+
+在触摸屏上，默认的窗口拉伸会给游戏加黑边，屏幕按钮保持设计时的尺寸，在手机上可能比指尖还小。`GSGameScreenFit` 两个问题都解决：
+
+- 它把窗口切换为 **aspect expand**，因此没有左右黑边。
+- 它设定画布大小，使**短边等于 HUD 设计高度**，于是横屏手机上 HUD 部件无需缩放即可放下。
+- 它按显示器的真实 DPI **以毫米为单位设定触摸按钮大小**，并有真实像素下限。在网页和 headless 运行中 DPI 只是猜测值，所以只保证像素下限。
+- `fit_touch_buttons` 要求它把一组按钮保持在显示器的**安全区域**内，避开刘海和圆角，并在缩放系数或 DPI 变化时重新适配。
+
+当 `use_screen_fit` 开启且平台报告有触摸屏时，`GSGameClient` 会在根窗口挂一个。游戏可以在添加客户端之前给 `screen_fit` 赋值来调节，或用 `use_screen_fit = false` 关闭。窗口恢复时（客户端退出），原来的拉伸方式随之恢复。
+
+<Related>
+- [`gs-game`](/learn/godot/addons/gs-game)：同一次抽取的服务器端
+- [`gs-menu`](/learn/godot/addons/gs-menu) 和 [`gs-console`](/learn/godot/addons/gs-console)
+- [制作一款游戏](/learn/godot/build-a-game)
+</Related>

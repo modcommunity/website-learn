@@ -1,0 +1,164 @@
+---
+title: "Classificações de habilidade"
+description: "Declarar as filas de um jogo, registar partidas terminadas e ler classificações para um matchmaker — Glicko-2 com uma extensão para equipas, calculado pelo site."
+navTitle: "Classificações de habilidade"
+order: 45
+badge: new
+keywords:
+  - "rating"
+  - "elo"
+  - "glicko"
+  - "glicko-2"
+  - "mmr"
+  - "skill"
+  - "ranked"
+  - "matchmaking"
+  - "playlist"
+  - "queue"
+  - "gs-matchmaking"
+source:
+  - docs/api/integration-api.md
+  - src/app/api/integration/v1/rating
+  - src/types/rating/glicko2.ts
+  - src/types/integration/rating.ts
+---
+
+O **matchmaker** de um jogo — o `GSMatchmaker` do [gs-matchmaking](/learn/godot/addons/gs-matchmaking), a correr num servidor de lobby — decide quem joga contra quem. O site guarda as classificações em que ele se baseia.
+
+<Callout type="info" title="Não é o mesmo que o matchmaking de parties">
+O [matchmaking de parties](/learn/parties/matchmaking) do próprio site encontra para uma party um **servidor** onde jogar. As classificações decidem **quem joga contra quem**. Os dois não se consultam.
+</Callout>
+
+As três rotas seguem a forma das rotas de [estatísticas](/learn/api/integration/stats), com as mesmas duas regras:
+
+- **A propriedade vem da credencial**, nunca do payload. Uma credencial com âmbito em algo que não seja uma aplicação ou um dos seus servidores é recusada.
+- **`player` é o pseudónimo da credencial por âmbito** — [a chave do jogador](/learn/api/integration/avatars#a-chave-do-jogador) — nunca um id de utilizador do site.
+
+## O site classifica, comunica
+
+Um resultado indica quem jogou em cada lado, quanto da partida cada um acompanhou, quem saiu e o lugar de cada lado. **Não traz qualquer classificação.** O servidor calcula as novas e devolve-as.
+
+A regra é o **Glicko-2** tal como publicado (Glickman 2012, com a iteração de Illinois para a volatilidade), τ 0,5 salvo se uma playlist definir o seu, classificado por partida, mais a extensão para equipas abaixo.
+
+<Callout type="warning" title="A regra corre em dois sítios">
+No jogo, quando não há site, e aqui. Ambas são verificadas com os mesmos valores de referência — os testes `glicko2` do site e o `matchmaking_selftest.gd` do addon. Uma alteração à regra de um lado exige a mesma do outro, ou as classificações offline e online de um jogo divergem sem aviso.
+</Callout>
+
+<Details title="Os valores de referência">
+
+- 1500 ±200 (σ 0,06), vencendo 1400 ±30 e perdendo para 1550 ±100 e 1700 ±300, dá **1464,0507 ±151,5165, σ 0,059996** — o exemplo resolvido do próprio Glickman.
+- Um 2000 num lado com dois 1000, que perde para três 1500 como esperado, move-se cerca de **6** pontos. A extensão ingénua para equipas move cerca de 20.
+
+</Details>
+
+### Equipas
+
+Cada jogador é classificado contra cada um dos outros lados como **um único adversário** cuja classificação é a média desse lado, **deslocada pela diferença entre o jogador e a média do seu próprio lado**, com a média quadrática dos desvios desse lado.
+
+Assim, todos os jogadores de um lado têm a expectativa que as médias dos dois lados preveem — um jogador forte arrastado por colegas fracos não é punido por uma derrota que todos esperavam — enquanto a amplitude do movimento de cada um continua a depender do seu próprio desvio: um novato move-se muito, um veterano pouco.
+
+Um todos contra todos é feito de lados de um.
+
+### Participação e desistentes
+
+<Params>
+  <Param name="participation">
+    De 0 a 1 (predefinição 1), e pondera o resultado do jogador. Abaixo de **0,25** (o `minParticipation` predefinido de uma playlist) o jogador não é classificado e não soma qualquer jogo — entrar no último minuto não deve contar como partida jogada.
+  </Param>
+  <Param name="leaver">
+    Classificado com **peso total e o seu próprio lado em último lugar** — e só a linha do desistente é retirada dessa passagem. Sair não é grátis, e não arrasta consigo os colegas que ficaram.
+  </Param>
+  <Param name="Ausência">
+    O desvio de uma classificação alarga com a inatividade — por predefinição, um período de classificação por cada 14 dias sem jogar (`ratingPeriodDays` de uma playlist) — antes de ser usado. Quem regressa ao fim de um ano volta a ser incerto, e move-se como tal.
+  </Param>
+</Params>
+
+## Declarar as filas
+
+<Endpoint method="POST" path="/api/integration/v1/rating/define" auth="Integration" scope="RATING_WRITE">
+As filas que esta aplicação ou este servidor gere. Idempotente — envie a lista completa no arranque.
+</Endpoint>
+
+```json
+{
+  "playlists": [
+    { "id": "ranked5", "name": "Ranked 5v5", "game": "fatal-contact", "teams": 2, "teamSize": 5, "ranked": true, "placementGames": 10 }
+  ],
+  "ts": 1790000000,
+  "nonce": "…"
+}
+```
+
+```json
+{ "ok": true, "created": 1, "updated": 0 }
+```
+
+Até 25 por pedido e 50 por proprietário; ultrapassado o limite do proprietário, `refused[]` indica as não aceites. Por playlist, `id` é um identificador de no máximo 64 caracteres, `name` tem 1 a 120, `game` no máximo 64, `teams` é de 1 a 64 (predefinição 2), `teamSize` de 1 a 64 (predefinição 1), `ranked` é `true` por predefinição e `placementGames` 0 (no máximo 1000). Quatro campos de afinação opcionais, que mantêm o valor guardado quando omitidos: `tau` (acima de 0, até 3; 0,5), `ratingPeriodDays` (acima de 0, até 3650; 14), `minParticipation` (0 a 1; 0,25) e `leaverTakesLoss` (predefinição `true`). `define` e `submit` aceitam `POST` e `PUT`; a leitura é só `GET`. Uma credencial não ligada a uma aplicação nem a um dos seus servidores é `400`.
+
+Uma fila **sem classificação** é conhecida e nunca classificada: os seus resultados são aceites e não mudam nada. Isso permite a um matchmaker registar todas as partidas da mesma forma e deixar a decisão à playlist; a resposta é `ratings: {}`.
+
+## Registar uma partida
+
+<Endpoint method="POST" path="/api/integration/v1/rating/submit" auth="Integration" scope="RATING_WRITE">
+Uma partida terminada.
+</Endpoint>
+
+```json
+{
+  "playlist": "ranked5",
+  "matchId": "3f9c2a…",
+  "sides": [
+    [ { "player": "k7Qx…", "participation": 1.0, "leaver": false } ],
+    [ { "player": "Zp2m…", "participation": 0.6, "leaver": true } ]
+  ],
+  "placements": [1, 2],
+  "ts": 1790000000,
+  "nonce": "…"
+}
+```
+
+```json
+{ "ok": true, "ratings": { "k7Qx…": { "rating": 1662.3, "deviation": 290.3, "volatility": 0.06, "games": 1, "last_played": 1790000000 } } }
+```
+
+`ratings` contém todos os que a partida classificou — um jogador abaixo do mínimo de participação não aparece. As chaves são as de `GSMmRating.to_dict`, incluindo `last_played` em segundos Unix, pelo que o addon guarda a resposta tal como chega.
+
+`placements` tem uma entrada por lado; menor é melhor, e igual é empate. Pelo menos dois lados e no máximo 64, no máximo 64 jogadores por lado e 128 no total, e um jogador só pode aparecer uma vez. `matchId` tem no máximo 128 caracteres de letras, algarismos, ponto, sublinhado, dois pontos e hífen.
+
+<Callout type="warning" title="Idempotente por matchId">
+A mesma partida registada duas vezes é classificada **uma só vez**: a segunda resposta traz as classificações atuais dos jogadores, com `"duplicate": true`. Um matchmaker que não obteve resposta reenvia — e classificar uma partida duas vezes moveria toda a gente duas vezes sem que nada falhasse. Os ids de partida são memorizados durante 90 dias, por isso torne-os únicos por mais tempo do que isso.
+</Callout>
+
+| Recusa | Quando |
+| --- | --- |
+| `404` | A playlist nunca foi definida |
+| `400` | A partida não se adequa à playlist: mais lados do que os seus `teams`, ou um lado maior do que o seu `teamSize` (a mensagem indica qual), `placements` que não é um por lado, ou um `player` registado duas vezes |
+| `400` | Um `player` com a forma de um uid de **conta** gs-auth (`backbone:…`). O addon recusa-o antes de sair do servidor, pela mesma razão que o [gs-stats](/learn/godot/addons/gs-stats): um id de conta aqui permitiria a qualquer jogo correlacionar um jogador em toda a plataforma |
+
+## Ler classificações
+
+<Endpoint method="GET" path="/api/integration/v1/rating/players" auth="Integration" scope="RATING_READ">
+Classificações atuais dos jogadores prestes a entrar na fila. `playlist` e `players` são ambos obrigatórios; até 100 jogadores, separados por vírgulas. Uma playlist desconhecida é `404`.
+</Endpoint>
+
+```
+GET /api/integration/v1/rating/players?playlist=ranked5&players=k7Qx…,Zp2m…
+```
+
+```json
+{ "ok": true, "ratings": { "k7Qx…": { "rating": 1662.3, "deviation": 290.3, "volatility": 0.06, "games": 1, "last_played": 1790000000 } } }
+```
+
+Isto mantém atualizado o armazenamento do próprio matchmaker antes de formar uma partida.
+
+- **Como estão guardadas, sem envelhecimento.** `last_played` viaja com cada classificação, e o matchmaker envelhece na leitura, como faz com o seu próprio armazenamento — assim o alargamento é aplicado uma vez, num só sítio.
+- **Um jogador sem classificação na playlist não aparece**, o que um matchmaker lê como «novo».
+
+A leitura é um âmbito separado da escrita pela mesma razão [que em cada par](/learn/api/integration#scopes): um lobby que apenas coloca jogadores na fila não deve poder registar resultados.
+
+<Related>
+- [gs-matchmaking](/learn/godot/addons/gs-matchmaking)
+- [Estatísticas](/learn/api/integration/stats)
+- [Tabelas de classificação](/learn/api/integration/leaderboards)
+- [Matchmaking de parties](/learn/parties/matchmaking) — encontrar um servidor, não um adversário
+</Related>

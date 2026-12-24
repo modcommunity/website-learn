@@ -1,0 +1,110 @@
+---
+title: "gs-2d"
+description: "Uma camada 2D de movimento e mundo, determinística e guiada por comandos: três sensações de movimento, um hash espacial para milhares de entidades, campos de dispersão determinísticos e specs de replicação de Vector2."
+navTitle: "gs-2d"
+order: 310
+keywords:
+  - "2D"
+  - "top-down"
+  - "twin stick"
+  - "grow by eating"
+  - "blob"
+  - "mass"
+  - "spatial hash"
+  - "grid"
+  - "scatter"
+  - "arena"
+source:
+  - dev02:godot/gs-2d/README.md
+  - dev02:godot/gs-2d/CLAUDE.md
+  - dev02:godot/gs-2d/docs/design.md
+---
+
+A contraparte 2D do [`gs-player-controller`](/learn/godot/addons/gs-player-controller), com o mesmo contrato: **a simulação é uma função pura de um `GS2DCommand`.** Sem dispositivo, relógio, nó nem aleatoriedade. Um cliente que prevê um movimento, um servidor que o reexecuta e um replay de reconciliação chegam à mesma posição.
+
+Requer `gs-core`.
+
+```gdscript
+var arena := GS2DArena.new()
+arena.bounds = Rect2(Vector2(-2000, -2000), Vector2(4000, 4000))
+add_child(arena)
+
+var player := GS2DController.new()
+player.tunables = GS2DTunables.blob()
+add_child(player)
+player.attach(arena, session_id)
+
+player.simulate_tick(tick, 1.0 / 60.0)
+arena.sync_grid()
+
+for id in arena.overlapping(state.position, state.radius, my_id):
+    ...
+```
+
+<Callout type="info" title="O ponteiro é resolvido antes de ir para a rede">
+Uma posição no ecrã não significa nada num servidor sem janela nem câmera, então `GS2DSampler` a transforma em **uma direção e uma distância no mundo**. Essa única decisão torna previsível um jogo de crescer comendo, e enviar um *ponto* em vez de uma direção deixa as partes de um jogador dividido voltarem umas às outras e se fundirem, o que uma direção sozinha nunca faz.
+</Callout>
+
+## O que vem incluído
+
+| | |
+| --- | --- |
+| `GS2DCommand` | O que o jogador pediu. Higienizado contra tudo que um cliente hostil envie. |
+| `GS2DState` | Posição, velocidade, orientação, raio, massa. Fotografável e repetível. |
+| `GS2DTunables` | Como se move. `topdown()`, `thrust()` ou `blob()`. |
+| `GS2DMassRules` | Como a massa vira tamanho, velocidade e o direito de comer alguém. |
+| `GS2DAdminModifiers` | Noclip, congelar e um passo de velocidade, no estado para o cliente prever também. |
+| `GS2DMotor` | A simulação. Pura, determinística, sem nós. |
+| `GS2DBody` | Contra o que colide. `Flat` para uma arena limitada, `Physics` para o resto. |
+| `GS2DGrid` | Um hash espacial uniforme. Duas mil entidades, consultas locais. |
+| `GS2DScatter` | Campos de pellets traçados a partir de uma semente, repostos com orçamento por tick. |
+| `GS2DArena` | O mundo: limites, grade, retângulos de interesse, posições de nascimento. |
+| `GS2DController` | Conduz uma entidade. Local, comandada ou remota. |
+| `GS2DSampler` | De dispositivos a comandos. O único lugar onde a entrada é lida. |
+| `GS2DCameraRig` | Segue, dá zoom com o tamanho, fica dentro do mundo. |
+| `GS2DNetSync` | O que replicar, sem nomear um tipo do `gs-net`. |
+| `GS2DConfig` | Tudo, em camadas, com `apply_to_controller` / `apply_to_scatter`. |
+
+## As três relações em que um jogo de blobs se equilibra
+
+`GS2DMassRules` guarda as três num só lugar, porque precisam concordar: um blob cujo raio desenhado e raio de comer vêm de fórmulas diferentes sobrepõe visivelmente coisas que não pode comer.
+
+- **O raio cresce como massa^0,5.** A área é o raio ao quadrado, então o dobro da massa é √2 vezes mais largo, o que faz dois blobs pequenos iguais a um grande.
+- **A velocidade cai como massa^-0,44, com um piso.** Sem piso, o maior blob num servidor de longa duração fica quase parado, o que não é desafio, é um jogador que parou de jogar.
+- **Comer exige uma razão *e* uma sobreposição.** `can_eat` verifica ambas numa chamada, porque um jogo que as verifica separadas acaba verificando só uma, e a esquecida costuma ser a distância: comer a qualquer alcance.
+
+## Onde o jogo se conecta
+
+<Params>
+  <Param name="GS2DTunables">
+    Três predefinições e todos os números por trás. Aceleração, arrasto, taxa de giro, velocidade máxima e qual das três sensações o motor executa.
+  </Param>
+  <Param name="GS2DMassRules">
+    Crescimento, queda de velocidade, razão para comer, decaimento, regras de divisão e fusão. Ejetar massa é um botão do comando (`BUTTON_EJECT`); o que faz é do jogo. A predefinição de crescer comendo é `GS2DMassRules.cell_eating()`; o nome antigo ainda funciona como alias obsoleto.
+  </Param>
+  <Param name="Subclasse de GS2DBody">
+    `move`, `overlaps`, `describe`. **`GS2DBodyFlat` é o backend de produção**: uma arena é um retângulo, mais barato analiticamente que no servidor de física, e dá respostas idênticas bit a bit no cliente e no servidor, o que uma consulta física nunca dá. `GS2DBodyPhysics` existe para entidades não previstas e um jogador, e avisa isso.
+  </Param>
+  <Param name="GS2DSampler">
+    Ou monte manualmente um `GS2DCommand`, para um bot ou replay.
+  </Param>
+  <Param name="GS2DScatter.adopt()">
+    Um peer receptor deve **adotar** o índice recebido em vez de alocar um, ou duas máquinas traçam campos diferentes. `reseed()` aloca índices monotônicos, então os ids de um campo novo ficam *ao lado* dos do antigo e quem chama deve remover os velhos.
+  </Param>
+  <Param name="GS2DConfig">
+    `apply_to_controller` e `apply_to_scatter` colocam os campos documentados no lugar.
+  </Param>
+  <Param name="Sinais">
+    `simulated`, `collided`, `mass_changed`, `entity_registered`, `entity_forgotten`.
+  </Param>
+</Params>
+
+<Callout type="warning" title="Crescer é um movimento">
+Uma célula junto à parede que come um pellet fica mais larga e sua borda sai da arena, porque o motor só limita uma célula que se *move*. Medido em 2,8 unidades além da parede.
+</Callout>
+
+<Related>
+- [`gs-player-controller`](/learn/godot/addons/gs-player-controller)
+- [`gs-net`](/learn/godot/addons/gs-net)
+- [game-hungario](/learn/godot/games#game-hungario): para isto foi feito
+</Related>

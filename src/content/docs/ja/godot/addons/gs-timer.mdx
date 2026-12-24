@@ -1,0 +1,153 @@
+---
+title: gs-timer
+description: "バニーホップ、サーフ、KZ など、時間を競うもの向けのスピードランタイマー。マッパーがワールドに描くゾーン、トラック、ステージ、スタイル、練習用チェックポイント、リプレイ、記録を持ち、ティック単位で計測してサブティックの通過を扱います。"
+navTitle: gs-timer
+order: 360
+keywords:
+  - "timer"
+  - "speedrun"
+  - "surf"
+  - "bhop"
+  - "KZ"
+  - "zones"
+  - "records"
+  - "splits"
+  - "replay"
+  - "checkpoint"
+  - "practice"
+  - "tickrate"
+  - "sub-tick"
+source:
+  - dev02:godot/gs-timer/README.md
+  - dev02:godot/gs-timer/CLAUDE.md
+  - dev02:godot/gs-timer/docs/timing.md
+  - dev02:godot/gs-timer/docs/records.md
+---
+
+`gs-timer` は時間を競う走りを計測します。ワールドに描いたゾーン、トラック、ステージ、スタイル、練習用チェックポイント、リプレイ、記録があり、バニーホップ、サーフ、KZ など、時間を競うものなら何にでも使えます。
+
+`gs-core` が必要です。
+
+**タイムは、ティック数と 2 つのサブティック端数の和**であり、設計全体はここから導かれます。float の累積は誤差がたまります。ティックカウンターだけでは、すべての走りがサーバーのティックレートに量子化され、同じプレイが 64 Hz では 128 Hz より最大 15 ms 余分に評価されます。ミリ秒まで並べるリーダーボードでは、順位をティックレートが決めてしまいます。これをなくすまで 2 つのサーバーは記録テーブルを共有できず、共有された記録テーブルこそ、このジャンルの社会的な中心です。実測では、64 Hz と 128 Hz は 1 ms 未満で一致し、整数ティックを数える方式では 7.8 ms ずれました。
+
+```gdscript
+var manager := GSTimerManager.new()
+manager.authoritative = true          # on the server. A client leaves this false.
+manager.store = GSTimerStoreFile.at("user://records")
+add_child(manager)
+
+manager.set_styles(GSTimerStyle.defaults())
+manager.adopt_engine_tick_rate()      # whatever sv_tickrate says
+manager.load_zones("res://maps/surf_beginner.zones.json")
+manager.add_player(&"p1", "Christian")
+
+manager.record_accepted.connect(func(record, previous, rank):
+    print("%s — rank %d" % [record.formatted_time(), rank]))
+```
+
+そして移動ループから、**シミュレートされた**ティックごとに 1 回呼びます。
+
+```gdscript
+manager.tick_player(&"p1", state.position, state.velocity,
+                    state.is_grounded(), alive, state.yaw, state.pitch)
+```
+
+<Callout type="warning" title="`_process` から呼ばない">
+フレームごとにサンプリングするタイマーは、144 Hz のモニターと 60 Hz のモニターで
+数えるティック数が異なり、プレイヤーのタイムがハードウェアに左右されます。レートは
+`sv_tickrate` から `Engine.physics_ticks_per_second` を通じて取得し、ノードの
+エクスポートからは決して取りません。64 で進むサーバーで 1 秒に 128 数える
+タイマーは、本来の正確に 2 倍のタイムを出し、何もエラーになりません。
+</Callout>
+
+## `gs-core` 以外には何も依存しない
+
+意図的です。`GSTimerSample` が求めるのは位置、速度、接地フラグです。`GSFpsState` の名前を使うと、それがないプロジェクトではアドオンがパースできなくなります。そのおかげで、同じタイマー、記録、リプレイ形式が、3D のサーフマップ**と** 2D のレースコースの両方に使え、同じテーブルに入ります。
+
+## ゲームとの接続点
+
+<Params>
+  <Param name="GSTimerZone.Kind">
+    ワールド内でタイマーが反応する対象です。`START`、`END`、`STAGE`、
+    `CHECKPOINT`、`RESPAWN`、`STOP`、`SLAY`、`TELEPORT`、`SPAWN`、
+    `SPEED_LIMIT`、`GRAVITY`、`AIR_ACCELERATE`、`PUSH`、`NO_JUMP`、`AUTO_HOP`、
+    `EASY_BHOP`、`FREESTYLE`、`SLIDE`、そしてゲームが独自に考えたもの向けの
+    `payload` 辞書を持つ **`CUSTOM`** があります。
+
+    ゾーンは管理者間でファイルとして交換されるため、番号付けはこのジャンルの
+    既存ツールのゾーン種別と意図的に互換にしています。
+  </Param>
+  <Param name="GSTimerZonePainter">
+    ゲーム内からゾーンを描きます。こうしたマップは 20 年間この方法でゾーン分け
+    されてきました。片方の角まで歩いてコマンドを実行し、もう片方まで歩いて
+    もう一度実行します。両方の印は足元で取るため、マークした角の上に高さを
+    自動で足します。高さのないゾーンには何も入れないからです。
+  </Param>
+  <Param name="GSTimerZoneVolume2D / GSTimerZoneVolume3D">
+    またはエディターで描きます。`flatten_for_2d()` はボックスを Z 方向に無制限に
+    します。2D ゲームには必要です。位置が `(x, y, 0)` で、第 3 軸の厚みをゼロにして
+    作ったボックスには何も含まれないからです。
+  </Param>
+  <Param name="GSTimerStyle">
+    ランキングの重み、最小タイム、名前付きスタイルのルールです。同じ id の
+    [`GSFpsStyle`](/learn/godot/addons/gs-player-controller) と組み合わせると、
+    移動の変換がそれに追従します。
+  </Param>
+  <Param name="GSTimerStore のサブクラス">
+    `put`、`top`、`best_for`、`rank_of`、`count_on`、`remove`。ファイル版と
+    メモリ版が同梱されています。ボードあたり数千行を超えたら、データベースに
+    向けてください。
+  </Param>
+  <Param name="GSTimerRules">
+    `can_record` が何を、なぜ拒否するかです。それぞれの拒否は特定のエクスプロイト
+    への対策です。
+  </Param>
+  <Param name="GSTimerConfig">
+    サーバー設定と同様に階層化されます。`max_replay_seconds` も含まれます。上限の
+    ない記録装置は、走りの中で何時間も放置するプレイヤーそのものです。
+  </Param>
+  <Param name="GSTimerHud">
+    時計、自己ベストや記録とのスプリット差、速度計、ストレイフ統計です。
+    アートもテーマもありません。
+  </Param>
+  <Param name="GSTimerSplitsPanel">
+    ステージ制マップ向けの控えめなステージスプリットのサイドバーです。区間ごとに 1 行（最後は "Finish"）で、比較対象との差、累計タイムを示し、フッターに区間ベストの合計と短縮可能な時間を表示します。問い合わせ型ではなく供給型です。マップ、比較対象、記録が変わったら `set_reference` を、毎フレーム 1 回 `show_run` を呼びます。走行中に設定した参照は次の走りから適用されるため、走りは開始時の参照と比較されます。`GSTimerHud` と同じく、フルレクトの `Control` を与えてください。
+  </Param>
+  <Param name="シグナル">
+    `run_started`、`run_finished`、`run_stopped`、`stage_reached`、
+    `zone_entered`、`zone_exited`、`zones_changed`、`player_started`、
+    `player_finished`、`player_staged`、`player_stopped`、`stage_requested`、
+    `record_accepted`、`record_refused`、`effects_changed`、そして
+    **`effect_requested`** です。
+  </Param>
+</Params>
+
+<Callout type="warning" title="`effect_requested` は必ず接続する">
+タイマーはリスポーンに対して自分では**動いてはいけません**。「リスポーン」の意味は、
+一人称ゲーム、2D ゲーム、シーク中のリプレイでそれぞれ異なります。そのため
+`RESPAWN`、`SLAY`、`TELEPORT` のゾーンはシグナルを出し、ゲームが実行します。
+何も出していなかった頃は、サーフマップから落ちたプレイヤーは永遠に落ち続け、
+どのマップの落下領域もただの飾りでした。2 つのゲームで、どこにもエラーは出ません。
+「RESPAWN ゾーンに到達して何もしなかった」は、タイマー内のどの地点でも正しい
+動作と区別できないからです。
+</Callout>
+
+## リプレイと練習
+
+**リプレイ**は量子化と差分符号化により 1 フレーム 12 バイト未満になり、再生は*時刻指定*でサンプリングするため、どのモニターでも正しい速度で動きます。
+
+**練習モード**は `+cp` / `+tp` のチェックポイントで、このジャンルの定番の「汚れ」ルールがあります。保存は無料で、復元するとその走りは失われます。`GSTimerStyle.allow_checkpoints` が決めるのは、*練習した*走りを**ランキング登録**できるかであり、練習機能の有無ではありません。誰もマップを覚えられないランキングスタイルは、記録サーバーが望むものの正反対です。
+
+<Callout type="info" title="薄いゾーンは走りを失う典型的な原因">
+30 m/s でゴールラインを通過するプレイヤーは、1 ティックで 128 Hz なら 23 cm、
+64 Hz なら 47 cm 進みます。それより薄いゴール領域は、プレイヤーが中にいるティックで
+サンプリングされず、走りが終わりません。`min_thickness()` は目安で、ゾーンが
+「効かない」ときに最初に確認する項目です。
+</Callout>
+
+<Related>
+- [`gs-player-controller`](/learn/godot/addons/gs-player-controller): 移動の半分
+- [`gs-map`](/learn/godot/addons/gs-map): ゾーンの出どころ
+- [`gs-leaderboard`](/learn/godot/addons/gs-leaderboard): タイムの行き先
+- [game-airdrift](/learn/godot/games#game-airdrift)
+</Related>

@@ -1,0 +1,180 @@
+---
+title: 速率限制
+description: 各接口的额度、报告额度的响应头，以及计数器本身不可用时会发生什么。
+order: 30
+keywords:
+  - "throttle"
+  - "throttling"
+  - "429"
+  - "quota"
+  - "too many requests"
+  - "backoff"
+  - "retry-after"
+source:
+  - docs/api/public-content-api.md
+  - docs/api/integration-api.md
+---
+
+每个接口都会计量，所有请求（包括被拒绝的）都会被记录。
+
+## 已认证的内容密钥
+
+两个**滚动窗口**，两者都必须有余量，否则请求被拒绝：
+
+| 窗口 | 设置 | 默认值 |
+| --- | --- | --- |
+| 5 小时 | `api.rate.5h` | 300 次请求 |
+| 7 天 | `api.rate.week` | 2000 次请求 |
+
+两者都**按角色**设置：运营者为所有人设定一个基础值，再为额度更高的角色单独覆盖。它取代了
+原先每个窗口的一对环境变量（会员一个、赞助者一个），那种方式把档位固定为"是否赞助者"，
+无法给版主单独的数值。
+
+配额按**用户**计算，而不是按单个密钥，因此第二个密钥并不会带来第二份额度。
+
+两个窗口的实时用量显示在 **Dashboard → API keys** 下，旁边的审计日志记录每个请求的方法、
+路径、状态、地址以及它操作的条目。
+
+### 列表缓存与上限
+
+| 设置 | 默认值 | |
+| --- | --- | --- |
+| `api.list.limitDefault` | 500 | 未指定时的分页大小 |
+| `api.list.limitMax` | 1000 | 上限。按角色 |
+| `api.list.cacheSec` | 30s | 相同的列表响应从缓存返回的时长 |
+
+超过上限的 `limit` 会**被压到上限而不是拒绝**，因此请求一千条的调用方会得到一页数据，以及
+说明实际返回内容的 `pagination` 块。
+
+## 匿名读取
+
+按**来源地址**计算，分两个窗口，两者都必须有余量：
+
+| 设置 | 默认值 | 窗口 |
+| --- | --- | --- |
+| `api.anon.rateMin` | 30 | 每分钟 |
+| `api.anon.rateDay` | 2000 | 每天 |
+
+数值刻意设得很小。一个地址可能是一个家庭、一间办公室或一个运营商 NAT，因此慷慨的单 IP
+额度，对在每个地址后面都藏有一个节点的僵尸网络同样慷慨。
+
+**想要更多，答案是使用密钥**：它免费、可追溯、可吊销，而地址做不到。
+
+### 响应头
+
+匿名请求的每个响应都带有 `x-ratelimit-limit`、`x-ratelimit-remaining` 和
+`x-ratelimit-reset`（以及 `-day` 变体）和 `x-ratelimit-backend`。`429` 带有 `retry-after`。
+响应默认缓存 60 秒，并带有 `x-cache: HIT|MISS`。
+
+### 降级而非拒绝
+
+原则是：无法计数的匿名请求等于一个没有上限的公开端点。但"无法在缓存中计数"并不等于
+"无法计数"：
+
+<Params>
+  <Param name="没有可用的缓存">
+    配额在每个应用进程自身的内存中计数（`x-ratelimit-backend: memory`）。上限仍然有效，
+    精确性则不然：运行 *N* 个进程的部署最多允许 *N* 倍额度，日窗口在部署时重置。超出上限的
+    请求仍然不会产生任何数据库查询。
+  </Param>
+  <Param name="无法读取来源地址">
+    所有此类请求计入同一个共享桶，`429` 会说明这一点。这是代理配置错误，每分钟记录一次，
+    而不是每个请求记录一次。
+  </Param>
+</Params>
+
+<Callout type="info" title="更正：如果你是按旧行为对接的">
+以上两种情况过去都返回 `429 rate_limited`，并附带 *"Unauthenticated requests are
+temporarily unavailable"*。由于缓存是可选的，而其他所有使用方都把没有缓存当作缓存未命中，
+因此从未配置缓存的部署看起来完全正常，却一直在永久拒绝 100% 的匿名流量，而且使用的状态码
+让对接者去排查自己的调用频率。
+
+**现在的 `429` 只表示真正的 `429`。**
+</Callout>
+
+## 集成
+
+两项额度，都会强制执行，都可由运营者配置：
+
+| 额度 | 范围 | 设置 |
+| --- | --- | --- |
+| 按凭据 | 本集成 | `integration.rate.max` |
+| 按来源地址 | 从同一主机上报的所有集成 | `integration.rate.perIp` |
+
+每个凭据的数值由你在创建时选择（默认每分钟 600，按站点默认上限为 6,000，绝不超过 60,000），
+并会在**请求时压到运营者当前的上限**，因此降低上限会同样约束在更高上限下创建的凭据，
+而不会让它们沿用旧待遇。
+
+按地址的额度（默认每分钟 12,000，对同一主机上的所有集成合并计算）限制了泄露令牌的批量
+滥用：即使持有五十个凭据，也只能得到一个地址的额度。
+
+超过任一限制，在该分钟剩余时间内返回 `429`。请退避，不要立即重试。
+
+单个内容条目同时存在的集成数量也有上限（默认 10）。已吊销的不计入。
+
+集成收到的 `429` 与其他任何拒绝一样带有 `Unauthorized.` 响应体，没有重试提示，请等这一
+分钟过去。唯一带 `retryAfter` 的 `429` 是每日创建组队的额度，注册路由则用 `Retry-After`
+响应头回应它们的限制。
+
+### 行数额度单独计算
+
+上述限制约束的是你上报的**频率**，并不涉及每次上报留下多少数据。对于追加而非覆盖的端点，
+这才是关键：在请求额度之内的上报程序仍然可以每天写入数百万行。
+
+这些上限，以及它们全部**降级而非拒绝**这一点，记录在
+[上报服务器统计](/learn/servers/reporting#行数预算) 和
+[集成 API — 组队](/learn/api/integration/parties#行预算)。
+
+## App API
+
+速率限制按端点设置。设备登录流程中的两项是**持久**的，在数据库中计数而不只是缓存中计数，
+因为那是正门，缓存故障不能把它变成无限制的行数据工厂。
+
+| 端点 | 限制 |
+| --- | --- |
+| `POST /auth/device` | 每分钟 10 次 |
+| `POST /auth/token` | 每分钟 60 次。行为良好的客户端每分钟轮询约 12 次 |
+| `POST /auth/handoff` | 每分钟 20 次、同样持久，因为它会签发凭据 |
+| `POST /auth/refresh` | 每分钟 30 次、持久 |
+| `POST /auth/revoke` | 每分钟 20 次 |
+| `GET /version` | 每分钟 60 次 |
+| `POST /report` | 每小时 10 次、持久 |
+| `POST /reviews/write` | 每分钟 10 次、持久；`DELETE` 每 5 分钟 20 次；`PUT` 每分钟 60 次 |
+| `GET /me` | 每分钟 120 次 |
+| `PATCH /me` | 每分钟 30 次、持久 |
+| `GET /apps`, `GET /apps/{id}/build`, `GET /facets` | 每分钟 120 次 |
+| `GET /browse` | 每分钟 300 次 |
+| `GET /content/{kind}/{id}` | 每分钟 300 次 |
+| `GET /servers/lookup` | 每分钟 30 次 |
+| `GET /subscriptions`, `GET /installs` | 每分钟 120 次 |
+| `POST /subscriptions`, `POST /subscriptions/prefs` | 每分钟 60 次、持久 |
+| `POST /installs` | 每 5 分钟 20 次、持久；`PATCH` 每分钟 60 次；`DELETE` 每 5 分钟 30 次 |
+| `POST /installs/items` | 每分钟 120 次、持久；`PATCH` 每分钟 240 次；`DELETE` 每分钟 120 次 |
+| `GET /downloads` | 每分钟 120 次 |
+| `POST /downloads` | 每 5 分钟 600 次；`DELETE` 每 5 分钟 60 次 |
+| `GET /reviews` | 每分钟 120 次 |
+| `POST /play/launch` | 每 5 分钟 120 次 |
+| `GET /play/page`, `GET /play/playable` | 每 5 分钟 240 次 |
+| `POST /play/quick-match` | 每 5 分钟 60 次 |
+| `POST /play/scope-key` | 每分钟 30 次 |
+| `GET /avatar` | 每分钟 60 次；`PUT` 每分钟 20 次 |
+| `POST /packs` | 每分钟 60 次；`claim` 另有每分钟 10 次、持久 |
+| `POST /stats/submit` | 每分钟 30 次 |
+| `GET /stats/me`, `GET /stats/top`, `GET /stats/defs` | 每分钟 60 次 |
+| `GET /workshop`, `POST /workshop/scope` | 每分钟 60 次 （scope 路由为持久限制） |
+| `POST /presence` | 每分钟 60 次；`GET` 每分钟 120 次 |
+| 好友: `GET /friends`, `GET /friends/requests` | 每分钟 120 次 |
+| 好友：请求、回应、取消、移除 | 分别为每 5 分钟 20、60、20 和 30 次、持久 |
+| 组队 | 按路由、以 5 分钟计，列在[组队页面](/learn/api/app/social#队伍)上；`GET /party/mine` 为 600，`GET /party/invites` 为 240 |
+| `POST /releases`, `GET /update/…` | 无 |
+
+超过限制返回 `429`，附带 `rate_limited`、`retryAfter` 和 `Retry-After` 响应头。无法确定
+来源地址的请求会以 `429 unidentified` 拒绝。
+
+只要有令牌，限制就按令牌计算，这也是 `/apps` 虽然不需要却接受 bearer 的原因：否则一个地址
+后面的整个家庭会被当作同一个调用方计费。
+
+<Related>
+- [错误](/learn/api/errors)
+- [身份验证](/learn/api/authentication)
+</Related>

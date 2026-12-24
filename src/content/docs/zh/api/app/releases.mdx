@@ -1,0 +1,147 @@
+---
+title: "版本发布与更新"
+description: "桌面应用如何得知自身有更新版本，如何为所在机器解析可安装的构建，以及 CI 如何发布版本。"
+navTitle: "版本发布与更新"
+order: 50
+badge: updated
+keywords:
+  - "updater"
+  - "update"
+  - "tauri"
+  - "manifest"
+  - "signature"
+  - "native build"
+  - "install"
+  - "CI"
+  - "release"
+source:
+  - src/app/api/app/v1/version
+  - src/app/api/app/v1/update/[target]/[arch]/[current]
+  - src/app/api/app/v1/apps/[id]/build
+  - src/app/api/app/v1/releases
+  - src/types/app-api/contract.ts
+---
+
+四个端点，回答四个容易混淆的不同问题：
+
+| | 问题 |
+| --- | --- |
+| [`/version`](#有没有更新的应用) | 有没有更新的应用？——用于横幅。 |
+| [`/update/…`](#给我更新的应用) | 给我更新的应用。——用于更新器。 |
+| [`/apps/:id/build`](#这款游戏的构建在哪里) | *这款游戏*适用于本机的构建在哪里？ |
+| [`/releases`](#发布版本) | 这是一个新的应用版本。——供 CI 使用，不供客户端。 |
+
+## 有没有更新的应用？
+
+<Endpoint method="GET" path="/api/app/v1/version">
+现有的最新桌面应用。**无需身份验证**，因为刚安装的应用处于未登录状态是常态；限制为每分钟 60 次。
+</Endpoint>
+
+响应为 `{ "latest": "1.4.0", "download": "https://…" }`。在发布版本之前 `latest` 为 `null`；除非运营方的 URL 是 `https`，否则 `download` 为 `null`，因为它会交给操作系统的打开程序。只有版本字符串和下载页面，没有构件 URL、签名或校验和：这是*横幅*背后的端点，应用将自身版本与 `latest` 比较，以决定是否显示横幅。
+
+## 给我更新的应用
+
+<Endpoint method="GET" path="/api/app/v1/update/{target}/{arch}/{current}">
+更新器清单。**无需身份验证。**
+</Endpoint>
+
+应用自行更新，这正是让它做到这一点的路由。路径段是 `tauri-plugin-updater` 替换的占位符（`{{target}}`、`{{arch}}` 和 `{{current_version}}`），响应体是该插件解析的清单。
+
+<Callout type="info" title="当前构建会先询问下载存储桶">
+应用的发布构建在编译时内置一个更新端点，指向下载存储桶中经签名的 `latest.json`（测试版渠道为 `latest-beta.json`），CI 在其列出的所有构件之后最后写入它。本路由是未内置端点的构建的**后备方案**（无法访问其存储桶的构建，横幅会退回到 [`/version`](#有没有更新的应用)，而不是本路由），它返回相同的 Tauri 结构，因此两种来源都经过相同的签名检查后安装。读者看到的效果见[更新](/learn/app/updates)。
+</Callout>
+
+<Callout type="info" title="结构是 Tauri 的，不是我们的">
+在这里自创结构意味着要手写客户端部分，而客户端部分的缺陷是无声的：悄悄停止检查的更新器，看起来和没有内容可报告的更新器一模一样。
+</Callout>
+
+<Params>
+  <Param name="清单">
+    `{ version, notes, pub_date, platforms }`，其中 `platforms` 以目标为键（例如 `linux-x86_64`），包含构件的 `url` 和 `signature`。`target` 和 `arch` 来自插件的占位符，`current` 经过 URL 编码。未知目标、无法排序的版本，或没有适用于该机器的已启用构件，都返回与“已是最新”相同的 `204`。响应采用 Tauri 自身的结构，而非 `{ ok, data }` 封装。
+  </Param>
+  <Param name="204 表示已是最新">
+    不是返回带有你现有版本的 `200`。插件会把任何非 `204` 的响应当作需要处理的清单，因此向已是最新的客户端返回指向旧构建的清单，就会把领先的用户降级。
+  </Param>
+  <Param name="有意不做身份验证">
+    响应对所有人相同，版本发布后即公开，而刚安装应用的常态是*未登录*。限定该路由的不是令牌：它给出的任何内容没有签名都无法安装，而生成签名的密钥不在此数据库中。
+  </Param>
+  <Param name="同样有意不设速率限制">
+    本系列的其他路由都有限制。插件每次启动检查一次，若同一地址后的办公室触及上限，真实客户端会收到 `429`，并显示为“检查更新失败”，而受影响的人看不到任何补救办法。该路由只读取一条已建索引的记录和一个缓存的设置。
+  </Param>
+  <Param name="从不缓存">
+    `Cache-Control: no-store`。发布版本与提供版本之间的时间窗应为零，持有过期清单的边缘节点意味着版本无人收到，且无任何迹象可查。
+  </Param>
+</Params>
+
+## 这款游戏的构建在哪里？
+
+<Endpoint method="GET" path="/api/app/v1/apps/{id}/build?platform=LINUX_X64">
+为发起请求的机器解析出**一个**可安装构建。身份验证**可选**，限制为每分钟 120 次。
+</Endpoint>
+
+它是 [`/play/launch`](/learn/api/app/play#解析启动请求) 的安装部分，出于相同原因以相同方式构建。
+
+<Params>
+  <Param name="platform" type="enum" required>
+    取值为 `WINDOWS_X64`、`WINDOWS_ARM64`、`LINUX_X64`、`LINUX_ARM64`、`MACOS_UNIVERSAL`、`ANDROID_ARM64` 或 `IOS_ARM64` 之一，即发起请求的机器。刻意没有“全部”选项：之所以另设一个请求，就是为了让设备只收到一个供自己使用的下载地址。
+  </Param>
+  <Param name="`null` 是唯一的拒绝表示">
+    应用被隐藏、构建被禁用、该平台没有发布任何内容，或记录格式错误。这些都不会改变设备的下一步动作，而指明是哪一种会告诉调用方该探测哪一列。
+  </Param>
+  <Param name="所有决定都在服务器端作出">
+    应用发送一个 id 和自身平台。它从不发送 URL，也从不选择文件。
+  </Param>
+</Params>
+
+响应为 `data: null`，或 `{ appId, platform, version, url, sha256, sizeBytes, format, entry, args, minClientVersion, notes }`，其中 `format` 为 `ZIP`、`TAR_GZ` 或 `RAW`，`entry` 是要启动的文件。不是正整数的 id 同样返回 `null`，而不是错误。`platform` 缺失或无效时返回 `400 bad_request`。
+
+[`/apps`](/learn/api/app/play#应用目录) 的目录说明某个构建*存在*；本端点说明它在哪里。浏览应用列表的设备不应带走每款游戏在所有其他机器上的下载地址。
+
+<Callout type="info" title="`installable` 缩小目录范围">
+`/apps?installable=true` 只请求本应用确实能安装到磁盘上的游戏，这样启动器就不会画出之后又要撤回的安装按钮。
+</Callout>
+
+## 发布版本
+
+<Endpoint method="POST" path="/api/app/v1/releases" auth="Shared secret">
+发布一个桌面版本，一次包含所有平台。**由 CI 调用，而非客户端。**
+</Endpoint>
+
+过去这一步需要有人逐个平台运行脚本，然后记得提升版本。发布工作流在将构件上传到下载存储桶和 GitHub 之后，带上存储桶的 URL 调用它一次，返回之后站点自身的更新路由即可提供该版本。此步骤是可选的：站点从未得知的版本仍会到达每个读取存储桶清单的应用。
+
+<Params>
+  <Param name="version" type="string" required>
+    点分数字，可选带 `-pre` 或 `+build` 后缀。应用会**比较**该值，无法排序的版本永远不会提供给用户。
+  </Param>
+  <Param name="notes" type="string">
+    安装前在应用中显示。纯文本。
+  </Param>
+  <Param name="artifacts" type="array" required>
+    1 到 16 个，每个为 `{ target, url, signature }`。`target` 是 `DARWIN_X86_64`、`DARWIN_AARCH64`、`DARWIN_UNIVERSAL`、`LINUX_X86_64`、`LINUX_AARCH64`、`WINDOWS_X86_64` 或 `WINDOWS_AARCH64` 之一；URL 必须是不含凭据的 `https`；签名为更新器的签名（至少 64 个字符）。同一目标只能出现一次。
+  </Param>
+  <Param name="promote" type="boolean" default="false">
+    同时推进 `app.version.latest` 设置，它才真正把版本提供给任何人。`false` 会发布构件但使其不可达，适合想先行暂存的预发布版本。
+  </Param>
+</Params>
+
+密钥放在 `Authorization: Bearer` 请求头中。响应为 `{ "ok": true, "data": { "version", "published", "promoted" } }`，其中 `published` 列出写入的目标。请求体不是 JSON、校验失败、目标重复或 URL 不是 `https` 时返回 `400`，`code: "invalid"`。没有速率限制，共享密钥就是门槛。`notes` 限 20,000 个字符，`version` 限 64 个。
+
+### 为什么用共享密钥，以及为什么返回 404
+
+调用方是互联网上的 CI 任务。它不能是 `/api/internal/` 路由（nginx 在两个公共服务器块上都会拒绝此类路由，这对容器间钩子是正确的，但对从 GitHub 调用的钩子是致命的），也不能是成员会话，因为没有成员。
+
+<Callout type="warning" title="未设置即表示路由不存在">
+返回 `404` 而非 `401`，并且**默认关闭**。未配置的发布钩子只会多一次手动发布；开放的钩子则让任何人把每个已安装的应用指向自己选定的二进制文件。错误的令牌同样得到 `404`：未经身份验证的调用方不需要确认此路由是否存在。
+</Callout>
+
+与密钥的比较是恒定时间的。对密钥使用 `===` 会通过耗时泄露其长度和匹配前缀。
+
+### 所有构件同时切换
+
+所有构件和 `app.version.latest` 设置在**一个事务**中写入。逐平台发布再提升版本会留下一个时间窗：设置指向的版本对某些机器没有构件，这些用户会被告知有更新，然后得到 `404`。
+
+<Related>
+- [游玩与头像](/learn/api/app/play)：解析启动以及应用目录
+- [发布资源包](/learn/api/app/publishing)：*另一种*发布，发布游戏内容而非应用
+- [版本发布与文件](/learn/content/relations/releases)：条目自身的版本
+</Related>

@@ -1,0 +1,83 @@
+---
+title: "gs-sql"
+description: "Слой базы данных для Godot, в котором его нет: SQLite напрямую, PostgreSQL и MySQL через небольшой HTTP-шлюз, таблицы, описанные как данные, и версионируемые миграции. Ни одно другое дополнение от него не зависит."
+navTitle: "gs-sql"
+order: 472
+badge: new
+keywords:
+  - "sql"
+  - "sqlite"
+  - "postgresql"
+  - "postgres"
+  - "mysql"
+  - "database"
+  - "migration"
+  - "gateway"
+source:
+  - dev02:godot/gs-sql/README.md
+  - dev02:godot/gs-sql/CLAUDE.md
+---
+
+**Что это.** В Godot нет клиента баз данных: в движке нет классов для SQLite, PostgreSQL или MySQL. `gs-sql` — единственный слой, через который остальная коллекция получает такой клиент.
+
+**Когда использовать.** Сервер должен сохранять что-то между перезапусками (рекорды таймера, баны, таблицы лидеров, достижения, статистику) или нескольким серверам нужна общая база данных. Если хватает JSON-файла в `user://`, он вам не нужен.
+
+Требует только `gs-core`.
+
+## Минимальный пример
+
+```gdscript
+# One SQLite file on this server:
+var made := GSSql.from_config({"driver": "sqlite", "path": "user://game.db"}, self)
+
+# Or a shared MySQL or PostgreSQL database through the gateway:
+var made := GSSql.from_config({
+    "driver": "gateway", "dialect": "mysql",
+    "url": "http://10.0.0.5:8780", "token": "from your config file",
+}, self)
+
+var store := GSTimerStoreSql.new(made.value)   # any addon's SQL store takes the driver
+await store.open()                               # creates or migrates its tables
+timers.store = store
+```
+
+`from_config` возвращает `GSResult`, поэтому сначала проверьте `made.ok`. Храните токен в файле конфигурации: переменные окружения и аргументы командной строки может прочитать любой процесс на машине.
+
+## Составные части
+
+| Часть | Что это |
+| --- | --- |
+| `GSSqlDriverSqlite` | SQLite через GDExtension godot-sqlite. Один сервер, один файл. |
+| `GSSqlDriverGateway` | PostgreSQL, MySQL/MariaDB или SQLite через небольшой HTTP-шлюз, работающий рядом с базой данных. Несколько серверов, одна база. |
+| `tools/sql_gateway.py` | Эталонный шлюз, около двухсот строк на Python. |
+| `GSSqlDialect` | Все места, где базы данных различаются: типы столбцов, upsert, плейсхолдеры, зарезервированные слова. |
+| `GSSqlSchema` | Таблицы, описанные простыми данными и превращаемые в правильный SQL для каждой базы. |
+| `GSSqlMigrator` | Версионируемые изменения схемы, по одному счётчику на ассет, чтобы старая таблица получала столбцы, нужные более новой сборке. |
+
+## От него ничего не зависит
+
+У [gs-timer](/learn/godot/addons/gs-timer), [gs-moderation](/learn/godot/addons/gs-moderation), [gs-leaderboard](/learn/godot/addons/gs-leaderboard), [gs-achievements](/learn/godot/addons/gs-achievements) и [gs-stats](/learn/godot/addons/gs-stats) есть свои SQL-хранилища, и ни одно из них не называет ни одного класса этого дополнения. Они держат драйвер в нетипизированной переменной и вызывают у него пять методов (`query`, `execute`, `batch`, `upsert_sql`, `migrate`), поэтому загружаются и в проекте без `gs-sql`. SQL добавляют тогда, когда он нужен.
+
+## Почему PostgreSQL и MySQL идут через HTTP
+
+Чтобы говорить на любом из этих сетевых протоколов из GDScript, нужно реализовать рукопожатие аутентификации, двоичный формат и пул соединений, а недоделанная версия всего этого — проблема безопасности. К тому же схема со шлюзом безопаснее: пароль базы остаётся на машине шлюза, а не на каждом игровом сервере, и шлюз подключается под пользователем базы, которому доступны только таблицы игры. Он требует bearer-токен в каждом запросе, поэтому держите его на частном адресе или поставьте перед ним TLS.
+
+```bash
+pip install "psycopg[binary]" pymysql      # only the one you need
+echo "a long random token" > gateway.token
+python3 tools/sql_gateway.py --dialect mysql --dsn mysql://user:pass@127.0.0.1:3306/game --token-file gateway.token
+```
+
+<Callout type="warning" title="Два ограничения">
+Драйверу SQLite нужен GDExtension godot-sqlite, который это дополнение не поставляет: `tools/fetch_sqlite.sh <your project>` устанавливает зафиксированный релиз с проверкой контрольной суммы. Эталонный шлюз обрабатывает по одному запросу, чего хватает для нескольких серверов; он предназначен для копирования, а не для масштабирования.
+</Callout>
+
+## Тестирование
+
+`examples/sql_selftest.tscn` не требует базы данных (диалекты, плейсхолдеры, описания таблиц, upsert, миграции, конфигурация). `tools/test_live.sh` выполняет настоящие таблицы, upsert и транзакции на SQLite, а также на PostgreSQL и MySQL, если заданы `GS_SQL_PG_DSN` и `GS_SQL_MYSQL_DSN`.
+
+<Related>
+- [gs-timer](/learn/godot/addons/gs-timer) — рекорды в хранилище
+- [gs-moderation](/learn/godot/addons/gs-moderation) — баны в хранилище
+- [gs-log](/learn/godot/addons/gs-log) — приёмник логов, пишущий в SQL-таблицу
+</Related>

@@ -1,0 +1,246 @@
+---
+title: gs-moderation
+description: "Bans, Kicks, Chat-Gags, Sprach-Mutes und Verwarnungen als ein dauerhafter Datensatz mit austauschbarem Speicher — damit ein Mute ein erneutes Verbinden überlebt und eine Community mit mehreren Servern eine Liste teilt."
+navTitle: gs-moderation
+badge: updated
+order: 180
+keywords:
+  - "moderation"
+  - "ban"
+  - "kick"
+  - "mute"
+  - "gag"
+  - "warning"
+  - "punishment"
+  - "immunity"
+  - "SQL"
+  - "sqlite"
+  - "postgres"
+  - "teleport"
+source:
+  - dev02:godot/gs-moderation/README.md
+  - dev02:godot/gs-moderation/CLAUDE.md
+  - dev02:godot/gs-moderation/docs/mod-tools.md
+  - dev02:godot/gs-moderation/docs/records.md
+  - dev02:godot/gs-moderation/docs/storage.md
+---
+
+`gs-moderation` hält Bans, Kicks, Chat-Gags, Sprach-Mutes und Verwarnungen als
+einen dauerhaften Datensatz — gespeichert, ablaufend, mit Geltungsbereich und
+widerrufbar, gegen eine Person oder gegen eine Adresse.
+
+Benötigt `gs-core`. Es veröffentlicht `gs_mute_source` und `gs_ban_source`, die
+der Router von [`gs-voice`](/learn/godot/addons/gs-voice), der Router von
+[`gs-chat`](/learn/godot/addons/gs-chat) und die Zulassungsprüfung von
+[`gs-server`](/learn/godot/addons/gs-server) abfragen, ohne dass eines davon ein
+anderes importiert.
+
+## Warum es das neben einem Server gibt, der schon bannt
+
+[`gs-server`](/learn/godot/addons/gs-server) hat Bans, Kicks, Admin-Flags mit
+Immunität und ein Audit-Log. Was er nicht hat, ist ein **Mute, der eine Sitzung
+überdauert**: `GSClientSession.silence()` setzt ein Mute-Flag, ein Gag-Flag und
+einen Ablauf auf einem Sitzungsobjekt, und eine Sitzung wird zerstört, wenn ihr
+Spieler die Verbindung trennt. Also verbindet sich ein stummgeschalteter Spieler
+neu und kann wieder sprechen — das Erste, was jeder Stummgeschaltete probiert.
+Dass Bans bestehen bleiben und Mutes nicht, ist kein Design, sondern ein Zufall
+davon, wo der Zustand zufällig lag.
+
+## Das Modell
+
+Eine `GSPunishment` ist eine Art, ein Subjekt, ein Grund, ein Aussteller, ein
+Ausstellungszeitpunkt und ein Ablaufzeitpunkt. `BAN`, `KICK`, `VOICE_MUTE`, `GAG`
+und `WARN` sind derselbe Datensatz mit unterschiedlicher Art, weil ein Server zu
+jeder dieselben vier Fragen stellt.
+
+- **Das Subjekt ist ein undurchsichtiger dauerhafter Schlüssel, nie eine Peer-ID.** Eine Peer-ID wird
+  innerhalb von Minuten wiederverwendet und bedeutet nach einem Disconnect nichts.
+- **Der Ablauf wird beim Lesen beantwortet, nie per Timer abgeräumt.** Ein Server,
+  der über Nacht aus war, würde sonst mit den Mutes von gestern hochkommen.
+- **Ein Widerruf behält den Datensatz.** Die Historie ist der Sinn; sie macht die
+  nächste Entscheidung vertretbar.
+- **Ein Kick und eine Verwarnung sind nie „aktiv“.** Sie sind passiert; sie
+  passieren nicht weiter.
+- **Ein Subjekt ist eine Person oder eine Maschine**, und `GSPunishmentSubject`
+  entscheidet, wie jedes geschrieben wird: `uid:backbone:abc` und
+  `ip:203.0.113.9`, mit entferntem Port und jeder Verzierung. Undurchsichtig ist
+  richtig — aber „undurchsichtig“ und „wie auch immer jeder Aufrufer es schreiben
+  wollte“ sind nicht dasselbe. Ein Ban gegen `1.2.3.4` und eine Prüfung auf
+  `1.2.3.4:51234` sind zwei Strings, die sich nie treffen, und nichts wirft einen
+  Fehler.
+
+## Wie es durchgesetzt wird
+
+Nichts hier kann eine Verbindung ablehnen: Es gibt keine Sitzungsliste und kein
+Socket. Also veröffentlicht sich der Manager unter **`gs_ban_source`**, und
+`gs-server` fragt ihn bei jedem Beitritt:
+
+```gdscript
+check_admission(uid: String, address: String) -> GSResult
+```
+
+Dieselbe Form wie der Name `gs_mute_source`, den
+[`gs-voice`](/learn/godot/addons/gs-voice) bereits nachschlägt — ein
+Registry-Name, eine Methode, keines der Addons nennt das andere. **Ist nichts
+registriert, ist ein hier erfasster `BAN` eine Zeile in einer Datei, die niemanden
+aufhält**, und `describe_lines()` sagt das dort, wo ein Betreiber hinschaut.
+
+## Speicherung
+
+Die Tabelle ist einmal in `GSPunishmentSchema` definiert, und jedes Backend hält
+dieselben vierzehn Spalten.
+
+| Backend | Klasse | Status |
+| --- | --- | --- |
+| **JSON-Datei** | `GSPunishmentStoreFile` | Funktioniert sofort. Richtig für einen Server. |
+| **REST-API** | `GSPunishmentStoreRest` | Funktioniert sofort. Vier Endpunkte; behalte dein eigenes Ban-System. |
+| **SQLite** | `GSPunishmentStoreSql` + `GSSqlDriverSqlite` | Benötigt die GDExtension godot-sqlite. |
+| **PostgreSQL / MySQL** | `GSPunishmentStoreSql` + `GSSqlDriverGateway` | Benötigt das HTTP-Gateway von gs-sql (`GSSqlDriverGateway`) neben der Datenbank; kein PostgreSQL- oder MySQL-Wire-Client wird mitgeliefert. |
+
+**Sei dir bewusst, was Godot nicht hat.** Die Engine hat keine Klasse `SQLite`,
+`PostgreSQLClient` oder `MySQL`, und keines der Wire-Protokolle lässt sich aus
+GDScript sprechen, ohne einen Authentifizierungs-Handshake, ein Binärformat und
+einen Connection-Pool zu implementieren. Das ist ein Projekt, keine Datei, und
+ein halb fertiges ist ein Sicherheitsproblem statt eines fehlenden Features.
+
+Also tut die SQL-Hälfte alles, was hier getan werden *kann* — die DDL je Dialekt,
+gebundene Parameter, Zeilen-Mapping, Upserts, Indizes — und übergibt die
+Ausführung an einen [gs-sql](/learn/godot/addons/gs-sql)-Treiber, per Duck-Typing
+gehalten, sodass dieses Addon nicht davon abhängt. **Die Datenbank hinter HTTP zu
+stellen ist ohnehin, was die meisten Deployments tun sollten:** Ein Gameserver mit
+einem Postgres-Passwort ist ein Gameserver, dessen Kompromittierung eine
+Kompromittierung der Datenbank ist.
+
+Statements sind **immer parametrisiert**. Ein Ban-Grund wird von einem Moderator
+getippt und zitiert oft den Namen des Täters, ist also genau die Zeichenkette,
+die SQL nie per Verkettung erreichen darf.
+
+### Der REST-Vertrag
+
+```
+GET    {base}/punishments                  -> {"punishments": [ {...}, ... ]}
+GET    {base}/punishments?subject=uid:123  -> the same, filtered
+PUT    {base}/punishments/{id}             <- one record   -> {"ok": true}
+DELETE {base}/punishments/{id}                             -> {"ok": true}
+```
+
+Ein Datensatz ist das JSON, das `GSPunishment.to_dictionary()` erzeugt, also das,
+was der Datei-Store schreibt. Ein Format für jedes Backend, sodass der Wechsel
+zwischen ihnen eine Zeile ist.
+
+<Callout type="warning" title="Ein Lesefehler ist niemals eine leere Liste">
+Ein API-Ausfall, der als „niemand ist gebannt“ gelesen würde, ließe stillschweigend
+alle wieder rein. Jeder Fehlerpfad gibt einen Fehlschlag zurück, und der Manager
+behält, was er schon hatte.
+</Callout>
+
+## Mod-Werkzeuge
+
+`GSModTools` ist das, was ein Moderator mit einem vor ihm stehenden Spieler tut:
+`teleport`, `bring`, `goto`, `send` und **`return_player`**.
+
+`return_player` macht den Rest sicher benutzbar. Ohne Undo ist „bring“ etwas, bei
+dem ein Moderator mitten in der Runde zögert, und ein zögernder Moderator
+moderiert nicht. Jede Bewegung speichert zuerst eine Position, auch ein `goto`.
+
+Es weiß nichts über deine Welt: Positionen kommen aus `position_fn`, und Bewegungen
+laufen durch `teleport_fn`, beide von dir. Positionen sind `Variant`, sodass **2D
+ein erstklassiger Nutzer ist** statt etwas, um das man herumarbeiten muss.
+
+### Die Live-Werkzeuge: das Community-Admin-Set
+
+Noclip, God, Buddha, Freeze, Slay, Slap, Respawn, Leben, Tempo, Schwerkraft,
+Geben, Entwaffnen, Umbenennen, Brennen, Blenden und Beacon — als **Tabelle von
+Handlern, die das Spiel füllt**, einer pro Fähigkeit:
+
+```gdscript
+tools.handlers[GSModTools.ACTION_GOD] = func(id: StringName, args: Dictionary) -> GSResult:
+    world.player(id).health.invulnerable = args["on"]
+    return GSResult.success(args["on"])
+tools.unsupported_reasons[GSModTools.ACTION_NOCLIP] = "A 2D arena has no walls to pass through."
+```
+
+Warum eine Tabelle: Was „God“ bedeutet, ist Sache des Spiels, aber alles *darum
+herum* ist überall gleich, und genau das gehört dem Addon — die Immunitätsprüfung,
+der Audit-Datensatz dessen, was getan wurde, wer welchen Schalter an hat und wer
+ihn eingeschaltet hat, das Ausschalten von Noclip und Freeze bei einem Respawn,
+während God und Buddha erhalten bleiben (`persist_on_respawn`), das Vergessen von
+allem, wenn der Spieler geht, und eine zeitgesteuerte Freigabe (`release_after`),
+die prüft, ob es noch dieselbe Gewährung ist, bevor sie sie aufhebt. Eine
+Fähigkeit ohne Handler wird mit `CODE_UNSUPPORTED` und der Begründung des Spiels
+abgelehnt, und `describe_lines()` listet auf, was das Spiel unterstützt und was es
+ablehnt.
+
+`GSModToolCommands.install(host, tools, server)` legt alles auf eine
+gs-server-Konsole — `noclip`, `god`, `buddha`, `freeze`, `unfreeze`, `slay`,
+`slap`, `respawn`, `rename`, `burn`, `blind`, `beacon`, `hp`, `speed`, `gravity`,
+`give`, `strip`, `bring`, `goto`, `send`, `return` und `modtools` — im Chat als
+`!noclip` tippbar, mit Spielervervollständigung. Ziele werden durch das eigene
+`resolve_target` des Servers aufgelöst, plus `@me`, `@all`, `@others` sowie
+`@alive`, `@dead` und `@team:<name>`, wo das Spiel sagt, wer lebt und auf welcher
+Seite ist. `freeze` und `blind` nehmen eine Sekundenzahl — eine Blendung ist ein
+Zauber, kein Zustand, und ohne Dauer hält sie, „bis jemand daran denkt, sie
+aufzuheben“. Die Berechtigungs-Flags sind die Standardflags von gs-server `slay`
+(mit einer Person umgehen), `cheats` (das Spiel verändern) und `teleport` (Leute
+bewegen); `permissions` überschreibt jedes davon. Es ist per Duck-Typing gelöst,
+also hängt dieses Addon weiterhin nicht von gs-server ab — die Services-Schicht
+von [gs-game](/learn/godot/addons/gs-game) baut und bindet es für dich.
+
+**Datensätze der Live-Werkzeuge erreichen den Store, gegen eine Person.** Jede
+Aktion wird über den Manager abgelegt, wobei ihre Evidence *vor* dem
+Store-Schreibvorgang gesetzt wird — danach gesetzt, sah ein SQL- oder REST-Store
+nie, was getan wurde — und gegen die eigene Peer-Zuordnung des Managers statt
+gegen eine Sitzungs-ID, die bei jedem Start neu beginnt, sodass „ein Admin hat
+mich eingefroren“ auch nächste Woche eine Antwort hat.
+
+<Callout type="warning" title="Du selbst bist kein Schlupfloch">
+Auf sich selbst zu wirken überspringt die Immunitätsprüfung, wodurch `respawn`,
+`slap`, `send` und `return` auf sich selbst ein kostenloser Vorteil waren. Bei
+jemand anderem sind sie Moderation; bei dir selbst brauchen sie `cheats`. Zahlen
+sind aus demselben Grund begrenzt: Eine unendliche Dauer war ein Timer, der nie
+feuerte, und ein ausreichend großer Slap ging an God vorbei.
+</Callout>
+
+## Wo ein Spiel andockt
+
+| Zu ändern | Wo |
+| --- | --- |
+| Wo Strafen liegen | Unterklasse von `GSPunishmentStore` |
+| Welche Datenbank | Unterklasse von `GSSqlDriver` oder `GSPunishmentStoreRest` |
+| Wo ein Spieler ist und wie man ihn bewegt | `GSModTools.position_fn` / `teleport_fn` |
+| Was Noclip, God, Slay und der Rest in deinem Spiel bedeuten | `GSModTools.handlers`, ein Callable pro Fähigkeit; `unsupported_reasons` für die abgelehnten |
+| Wie die Befehle heißen und welches Flag jeder braucht | `GSModToolCommands.names` / `prefix` / `permissions` / `skip` |
+| Wer als lebend zählt und wer in welchem Team ist | `GSModToolCommands.alive_fn` / `team_fn` |
+| Wie ein Peer einer Person zugeordnet wird | `GSModerationManager.key_for_peer` |
+| Welche Server eine Strafe abdeckt | `GSModerationManager.server_scope` |
+| Ob gs-server diese Bans durchsetzt | `GSModerationManager.register_ban_source` |
+| Die längste erlaubte Strafe | `GSModerationManager.max_duration_sec` |
+| Ob Gleichrangige gegen Gleichrangige handeln dürfen | `GSModerationManager.equal_immunity_may_act` |
+
+Signale: `punished`, `revoked`, `expired` am Manager; `acted`, `refused`, `toggled` an `GSModTools`.
+
+<Callout type="warning" title="Null Immunität heißt „keine Immunität zu respektieren“, nicht „der höchste Rang“">
+Ein Widerrufspfad, der bedingungslos strikt höhere Immunität verlangte, bedeutete,
+dass 0 nicht gegen 0 handeln konnte — also jedes gewöhnliche `unmute` auf einem
+Server, der gar keine Immunität konfiguriert hat.
+</Callout>
+
+<Callout type="info" title="Ein Server ohne Scope muss seine Strafen trotzdem sehen">
+Der unkonfigurierte Fall ist der einzige, den eine Community mit einem Server hat,
+und er war derjenige, der stillschweigend nichts durchsetzte.
+</Callout>
+
+## Was hier bewusst fehlt
+
+Konsolenbefehle für Strafen (`mute`, `gag` und `ban` gehören zur Konsole von
+`gs-server`, die bereits Berechtigungsprüfung und Audit-Trail hat; nur die
+Live-Werkzeuge bringen eigene Befehle mit), eine zweite Banliste neben
+`GSBanManager`, ein Verbindungslimit pro Adresse (das ist Zulassung), das Kicken
+von irgendwem (hier gibt es kein Socket) und ein Einspruchs-Workflow — `evidence`
+enthält eine Ticketnummer, und der Workflow ist eine Website.
+
+<Related>
+- [`gs-server`](/learn/godot/addons/gs-server)
+- [`gs-voice`](/learn/godot/addons/gs-voice)
+- [Community-Moderation auf der Website](/learn/community/moderation)
+</Related>

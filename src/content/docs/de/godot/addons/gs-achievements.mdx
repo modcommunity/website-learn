@@ -1,0 +1,85 @@
+---
+title: "gs-achievements"
+description: "Was ein Spieler erreicht hat, als Regeln über seine Zahlen: Zähler, Bestwerte, Stufen, versteckte und geheime Einträge, ein Katalog, den ein Server beim Start validiert, ein austauschbarer Speicher und ein gebündelter Backbone-Reporter."
+navTitle: "gs-achievements"
+order: 410
+badge: new
+keywords:
+  - "achievements"
+  - "unlocks"
+  - "progress"
+  - "tiers"
+  - "hidden"
+  - "secret"
+  - "stats"
+source:
+  - dev02:godot/gs-achievements/README.md
+---
+
+`gs-achievements` beschreibt ein Achievement als Daten (Regeln über Zahlen pro Spieler) statt als Code in dem, was es vergibt. Eine Bedingung im vergebenden Code kann niemand auflisten, ihren Fortschritt zeigen oder gegen einen Spielstand prüfen.
+
+Benötigt `gs-core`. [gs-stats](/learn/godot/addons/gs-stats) ist die natürliche Quelle der Zahlen, [gs-auth](/learn/godot/addons/gs-auth) liefert den Backbone-Client; keines wird im Quelltext genannt.
+
+## Verwendung
+
+```gdscript
+var catalogue := GSAchievementCatalogue.of([
+    GSAchievement.counter(&"k10",  "First Blood", &"kills", 10),
+    GSAchievement.counter(&"k100", "Centurion",   &"kills", 100),
+    GSAchievement.make(&"flawless", "Flawless", [
+        GSAchievementRule.make(&"round_wins", 1),
+        GSAchievementRule.make(&"deaths", 0, GSAchievementRule.Op.AT_MOST),
+    ]),
+])
+
+var tracker := GSAchievementTracker.new()
+tracker.catalogue = catalogue
+tracker.store = GSAchievementStoreFile.new("user://achievements")
+tracker.unlocked.connect(func(player: String, a: GSAchievement) -> void:
+    hud.toast("%s unlocked" % a.display_name))
+add_child(tracker)
+
+await tracker.begin(player_key)         # loads their lifetime numbers
+tracker.record(player_key, &"kills", 1)
+await tracker.end(player_key)           # saves
+```
+
+`record()` führt je nach der von der Regel deklarierten Art zusammen: Ein Zähler addiert, ein Bestwert behält den besseren. Ein Aufruf bedient jede Statistik, und ein Spiel kann es nicht verkehrt herum machen.
+
+Die Katalogprüfung lädt weder Mesh, Icon noch Szene, sodass ein dedizierter Server entscheiden und melden kann, was jemand erreicht hat, nach derselben Regel wie [gs-loadout](/learn/godot/addons/gs-loadout).
+
+## Mit gs-stats
+
+```gdscript
+var link := GSAchievementStatsLink.new()
+link.tracker = tracker
+link.stats = stats_tracker
+add_child(link)
+```
+
+<Callout type="warning" title="Sitzungssummen sind keine Lebenszeit-Deltas">
+Das Signal `recorded` von gs-stats trägt die **Sitzungs**summe eines Spielers, ein Achievement betrifft aber die Lebenszeit. Das Signal direkt an `record()` zu verdrahten, addiert bei jedem Kill die laufende Sitzungssumme: drei nach dem zweiten, sechs nach dem dritten, zehn nach dem vierten.
+
+Die Verknüpfung hält eine Ausgangsbasis, meldet die Differenz und behandelt eine sinkende Summe als neue Sitzung statt als negatives Delta.
+</Callout>
+
+## Anzeigen
+
+```gdscript
+for row in tracker.listing(player_key):
+    print(row["name"], row.get("progress", row.get("unlocked")))
+```
+
+Versteckte Einträge fehlen, bis sie erreicht sind, geheime kommen ohne Beschreibung. Gefiltert wird hier statt in einer UI, denn eine von der zeichnenden Oberfläche zurückgehaltene Beschreibung wurde trotzdem an den Client gesendet.
+
+## Meldung an den Backbone
+
+Setze `report_to_backbone`, und der Tracker betreibt seinen eigenen `GSAchievementReporter`: Alle `report_interval` Sekunden (standardmäßig zehn) deklariert er den Katalog einmal (bei nicht erreichbarem Backbone mit verdoppelnder Verzögerung erneut, nach Ablehnung verworfen) und sendet die wartenden Freischaltungen in einem Batch, sodass ein Rundenende mit zwölf Vergaben eine Anfrage ist. `report_app` ist die mit der Deklaration gesendete App-ID, `await tracker.report()` sendet auf Anforderung. Ein Host, der sich gleich beendet, ruft stattdessen `await tracker.drain()` auf: Das speichert jeden geänderten Spieler und sendet alles Wartende, wobei ein bereits laufender Versand abgewartet wird, wo `report()` sofort zurückkehren würde. Ein Batch, der aus einem vorübergehenden Grund fehlschlägt, kommt wieder an den Anfang der Warteschlange. Der Tracker besitzt den Timer, weil er der eine Node ist, den ein Host ohnehin platziert; davor hat nichts in der Familie die Warteschlange je geleert, und jede Freischaltung lag dort, bis das Limit sie verwarf.
+
+Die Site stellt die drei Routen des Reporters (`define`, `unlock` und `player`) in der gesendeten Form bereit. Nennt eine 200 `refused`-Freischaltungen (Achievements ohne Definition auf der Site), protokolliert der Reporter sie als ERROR: Sie sind verloren, und bisher sagte das niemand.
+
+<Related>
+- [gs-stats](/learn/godot/addons/gs-stats) — die natürliche Quelle der Zahlen
+- [gs-leaderboard](/learn/godot/addons/gs-leaderboard) — das andere, was der Backbone speichert
+- [Integration API](/learn/api/integration) — die Backbone-Seite des Reporters
+</Related>

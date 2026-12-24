@@ -1,0 +1,125 @@
+---
+title: "gs-npc-ai"
+description: "Как NPC принимает решения — дерево поведения, основа которого принуждает к правилу, нарушаемому в деревьях, написанных вручную, конечный автомат, забывающая доска, управление толпой и таблица характеристик вместо настройки сложности."
+navTitle: "gs-npc-ai"
+order: 330
+badge: new
+keywords:
+  - "npc"
+  - "ai"
+  - "behaviour tree"
+  - "behavior tree"
+  - "state machine"
+  - "blackboard"
+  - "steering"
+  - "difficulty"
+  - "aim"
+source:
+  - dev02:godot/gs-npc-ai/README.md
+---
+
+`gs-npc-ai` — половина [gs-npc](/learn/godot/addons/gs-npc), отвечающая за решения: дерево поведения с настоящей памятью выполняющегося состояния, конечный автомат для многих случаев, где дерево избыточно, забывающая доска на каждого NPC и управление, нужное толпе в дверном проёме.
+
+Требует `gs-core` и `gs-npc`. Лишь один его файл называет gs-npc.
+
+## Использование
+
+Мозг строит автомат, дерево или и то и другое:
+
+```gdscript
+extends "res://addons/gs_npc_ai/runtime/gs_npc_ai_brain.gd"
+
+func _build() -> void:
+    initial_state = &"idle"
+
+    tree = GSNpcAiSelector.new(&"root", [
+        GSNpcAiSequence.reactive_with(&"chase", [
+            GSNpcAiLeaf.Condition.new(&"has a target", func(_c): return npc.has_target()),
+            GSNpcAiLeaf.Action.new(&"walk at it", _chase),
+        ]),
+        GSNpcAiLeaf.Action.new(&"wander", _wander),
+    ])
+```
+
+<Details title="Пример: конечный автомат и действие">
+
+```gdscript
+    machine = GSNpcAiMachine.new()
+    machine.add(GSNpcAiState.make(&"idle")
+        .when(func(_c): return npc.has_target(), &"chasing"))
+    machine.add(GSNpcAiState.make(&"chasing")
+        .when(func(_c): return not npc.has_target(), &"searching"))
+    machine.add(GSNpcAiState.make(&"searching")
+        .when(func(_c): return npc.has_target(), &"chasing")
+        .after(3.0, &"idle"))
+```
+
+```gdscript
+func _chase(ctx: GSNpcAiContext) -> int:
+    ctx.put(&"last_seen", target_position(), 6.0)      # remembered for six seconds
+    steer_with_spacing(target_position(), 4.0, ctx.delta)
+    return GSNpcAiNode.Status.RUNNING
+```
+
+</Details>
+
+## Два правила о деревьях
+
+<Callout type="warning" title="Узел, вернувший RUNNING, возобновляется, а не перезапускается">
+Ошибитесь — и ничто не сообщит об этом: NPC открывает одну и ту же дверь шестьдесят раз в секунду или атака не заканчивается, потому что замах всё время начинается заново. Всё выглядит живым, но ничего не завершается.
+
+`tick()` здесь нельзя переопределить, а индекс возобновления принадлежит композитам, так что ни один узел не может его забыть.
+</Callout>
+
+<Callout type="warning" title="Проверке перед незавершающимся действием нужна реактивная последовательность">
+Иначе проверку спросят ровно один раз. `GSNpcAiSequence.reactive_with()` — это она; обычная последовательность — для шагов по порядку.
+</Callout>
+
+## Аннотации карты
+
+Бот на импортированной карте доходит до края балкона и останавливается, потому что в воздухе между балконом и полом у сетки нет полигона. `GSNpcAiNavAnnotator` (API 2) измеряет то, что есть на загруженной карте, — запечённую `NavigationMesh` и физическое пространство — и не требует ручной разметки. Он находит связи, которых нет в сетке (спрыгивание, прыжок вверх, прыжок через разрыв), укрытия и прикрытия у стен и узкие места, где скапливаются маршруты. Остаются только полы, доступные телу (проверки по затравке, крыше и твёрдости).
+
+```gdscript
+var job := GSNpcAiNavAnnotator.new(nav.mesh, map.get_world_3d())
+var cached := GSNpcAiNavAnnotations.load_file("user://nav/%s.json" % job.cache_key(), job.cache_key())
+if cached.ok:
+    annotations = cached.value
+else:
+    scheduler.submit(job)
+    var res: GSResult = await job.finished
+    if res.ok:
+        annotations = res.value
+        annotations.save("user://nav/%s.json" % annotations.key)
+```
+
+Это `GSJob`, выполняемая порциями: физический запрос можно делать только в главном потоке, а в браузере он единственный. Каждый шаг также заканчивается через `slice_ms` (по умолчанию 4); без этого один шаг занимал 40–80 мс на большой карте, а старая фиксированная порция обходилась на плотной карте в десять раз дороже, чем на разреженной. Она детерминирована, поэтому ключ кэша (SHA-256 от сетки, коллайдеров, настроек и `random_seed`) гарантирует, что файл из кэша и новый прогон совпадают. `GSNpcAiNavAnnotations` отвечает на `hiding_spots()`, `cover_from(threat, near)` и `links_of(kind)`; `GSNpcAiNavDebug` это рисует. Назначьте `los_fn` для игры, где стекло или листва закрывают обзор, но не лучи, переопределите `_keep_link` и `_hide_score` или объявите через `declare()` связи, не видимые по геометрии (лестницы, телепорты). Те же настройки доступны как cvar `npc_nav_jump_up`, `npc_nav_drop`, `npc_nav_gap` и `npc_nav_spot_spacing`.
+
+## Отряды спрашивают раз за тик
+
+Раньше `surround` заставлял каждого ожидающего обходить всех участников и копировать каждый список держателей, что при восьмидесяти зомби квадратично. Теперь отряд хранит ответ на каждое показание часов (`GSNpcAiSquad.memo` / `remember`): первый ожидающий вычисляет ожидающую группу, их позиции и направление взгляда цели, остальные переиспользуют; `holder_ids()` перечисляет держателей. Мозг, который `stuck_seconds` (1,5) не продвигается при движении с интервалом, просит у `GSNpcPath.go_rough` из gs-npc несглаженные углы и терпимо относится к более старому gs-npc.
+
+## Характер, а не сложность
+
+Дерево решает, что делает NPC. Оно не делает двух из них разными людьми — одно дерево, один NPC: они замечают в один и тот же миг и стреляют с одинаковой точностью.
+
+```gdscript
+brain.character = GSNpcAiCharacter.hard().with_seed(npc.seed)
+
+# In the "shoot at it" branch:
+if not ctx.has_reacted(npc.engaged_at):
+    return GSNpcAiNode.Status.RUNNING       # seen it, not acted on it yet
+
+var at := ctx.character.aim_point(muzzle, target.position, target.velocity, 900.0, shot)
+```
+
+`GSNpcAiCharacter` задаёт, среди прочего, время реакции, точность прицеливания, навык прицеливания, скорость поворота взгляда, агрессию, самосохранение, мстительность и склонность кемперить, с четырьмя пресетами: `easy()`, `normal()`, `hard()` и `nightmare()`. Характер и есть сложность, отдельно для каждого NPC, так что игра может их смешивать.
+
+Оператор сервера получает сверху поправку, а не настройку сложности, заменяющую эти числа: `GSNpcAiSkill` (cvar `npc_skill`, от -1 до 1 или имя пресета, 0 — как задано) сдвигает каждый характер на долю к `easy()` или `nightmare()`, так что громила на сложном сервере всё равно замечает медленнее, чем преследователь на том же сервере.
+
+Всё случайное в нём — это хэш от затравки характера и переданного вами числа, поэтому один и тот же выстрел всегда промахивается одинаково, а повтор совпадает с сервером, его записавшим. **Дайте каждому NPC свою затравку**, иначе двадцать из них дадут один залп. Используйте `npc.seed`, номер спавнера на каждый спавн (нужен [gs-npc](/learn/godot/addons/gs-npc) API 2), а не id объекта: id объекта сдвигается, если раньше выделено что-то другое, и выбор каждого NPC менялся из-за посторонних правок. Собственные броски мозга (период стрейфа в `hold_range`, выбор патруля) тоже берутся из неё.
+
+<Related>
+- [gs-npc](/learn/godot/addons/gs-npc) — для кого принимаются решения
+- [gs-npc-ai-director](/learn/godot/addons/gs-npc-ai-director) — сколько и где
+- [gs-core](/learn/godot/addons/gs-core#воспроизводимая-случайность) — потоки с затравкой в целом
+</Related>

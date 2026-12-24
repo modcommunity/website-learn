@@ -1,0 +1,104 @@
+---
+title: "実績"
+description: "ゲーム独自の実績カタログの宣言、プレイヤーの解除の登録、1 人分の読み取り、そしてそれらがサイトアカウントやサイトポイントに一切触れない理由。"
+order: 47
+keywords:
+  - "unlock"
+  - "trophy"
+  - "badge"
+  - "catalogue"
+  - "rules"
+  - "gs-achievements"
+source:
+  - src/app/api/integration/v1/achievements
+  - src/types/integration/achievements.ts
+  - src/lib/integration/achievements.ts
+---
+
+ゲーム**独自の**実績で、そのサーバーが宣言し報告するものです。サイトのメンバー実績（サイトを利用して獲得する段階）ではなく、ここではサイトポイントは付与されません。プレイヤーは認証情報自身の仮名キー（この API の他の箇所と同じ[スコープ付きプレイヤーキー](/learn/api/integration/avatars)）で表され、**サイトアカウントに解決されることはありません**。
+
+クライアントは [gs-achievements](/learn/godot/addons/gs-achievements) アドオンのレポーターで、これらの形式がそのワイヤーフォーマットです。他の連携ルートと同様に、本文ではアプリやサーバーを指定しません。どの実績かは認証情報が決めます。
+
+## カタログを宣言する
+
+<Endpoint method="POST" path="/api/integration/v1/achievements/define" auth="Integration" scope="ACHIEVEMENTS_WRITE">
+起動ごとに 1 回、カタログ全体を送ります。冪等です。変更のないカタログは何も書き込みません。`PUT` も受け付けます。認証情報はアプリかそのサーバーの 1 つにスコープされている必要があります。
+</Endpoint>
+
+```json
+{
+  "achievements": [
+    {
+      "id": "first_blood",
+      "name": "First blood",
+      "description": "Get a kill.",
+      "points": 10,
+      "require_all": true,
+      "rules": [{ "stat": "kills", "op": "at_least", "value": 1, "merge": "sum" }],
+      "category": "combat",
+      "hidden": false,
+      "secret": false,
+      "series": "",
+      "tier": 0
+    }
+  ]
+}
+```
+
+```json
+{ "ok": true, "created": 1, "updated": 0, "unchanged": 0 }
+```
+
+- ID は `id` です（統計ルートでの名前 `key` も可。両方送る場合は一致が必要）。英字、数字、`.`、`_`、`:`、`-` で、64 文字までです。
+- `rules` は[統計](/learn/api/integration/stats)に対する 1〜16 個の条件を受け付けます。`op` は `at_least`、`at_most`、`equals`、`not_equals`。`merge` は `sum`、`latest`、`highest`、`lowest` で、それぞれ統計の種類 `COUNTER`、`GAUGE`、`BEST`、`LOWEST` に当たります。
+- `points` は 0〜100000 で既定は 10、`name` は省略すると ID になります。
+- 上限: **1 リクエストあたり、また所有者あたり 500 実績。** 1 リクエスト内で同じ ID が 2 回あると `400` です。サイトが名指しで拒否したものは `refused` で返り、残りは適用されます。
+- レポーターが送るトップレベルの `app` は無視されます。
+- `category` と `series` は最大 64 文字、`icon` は最大 128、`description` は最大 500、`name` は最大 120 文字です。`tier` は 0〜1000、`hidden`、`secret`、`require_all` は真偽値です（`require_all` の既定は `true`）。ルールの `value` は ±1e12 の範囲、`op` の既定は `at_least`、`merge` の既定は `sum` です。
+- アプリにもそのサーバーにも紐付いていない認証情報は `400` です。`define` と `unlock` は `POST` と `PUT` を受け付け、読み取りは `GET` のみです。
+
+## 解除を登録する
+
+<Endpoint method="POST" path="/api/integration/v1/achievements/unlock" auth="Integration" scope="ACHIEVEMENTS_WRITE">
+1 リクエストあたり最大 **50** 行の `{ player, key, unlockedAt }`。`unlockedAt` は **Unix 秒**です。
+</Endpoint>
+
+```json
+{ "unlocks": [{ "player": "…", "key": "first_blood", "unlockedAt": 1735689600 }] }
+```
+
+```json
+{ "ok": true, "unlocked": 1, "already": 0 }
+```
+
+- **プレイヤーとキーごとに冪等です。** 再送されたバッチは何も変えず、同じ解除の 2 回目の報告は時刻を早める方向にのみ動かします。
+- 実績は宣言済みである必要があります。未知のキーは `refused` に列挙され、バッチの残りは適用されます。
+- `unlockedAt` は 2000 年から 2100 年の間のみ受け付けるため、ミリ秒ははっきり拒否されます。未来の時刻は拒否せず現在時刻に丸めます。
+- アカウント ID の形（`backbone:…`）の `player` は、評価と同じ理由で `400` で拒否されます。
+- 不正な形式のバッチは `400` です。レポーターは永遠に再試行せず破棄します。
+
+## プレイヤーの解除を読み取る
+
+<Endpoint method="GET" path="/api/integration/v1/achievements/player" auth="Integration" scope="ACHIEVEMENTS_READ">
+この認証情報の所有者の下で 1 人のプレイヤーが持つすべての実績を、古い順に返します。クエリ文字列で `player` を指定します。
+</Endpoint>
+
+```json
+{
+  "ok": true,
+  "player": "…",
+  "points": 10,
+  "unlocks": [
+    { "key": "first_blood", "name": "First blood", "description": "Get a kill.",
+      "points": 10, "category": "combat", "icon": "", "unlockedAt": 1735689600 }
+  ]
+}
+```
+
+`points` はそれらの解除の合計で、ゲーム独自のポイントです。スコープが分かれているのは他の組と同じ理由です。読むだけの HUD は登録できてはなりません。
+
+<Related>
+- [統計](/learn/api/integration/stats): ルールが読むもの
+- [gs-achievements](/learn/godot/addons/gs-achievements)
+- [連携 API](/learn/api/integration)
+</Related>

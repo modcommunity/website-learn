@@ -1,0 +1,103 @@
+---
+title: gs-settings
+description: "La configuración como documento acotado: entradas declaradas con tipos y rangos, tres ámbitos (incluidos los pocos que un servidor puede limitar pero nunca leer), escrituras atómicas con antirrebote, migraciones y claves desconocidas que se conservan para volver a una versión anterior."
+navTitle: gs-settings
+order: 430
+badge: new
+keywords:
+  - "settings"
+  - "options"
+  - "preferences"
+  - "schema"
+  - "scopes"
+  - "fingerprint"
+  - "migration"
+  - "clamp"
+source:
+  - dev02:godot/gs-settings/README.md
+---
+
+`gs-settings` declara una sola vez los ajustes de un juego, con tipos, rangos y ámbitos, y los guarda a través de un almacén intercambiable. La alternativa (un diccionario de lo que alguien haya guardado) no se puede enumerar ni validar, y una clave mal escrita no se distingue de un ajuste que nadie ha elegido todavía.
+
+Requiere `gs-core`.
+
+## Uso
+
+```gdscript
+schema.add(GSSettingsDef.number(&"master_volume", 0.8, 0.0, 1.0, &"audio"))
+schema.add(GSSettingsDef.integer(&"fov", 90, 70, 120, &"video")
+    .with_scope(GSSettingsDef.Scope.SERVER_CLAMPED))
+
+var settings := GSSettingsManager.new()
+settings.schema = my_schema
+settings.local_store = GSSettingsStoreFile.new()
+settings.app_namespace = &"my_game"
+settings.shared_namespace = &"tmc_account"      # optional
+add_child(settings)
+settings.setup()
+
+settings.get_float(&"master_volume")
+settings.set_value(&"master_volume", 0.4)       # saved, debounced, atomically
+```
+
+Una pantalla enumera el esquema, una consola autocompleta con él, un almacén valida contra él y una migración reescribe contra él, así que un ajuste nuevo aparece en los cuatro sin editar cuatro archivos.
+
+`to_config()` devuelve un `GSConfig` cuyas propiedades son las claves del esquema, y [gs-ui](/learn/godot/addons/gs-ui) genera un panel a partir de cualquier `GSConfig`: la pantalla de ajustes sale gratis y nada en este addon nombra un `Control`. `from_config` va en sentido contrario y deriva un esquema de un `GSConfig` que el proyecto ya tiene.
+
+## Tres ámbitos
+
+| | |
+| --- | --- |
+| `DEVICE` | Resolución, dispositivo de audio, número de hilos. **Nunca** se sincroniza: una resolución sincronizada se rompe cada vez que un jugador cambia de máquina. |
+| `ACCOUNT` | Sensibilidad, mira, subtítulos, idioma. Se guarda bajo `shared_namespace`, así que dos juegos que elijan el mismo nombre comparten una sensibilidad. |
+| `SERVER_CLAMPED` | Campo de visión, modelos de arma, tercera persona. Un servidor puede limitarlos. |
+
+**Gana la elección más reciente de un ajuste de cuenta, clave por clave.** Tanto el documento propio del juego como el compartido guardan cada clave de cuenta, y cada uno anota cuándo se eligió un valor por última vez (`stamps` junto a `values`, `_stamps` junto a los valores planos del documento compartido). Al cargar se toma el valor compartido si su marca es al menos igual de reciente, y al guardar se vuelve a leer primero el documento compartido y se hace lo mismo, así que un juego abierto durante una hora no escribe de vuelta una sensibilidad que otro juego cambió ni sigue mostrando la antigua. «El documento compartido siempre gana» solo trasladaría el cambio perdido al guardado siguiente, y «gana la copia local» significaría que un cambio nunca llega a un juego que ya ha guardado una vez. Un restablecimiento se marca como cualquier otra elección. Los archivos anteriores a las marcas cuentan como nunca elegidos, así que el valor compartido gana una vez. Las marcas usan el reloj del sistema, así que dos máquinas cuyos relojes no coinciden lo deciden entre ellas.
+
+## Un valor que nadie eligió sigue a su valor por defecto
+
+Un documento guarda todos los valores, así que un valor igual a su valor por defecto parece una elección. Por eso el documento anota el valor por defecto bajo el que se guardó cada valor (una sección `defaults` junto a `values`): un valor que sigue en el valor por defecto con el que se guardó pasa al nuevo cuando una compilación lo cambia, una sola vez, y un valor que difiere del anotado se conserva. Un documento guardado antes de ese registro no tiene valores por defecto, así que un ajuste declara lo que solía ser con `with_previous_defaults([...])` (`previous_defaults` en el `GSSettingsDef`), y un valor guardado igual a uno de ellos se mueve una vez. Un jugador que de verdad eligió el antiguo valor por defecto pierde esa elección, el precio de no dejar a todos los demás en la clave antigua para siempre. Nunca quites la sección `defaults`: no es un ajuste ni una clave desconocida, y se reescribe en cada guardado.
+
+## Un servidor puede limitar, pero nunca leer
+
+Limitar el campo de visión es una regla competitiva legítima. Pedir a un cliente que informe de sus asignaciones de teclas, su dispositivo de audio o la resolución de su pantalla es una **huella digital**: un identificador estable compuesto a partir de ajustes, que sobrevive a una cuenta nueva y a todos los vetos que emita un moderador. En este addon no existe ninguna dirección de lectura.
+
+Un límite es una cota, no un valor:
+
+```gdscript
+settings.apply_server_clamps({"fov": 90})
+settings.get_value(&"fov")      # 90 for a player who wanted 110
+settings.chosen_value(&"fov")   # 110, what the screen shows
+```
+
+Lo que se guarda es la elección, nunca el límite. Los juegos que se equivocan en esto se equivocan en la misma dirección, y el síntoma es un ajuste que parece restablecerse solo en cada conexión.
+
+## Escrituras
+
+Con antirrebote de unos cientos de milisegundos, para que arrastrar un control deslizante sea una sola escritura, y escritas de forma atómica mediante un archivo temporal y un renombrado: un juego que guarda al salir pierde los ajustes cada vez que falla, y el apagado es cuando más probable es que falle. En la web `user://` es un espejo de IndexedDB, así que cada ruta de escritura lo vuelca.
+
+## Sincronización de cuenta
+
+Cuando [gs-auth](/learn/godot/addons/gs-auth) tiene un jugador con sesión iniciada, un gestor que guarda en un archivo mantiene además una copia en su cuenta, así que sus elecciones le siguen a otra máquina. No hay nada que llamar. Pon `cloud_sync = false` en el gestor antes de `setup()` para desactivarlo.
+
+- El archivo sigue siendo la verdad. Los cambios se envían unos segundos después del último. Sin sesión o sin conexión, los ajustes son solo locales.
+- Los ajustes `ACCOUNT` se comparten entre todos los juegos que usa el jugador. Los `SERVER_CLAMPED` se guardan por juego, tal como el jugador los eligió y nunca como un servidor los limitó. Los `DEVICE` y los `private` nunca salen de la máquina.
+- Gana la elección más reciente de cada ajuste.
+
+Otro addon puede sincronizar una sección propia mediante el servicio `gs_account_sync`: `provide(section, read, adopt)`.
+
+<Callout type="info" title="Las claves desconocidas se conservan, y ese es el camino de vuelta">
+Un jugador que usa una compilación más nueva, cambia un ajuste que añadió y
+vuelve atrás lo perdería de otro modo en silencio, y lo volvería a perder cada
+vez. La mitad desconocida se guarda junto a la conocida y se reescribe intacta.
+
+Un archivo editado a mano pierde una línea, no todas: un valor fuera de rango se
+corrige, un valor que no se puede leer vuelve al valor por defecto, y ambos casos
+se notifican por separado porque son cosas distintas que decirle a un jugador.
+</Callout>
+
+<Related>
+- [gs-ui](/learn/godot/addons/gs-ui): dibuja el panel
+- [gs-console](/learn/godot/addons/gs-console): autocompleta con el esquema
+- [Convenciones](/learn/godot/conventions#la-configuración-es-por-capas-igual-en-todas-partes): la regla de capas
+</Related>

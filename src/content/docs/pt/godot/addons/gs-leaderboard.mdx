@@ -1,0 +1,101 @@
+---
+title: "gs-leaderboard"
+description: "Placares (uma ordenação sobre um número por jogador, delimitada por chaves de texto) mais estatísticas por jogador, pontos de ranking, uma interface de armazenamento e um relator em lotes para o backbone TMC."
+navTitle: "gs-leaderboard"
+order: 390
+keywords:
+  - "leaderboard"
+  - "board"
+  - "ranking"
+  - "rank"
+  - "top"
+  - "scores"
+  - "points"
+  - "statistics"
+source:
+  - dev02:godot/gs-leaderboard/README.md
+  - dev02:godot/gs-leaderboard/CLAUDE.md
+  - dev02:godot/gs-leaderboard/docs/backbone.md
+---
+
+Um placar é **uma ordenação sobre um número por jogador, delimitada por chaves de texto**: "tempo mais rápido em surf_beginner, pista principal, estilo normal", "mais abates esta semana" e "maior pontuação de arena" são a mesma coisa com três configurações.
+
+Requer `gs-core`. `gs-auth` é opcional e nunca é importado.
+
+```gdscript
+var boards := GSLeaderboardManager.new()
+boards.store = GSLeaderboardStoreMemory.new()
+add_child(boards)
+
+var fastest := GSLeaderboardDef.make(&"fastest", GSLeaderboardDef.Kind.TIME)
+fastest.display_name = "Fastest time"
+fastest.publish = true                # opt in to the site leaderboard
+boards.define(fastest)
+
+# one definition, one board per (map, track, style)
+await boards.submit(&"fastest",
+    {"map": "surf_beginner", "track": "0", "style": "normal"},
+    player_id, player_name, run.time())
+
+var page := await boards.page(&"fastest", {"map": "surf_beginner", ...})
+```
+
+Quatro ordenações (`TIME`, `SCORE`, `POINTS`, `PENALTY`) e uma renderização que distingue tempo de pontuação. **O armazenamento em memória materializa posições na escrita**, porque "estou em primeiro?" é perguntado muito mais do que se escreve; o SQL calcula na leitura (empates dividem a posição), pois guardar posição custa uma escrita por jogador a cada envio.
+
+## Estatísticas
+
+```gdscript
+var session := GSStatSet.new()
+session.add(&"jumps", stats.jumps)
+session.add(&"distance", metres)
+session.set_best(&"top_speed", stats.max_speed)
+
+await boards.add_stats(player_id, session)
+await boards.publish_stat(&"most_jumps", {}, player_id, player_name, &"jumps")
+```
+
+Qualquer contador pode virar um placar. Placares e estatísticas são problemas diferentes (um número ordenado contra muitos acumulados), por isso existe o [`gs-stats`](/learn/godot/addons/gs-stats) para o segundo.
+
+## Onde o jogo se conecta
+
+<Params>
+  <Param name="Subclasse de GSLeaderboardStore">
+    `put`, `page`, `entry_for`, `count_on`, `remove`, `add_stats`, `stats_for`. Há duas implementações: `GSLeaderboardStoreMemory` e `GSLeaderboardStoreSql`, que guarda placares e estatísticas em tabelas reais por um driver `gs-sql` (mantido por duck typing, então `gs-leaderboard` não depende de `gs-sql`). Toda chamada SQL suspende, então com ele use `submit_async`, `page_async` e `entry_for_async`; as formas simples o recusam. Troque entre elas e nada acima muda. **O gestor ordena, o armazenamento não precisa.**
+  </Param>
+  <Param name="GSLeaderboardDef">
+    Tipo, nome de exibição, chaves de escopo, formatação de valor e `publish`, a adesão ao placar do site.
+  </Param>
+  <Param name="GSLeaderboardReporter">
+    Agrupa envios ao backbone, mantém a fila durante uma queda e é limitado para que um backbone fora por um dia não esgote o servidor. `boards.reporter.client` recebe o `GSBackboneClient` do `gs-auth`.
+  </Param>
+  <Param name="Sinais">
+    `entry_accepted`, `entry_refused`, `stats_changed`.
+  </Param>
+</Params>
+
+## Relatando ao site
+
+```gdscript
+boards.report_to_backbone = true
+boards.reporter.client = backbone_client
+```
+
+Precisa do escopo `LEADERBOARD_WRITE` numa integração de servidor ou aplicação. Nada é enviado por evento: as entradas são enfileiradas e descarregadas em lotes.
+
+<Callout type="info" title="Pseudônimo, de propósito">
+Um servidor que afirma "este jogador é aquele membro" pode pôr o nome de qualquer um em qualquer pontuação, então o vínculo tem de ser provado pelo *jogador*, e para isso servem os fluxos de código de dispositivo e ticket do [`gs-auth`](/learn/godot/addons/gs-auth).
+</Callout>
+
+<Callout type="warning" title="`to_dictionary()` não pode entregar o próprio dicionário">
+Um `Dictionary` é uma referência em GDScript, e `GSLeaderboardDef.scoped()` passa por um, então cada placar delimitado e seu modelo eram **um só objeto**, e todo placar do servidor ficava com o último escopo pedido. O mesmo aliasing foi achado depois em três outros lugares.
+</Callout>
+
+<Callout type="warning" title="Chaves de escopo ordenam pelo texto">
+`scope_key()` monta o endereço do placar com as chaves do escopo em ordem. `Array.sort()` ordena StringNames por onde cada um foi internado, não pelo texto, então o mesmo escopo podia apontar para outro placar (linha, endereço no site) em cada processo. Agora ordena pelo texto, e chaves `StringName` ou mistas `String` / `StringName` dão o mesmo placar.
+</Callout>
+
+<Related>
+- [`gs-stats`](/learn/godot/addons/gs-stats)
+- [`gs-timer`](/learn/godot/addons/gs-timer)
+- [API de integração](/learn/api/integration/leaderboards)
+</Related>

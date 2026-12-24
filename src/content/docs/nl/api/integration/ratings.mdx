@@ -1,0 +1,164 @@
+---
+title: "Vaardigheidsratings"
+description: "De wachtrijen van een game declareren, afgelopen matches indienen en ratings teruglezen voor een matchmaker: Glicko-2 met een teamuitbreiding, berekend door de site."
+navTitle: "Vaardigheidsratings"
+order: 45
+badge: new
+keywords:
+  - "rating"
+  - "elo"
+  - "glicko"
+  - "glicko-2"
+  - "mmr"
+  - "skill"
+  - "ranked"
+  - "matchmaking"
+  - "playlist"
+  - "queue"
+  - "gs-matchmaking"
+source:
+  - docs/api/integration-api.md
+  - src/app/api/integration/v1/rating
+  - src/types/rating/glicko2.ts
+  - src/types/integration/rating.ts
+---
+
+De **matchmaker** van een game — `GSMatchmaker` van [gs-matchmaking](/learn/godot/addons/gs-matchmaking), draaiend in een lobbyserver — bepaalt wie tegen wie speelt. De site houdt de ratings bij waarop hij beslist.
+
+<Callout type="info" title="Niet hetzelfde als party-matchmaking">
+De eigen [party-matchmaking](/learn/parties/matchmaking) van de site zoekt voor een party een **server** om op te spelen. Ratings bepalen **wie tegen wie** speelt. De twee raadplegen elkaar niet.
+</Callout>
+
+De drie routes zijn gevormd naar de [statistiekroutes](/learn/api/integration/stats), met dezelfde twee regels:
+
+- **Eigendom komt van de inloggegevens**, nooit van de payload. Inloggegevens met een scope op iets anders dan een app of een van haar servers worden geweigerd.
+- **`player` is het pseudoniem per scope van de inloggegevens** — [de spelersleutel](/learn/api/integration/avatars#de-spelerssleutel) — nooit een gebruikers-id van de site.
+
+## De site beoordeelt, jij rapporteert
+
+Een resultaat bevat wie aan welke kant speelde, hoeveel van de match ieder meedeed, wie vertrok en op welke plaats elke kant eindigde. **Het bevat geen rating.** De server berekent de nieuwe en geeft ze terug.
+
+De regel is **Glicko-2** zoals gepubliceerd (Glickman 2012, met de Illinois-iteratie voor de volatiliteit), τ 0,5 tenzij een playlist een eigen waarde zet, per match beoordeeld, plus de teamuitbreiding hieronder.
+
+<Callout type="warning" title="De regel draait op twee plekken">
+In de game wanneer er geen website is, en hier. Beide worden getoetst aan dezelfde referentiecijfers: de `glicko2`-tests van de site en `matchmaking_selftest.gd` van de addon. Een wijziging van de regel aan de ene kant vraagt dezelfde wijziging aan de andere, anders lopen de offline en online ratings van een game ongemerkt uiteen.
+</Callout>
+
+<Details title="De referentiecijfers">
+
+- 1500 ±200 (σ 0,06), winst op 1400 ±30 en verlies tegen 1550 ±100 en 1700 ±300, geeft **1464,0507 ±151,5165, σ 0,059996**: Glickmans eigen uitgewerkte voorbeeld.
+- Een 2000 aan een kant met twee 1000'ers, die zoals verwacht verliest van drie 1500'ers, beweegt ongeveer **6** punten. De naïeve teamuitbreiding beweegt ongeveer 20.
+
+</Details>
+
+### Teams
+
+Elke speler wordt tegen elke andere kant beoordeeld als **één tegenstander** wiens rating het gemiddelde van die kant is, **verschoven met het verschil tussen de speler en het gemiddelde van de eigen kant**, met de RMS van de deviaties van die kant.
+
+Zo ziet elke speler aan een kant de verwachting die de gemiddelden van beide kanten voorspellen — een sterke speler die door zwakke teamgenoten wordt meegesleept, wordt niet gestraft voor een verlies dat iedereen verwachtte — terwijl hoe ver ieder beweegt nog steeds van de eigen deviatie afhangt: een nieuwkomer beweegt veel, een veteraan weinig.
+
+Een free-for-all bestaat uit kanten van één.
+
+### Deelname en weglopers
+
+<Params>
+  <Param name="participation">
+    0 tot 1 (standaard 1), en weegt het resultaat van de speler. Onder **0,25** (de standaard `minParticipation` van een playlist) wordt de speler helemaal niet beoordeeld en krijgt hij geen wedstrijd bij: in de laatste minuut meedoen mag niet als een gespeelde match tellen.
+  </Param>
+  <Param name="leaver">
+    Beoordeeld met **vol gewicht en de eigen kant op de laatste plaats** — en uit die berekening wordt alleen de rij van de wegloper genomen. Vertrekken is niet gratis, en het sleept de teamgenoten die bleven niet mee omlaag.
+  </Param>
+  <Param name="Afwezigheid">
+    De deviatie van een rating wordt groter bij inactiviteit — standaard één ratingperiode per 14 dagen zonder spelen (`ratingPeriodDays` van een playlist) — voordat ze wordt gebruikt. Wie na een jaar terugkomt, is weer onzeker en beweegt ook zo.
+  </Param>
+</Params>
+
+## De wachtrijen declareren
+
+<Endpoint method="POST" path="/api/integration/v1/rating/define" auth="Integration" scope="RATING_WRITE">
+De wachtrijen die deze app of server beheert. Idempotent: stuur bij het opstarten de hele lijst.
+</Endpoint>
+
+```json
+{
+  "playlists": [
+    { "id": "ranked5", "name": "Ranked 5v5", "game": "fatal-contact", "teams": 2, "teamSize": 5, "ranked": true, "placementGames": 10 }
+  ],
+  "ts": 1790000000,
+  "nonce": "…"
+}
+```
+
+```json
+{ "ok": true, "created": 1, "updated": 0 }
+```
+
+Tot 25 per verzoek en 50 per eigenaar; voorbij de limiet van de eigenaar noemt `refused[]` de niet aangenomen wachtrijen. Per playlist is `id` een identificatie van hoogstens 64 tekens, `name` 1 tot 120, `game` hoogstens 64, `teams` 1 tot 64 (standaard 2), `teamSize` 1 tot 64 (standaard 1), `ranked` standaard `true` en `placementGames` 0 (hoogstens 1.000). Vier optionele afstelvelden die de opgeslagen waarde ongemoeid laten als je ze weglaat: `tau` (boven 0, tot 3; 0,5), `ratingPeriodDays` (boven 0, tot 3.650; 14), `minParticipation` (0 tot 1; 0,25) en `leaverTakesLoss` (standaard `true`). `define` en `submit` accepteren `POST` en `PUT`; lezen kan alleen met `GET`. Inloggegevens die niet aan een app of een van haar servers zijn gebonden geven `400`.
+
+Een **ongerankte** wachtrij is bekend en wordt nooit beoordeeld: de resultaten worden aangenomen en veranderen niets. Zo kan een matchmaker elke match op dezelfde manier indienen en de beslissing aan de playlist overlaten; het antwoord is `ratings: {}`.
+
+## Een match indienen
+
+<Endpoint method="POST" path="/api/integration/v1/rating/submit" auth="Integration" scope="RATING_WRITE">
+Eén afgelopen match.
+</Endpoint>
+
+```json
+{
+  "playlist": "ranked5",
+  "matchId": "3f9c2a…",
+  "sides": [
+    [ { "player": "k7Qx…", "participation": 1.0, "leaver": false } ],
+    [ { "player": "Zp2m…", "participation": 0.6, "leaver": true } ]
+  ],
+  "placements": [1, 2],
+  "ts": 1790000000,
+  "nonce": "…"
+}
+```
+
+```json
+{ "ok": true, "ratings": { "k7Qx…": { "rating": 1662.3, "deviation": 290.3, "volatility": 0.06, "games": 1, "last_played": 1790000000 } } }
+```
+
+`ratings` bevat iedereen die de match heeft beoordeeld; een speler onder de deelnamedrempel ontbreekt. De sleutels zijn die van `GSMmRating.to_dict`, inclusief `last_played` in Unix-seconden, zodat de addon het antwoord opslaat zoals het komt.
+
+`placements` heeft één waarde per kant; lager is beter en gelijk is een gelijkspel. Minstens twee en hoogstens 64 kanten, hoogstens 64 spelers per kant en 128 in totaal, en een speler mag maar één keer voorkomen. `matchId` is hoogstens 128 tekens uit letters, cijfers, punt, underscore, dubbele punt en koppelteken.
+
+<Callout type="warning" title="Idempotent op matchId">
+Dezelfde match twee keer ingediend telt **één keer**: het tweede antwoord bevat de ratings van de spelers zoals ze nu zijn, met `"duplicate": true`. Een matchmaker die niets terughoorde, verstuurt opnieuw — en een match twee keer beoordelen zou iedereen erin twee keer verschuiven zonder dat er iets faalt. Match-id's worden 90 dagen onthouden, dus maak ze langer dan dat uniek.
+</Callout>
+
+| Weigering | Wanneer |
+| --- | --- |
+| `404` | De playlist is nooit gedefinieerd |
+| `400` | De match past niet bij de playlist: meer kanten dan haar `teams`, of een kant groter dan haar `teamSize` (het bericht zegt welke), `placements` niet één per kant, of een `player` die twee keer is ingediend |
+| `400` | Een `player` in de vorm van een gs-auth-**account**-uid (`backbone:…`). De addon weigert die voordat hij de server verlaat, om dezelfde reden als [gs-stats](/learn/godot/addons/gs-stats): met een account-id hier zou elke game een speler over het hele platform kunnen koppelen |
+
+## Ratings lezen
+
+<Endpoint method="GET" path="/api/integration/v1/rating/players" auth="Integration" scope="RATING_READ">
+Actuele ratings voor de spelers die in de wachtrij gaan. `playlist` en `players` zijn beide verplicht; tot 100 spelers, gescheiden door komma's. Een onbekende playlist geeft `404`.
+</Endpoint>
+
+```
+GET /api/integration/v1/rating/players?playlist=ranked5&players=k7Qx…,Zp2m…
+```
+
+```json
+{ "ok": true, "ratings": { "k7Qx…": { "rating": 1662.3, "deviation": 290.3, "volatility": 0.06, "games": 1, "last_played": 1790000000 } } }
+```
+
+Dit houdt de eigen opslag van de matchmaker actueel voordat hij een match vormt.
+
+- **Zoals opgeslagen, niet verouderd.** `last_played` reist met elke rating mee, en de matchmaker veroudert bij het lezen, zoals voor zijn eigen opslag — zo wordt de verbreding één keer toegepast, op één plek.
+- **Een speler zonder rating op de playlist ontbreekt**, wat een matchmaker als ‘nieuw’ leest.
+
+Lezen is een aparte scope van schrijven, om dezelfde reden [als bij elk paar](/learn/api/integration#scopes): een lobby die alleen spelers in de wachtrij zet, mag geen resultaten kunnen indienen.
+
+<Related>
+- [gs-matchmaking](/learn/godot/addons/gs-matchmaking)
+- [Statistieken](/learn/api/integration/stats)
+- [Ranglijsten](/learn/api/integration/leaderboards)
+- [Party-matchmaking](/learn/parties/matchmaking): een server vinden, geen tegenstander
+</Related>

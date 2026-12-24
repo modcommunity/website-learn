@@ -1,0 +1,102 @@
+---
+title: gs-team
+description: "Lados que sobrevivem à partida: definições com cor e regras de fogo amigo, uma política de entrada, troca e bloqueio, autoequilíbrio determinístico e explicável, e a parte de espectador sobre um gs-spectate em duck typing."
+navTitle: gs-team
+order: 80
+badge: new
+keywords:
+  - "team"
+  - "teams"
+  - "sides"
+  - "autobalance"
+  - "balance"
+  - "friendly fire"
+  - "spectator"
+  - "switch"
+source:
+  - dev02:godot/gs-team/README.md
+---
+
+`gs-team` guarda os lados que um servidor tem, e não os que uma partida tem. As equipas do [gs-match](/learn/godot/addons/gs-match) pertencem à partida e são repostas com ela, o que está certo para um deathmatch e errado para um servidor onde alguém entra nos azuis, joga quatro mapas e espera continuar azul.
+
+Requer `gs-core`. O [gs-spectate](/learn/godot/addons/gs-spectate) é opcional e nunca é nomeado no código-fonte.
+
+## Utilização
+
+```gdscript
+var teams := GSTeamRoster.new()
+teams.teams  = GSTeamSet.standard_pair()        # blue, red, unassigned, spectator
+teams.policy = GSTeamPolicy.competitive()
+teams.alive_fn = func(key): return roster.get_record(key).alive
+add_child(teams)
+teams.setup()
+
+teams.add("ada")                                  # onto the smaller side
+teams.request_switch("ada", &"red", tick)         # enforces the whole policy
+teams.rebalance(tick)                             # between rounds
+
+if teams.are_enemies(shooter, victim):
+    apply_damage()
+```
+
+Cada recusa traz uma frase e emite `switch_refused` («You switched recently. 22 seconds to go.»), porque «não aconteceu nada quando cliquei» é a pior resposta possível.
+
+## Quatro entradas, não duas
+
+`standard_pair()` é azul, vermelho, **sem atribuição e espectador**. Um jogador que se ligou e não escolheu não está numa equipa nem a assistir, e um conjunto sem id para esse estado representa-o como a string vazia, que depois corresponde a nada ou a tudo conforme a comparação que correr.
+
+O todos contra todos é uma equipa com fogo amigo ligado, não «sem equipas»: modelá-lo como sem equipas obriga cada consumidor a ramificar consoante existam equipas.
+
+<Callout type="warning" title="`are_enemies` é escrito uma vez, aqui">
+O gs-combat, o gs-chat e o gs-spectate perguntam-no todos, e a escrita natural («a equipa deles não é a minha») torna um **espectador inimigo de toda a gente**.
+</Callout>
+
+## O autoequilíbrio é determinístico e explicável
+
+Ser movido é ser castigado pela aritmética do servidor, por isso todas as funções de `GSTeamBalance` são estáticas e recebem contagens em vez de uma lista de jogadores:
+
+```gdscript
+GSTeamBalance.moves_to_balance({&"blue": 6, &"red": 2}, order, 1)
+# [ {from: blue, to: red}, {from: blue, to: red}, {from: blue, to: red} ]
+
+GSTeamBalance.explain(&"blue", &"red", "ada", 6)
+# "ada moved from blue to red: the sides were 6 apart"
+```
+
+Uma decisão calculada a partir de um dicionário pode ser impressa, registada, repetida e discutida. Quem é movido é uma escolha de política (`newest`, `lowest_score`, `random`, `oldest`), e `newest` é a predefinição porque quem entrou mais recentemente é quem menos investiu no lado onde está. Ninguém vivo é movido a não ser que o servidor o diga.
+
+## Conduz o gs-match em vez de competir com ele
+
+```gdscript
+teams.bind_match(match_node.teams)
+```
+
+Em duck typing: chama `assign(key, index)` se o objeto o tiver e não faz nada caso contrário. **A direção importa**: aqui está a autoridade e a partida é informada. Ligar tarde envia todos os já atribuídos, por isso não fica uma configuração silenciosa a meio.
+
+## A parte de espectador
+
+`GSTeamSpectate` liga os lados com nome aos lados numerados do [gs-spectate](/learn/godot/addons/gs-spectate) e guarda a política de observação em rondas e equipas.
+
+| | |
+| --- | --- |
+| `spectators_see_everybody` | Ligado. Quem saiu de propósito para assistir não volta nesta ronda. |
+| `dead_see_enemies` | Desligado. Um jogador morto a indicar posições é o problema mais antigo do multijogador competitivo. |
+| `open_after_round` | Ligado. A ronda está decidida; não sobra nada para revelar. |
+| `fall_back_when_team_gone` | Ligado. Uma câmara sem nada para onde apontar parece que o jogo encravou. |
+
+O índice começa em zero sobre os lados *que jogam*, pelo que o lado espectador e o parque dos não atribuídos saem ambos como zero e a regra da câmara forçada funciona sem que nenhum dos addons conheça o outro. Aqui um erro de uma unidade não rebenta o jogo: inverte quem pode ver quem.
+
+O `force_camera` do próprio gs-spectate é aplicado primeiro e isto não o pode relaxar: um addon colocado por cima não se sobrepõe ao operador. `join_spectators` move o jogador **e** põe-no a assistir, porque um espectador a olhar para um ecrã preto é indistinguível de uma falha.
+
+## Quem assume um papel nesta ronda
+
+`GSTeamRotation.pick(keys, want, mode, history, seed_value, wishes, may_repeat, rest_first)` escolhe quem assume um papel (os caçadores, os ativadores, os condutores) e devolve quem e porquê, para que uma consola possa responder «porque sou caçador outra vez». É pura e estática. `RANDOM` é um sorteio com semente que passa à frente dos titulares da ronda anterior, `QUEUE` dá a todos uma parte igual das rondas jogadas e `SWAP` entrega o papel a quem não o tinha. Um pedido vem primeiro em todos os modos: um jogador que pediu o papel passa à frente de todos, e um que pediu para ficar de fora só é escolhido quando a ronda ficaria com falta de gente.
+
+`rest_first` muda isso para `RANDOM`: os titulares da ronda anterior descansam mesmo antes do seu pedido e só voltam quando a ronda ficaria com falta de gente. Um percurso de armadilhas quer isto, porque um ativador que se voluntaria todas as rondas nunca deixaria mais ninguém carregar num botão. O sorteio vem do `GSRandomStream` do gs-core (um fluxo filho com o nome da chave), não de um hash da chave, pelo que a mesma semente dá o mesmo lado entre versões do motor.
+
+<Related>
+- [gs-match](/learn/godot/addons/gs-match): os lados da partida que isto conduz
+- [gs-spectate](/learn/godot/addons/gs-spectate): as câmaras
+- [gs-player](/learn/godot/addons/gs-player) · [gs-player-class](/learn/godot/addons/gs-player-class)
+- [gs-chat](/learn/godot/addons/gs-chat): a regra de audiência de um canal de equipa
+</Related>

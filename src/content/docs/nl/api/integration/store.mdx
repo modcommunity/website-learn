@@ -1,0 +1,82 @@
+---
+title: "Store-API"
+description: "Wat een speler bezit en wat te koop is, gelezen door een game of zijn server: ondertekende rechten, de sleutels om ze te verifiëren en een feed met wijzigingen."
+navTitle: "Store"
+order: 60
+keywords:
+  - "store"
+  - "entitlements"
+  - "purchases"
+  - "loadout"
+  - "STORE_READ"
+source:
+  - docs/api/store-in-game.md
+---
+
+Een gameserver leest wat een speler bezit; hij verkoopt nooit iets. Deze routes vereisen [integratie-inloggegevens](/learn/api/integration) met `STORE_READ`.
+
+**Basis-URL:** `https://api.moddingcommunity.com/api/integration/v1`. `player` is de [sleutel met scope](/learn/api/authentication) die je inloggegevens kregen, geen gebruikers-id.
+
+<Callout type="warning" title="Er is geen aankooproute voor servers">
+Een aankoop doet de speler, op de site of met zijn eigen gametoken. Integratie-inloggegevens kunnen nooit iets uitgeven, en zo'n route staat niet gepland.
+</Callout>
+
+## Catalogus
+
+<Endpoint method="GET" path="/api/integration/v1/store/items" auth="Integration" scope="STORE_READ">
+`?player=<key>`. De artikelen die nu te koop zijn, met of deze speler elk bezit, en zijn puntensaldo.
+</Endpoint>
+
+Elk artikel heeft `id`, `store` (zoals `app:3`), `key`, `name`, `kind`, `price`, `currency` en `owned`. `points` is `{enabled, balance, label}`: `balance` is `null` zolang punten uit staan en `0` voor een speler die de site niet kent. Server-inloggegevens zien de store van de game en hun eigen; waar de game goedkeuring van stores eist, ziet een niet-goedgekeurde server alleen zijn eigen.
+
+## Rechten
+
+<Endpoint method="GET" path="/api/integration/v1/store/entitlements" auth="Integration" scope="STORE_READ">
+`?player=<key>&include=points,loadout`. Wat de speler bezit, ook als ondertekend token.
+</Endpoint>
+
+Het antwoord bevat `items`, de optionele `points` en `loadout`, en `token`, `ttl`, `alg` (`Ed25519`), `publicKey`, `kid` en `keys`. Het token ondertekent ook de punten en de uitrusting. Een onbekend `include`-woord is een `400`; een onbekende speler bezit niets en krijgt een `200`.
+
+<Callout type="warning" title="Verifieer het token, niet alleen de JSON">
+Controleer de handtekening, dat `aud` de scope van **jouw** inloggegevens is (zie [`GET /me`](/learn/api/integration#get-me)), dat `sub` de speler is waarnaar je vroeg en dat het niet verlopen is. Het is ongeveer 300 seconden geldig.
+</Callout>
+
+In een Godot-game doet [`GSLoadoutSiteSource`](/learn/godot/addons/gs-store#de-sitewinkel-in-een-game) dit allemaal.
+
+## Verificatiesleutels
+
+<Endpoint method="GET" path="/api/integration/v1/store/keys" auth="None">
+`{keys: [{kid, alg, publicKey, current}]}`, de huidige sleutel eerst. 300 seconden gecachet.
+</Endpoint>
+
+Haal ze opnieuw op als een token een `kid` noemt die je niet hebt.
+
+## Wijzigingen
+
+<Endpoint method="GET" path="/api/integration/v1/store/changes" auth="Integration" scope="STORE_READ">
+`?since=<cursor>` geeft de spelers van wie de rechten zijn gewijzigd.
+</Endpoint>
+
+Het antwoord is `{ok, cursor, reset, more, players}`. Zonder `since` krijg je alleen een startcursor. Poll om de paar seconden; is `more` waar, roep dan meteen opnieuw aan. `reset: true` betekent dat je cursor te oud is (standaard tien minuten, een site-instelling) of uit de toekomst komt: lees elke verbonden speler opnieuw.
+
+## Kopen, voor een speler
+
+Dit zijn routes van de app-API, aangeroepen met de eigen apparaatsessie of een web-gametoken van de speler, nooit met integratie-inloggegevens.
+
+| Route | |
+| --- | --- |
+| `GET /api/app/v1/store/front?appId=` of `?serverId=` | De etalage, de wallet en wat in bezit is. Inloggen optioneel. |
+| `POST /api/app/v1/store/purchase` | `{itemId, idemKey, price, currency}`. `201` voor een nieuwe aankoop, `200` voor een herhaling. |
+| `GET /api/app/v1/store/purchases` | Geschiedenis. Alleen apparaatsessie. |
+| `GET` en `PUT /api/app/v1/store/loadout` | Wat in elk slot is uitgerust. Avatar-wearables gebruiken `/api/app/v1/avatar/wearables`. |
+
+`currency` is `POINTS`, `CREDITS` of `APP_POINTS`, en `price` is wat je de speler hebt laten zien, dus een prijs die intussen is veranderd wordt geweigerd met `409`.
+
+<Callout type="warning" title="Behoud de idempotentiesleutel bij een fout">
+`idemKey` is 8 tot 64 tekens uit `A-Za-z0-9_-`. Probeer na een netwerkfout of `5xx` opnieuw met **dezelfde** sleutel: een nieuwe kan de speler dubbel laten betalen.
+</Callout>
+
+<Related>
+- [App-punten](/learn/api/integration/points)
+- [`gs-store`](/learn/godot/addons/gs-store)
+</Related>

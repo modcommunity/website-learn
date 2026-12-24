@@ -1,0 +1,82 @@
+---
+title: "商店 API"
+description: "玩家拥有什么、有什么在售，由游戏或其服务器读取：签名的权益、验证它们的密钥，以及变更推送。"
+navTitle: "商店"
+order: 60
+keywords:
+  - "store"
+  - "entitlements"
+  - "purchases"
+  - "loadout"
+  - "STORE_READ"
+source:
+  - docs/api/store-in-game.md
+---
+
+游戏服务器读取玩家拥有的内容，但从不出售任何东西。这些接口需要带 `STORE_READ` 的[集成凭据](/learn/api/integration)。
+
+**基础 URL：** `https://api.moddingcommunity.com/api/integration/v1`。`player` 是发给你凭据的[限定范围密钥](/learn/api/authentication)，而不是用户 id。
+
+<Callout type="warning" title="没有服务器购买接口">
+购买由玩家本人在网站上或用自己的游戏令牌完成。集成凭据永远无法消费，也不计划提供这样的接口。
+</Callout>
+
+## 商品目录
+
+<Endpoint method="GET" path="/api/integration/v1/store/items" auth="Integration" scope="STORE_READ">
+`?player=<key>`。当前在售的商品，并标明该玩家是否拥有每一件，以及其积分余额。
+</Endpoint>
+
+每件商品有 `id`、`store`（如 `app:3`）、`key`、`name`、`kind`、`price`、`currency` 和 `owned`。`points` 为 `{enabled, balance, label}`：积分关闭时 `balance` 为 `null`，网站不认识的玩家为 `0`。服务器凭据可以看到游戏的商店和自己的商店；当游戏要求商店审批时，未获批准的服务器只能看到自己的商店。
+
+## 权益
+
+<Endpoint method="GET" path="/api/integration/v1/store/entitlements" auth="Integration" scope="STORE_READ">
+`?player=<key>&include=points,loadout`。玩家拥有的内容，同时以签名令牌形式给出。
+</Endpoint>
+
+响应包含 `items`、可选的 `points` 和 `loadout`，以及 `token`、`ttl`、`alg`（`Ed25519`）、`publicKey`、`kid` 和 `keys`。令牌同样对积分和装备进行签名。未知的 `include` 取值返回 `400`；未知玩家什么都不拥有，返回 `200`。
+
+<Callout type="warning" title="验证令牌，而不只是 JSON">
+检查签名、`aud` 是否为**你的**凭据范围（见 [`GET /me`](/learn/api/integration#get-me)）、`sub` 是否为你查询的玩家，以及是否未过期。有效期约 300 秒。
+</Callout>
+
+在 Godot 游戏中，[`GSLoadoutSiteSource`](/learn/godot/addons/gs-store#游戏中的网站商店) 会完成这一切。
+
+## 验证密钥
+
+<Endpoint method="GET" path="/api/integration/v1/store/keys" auth="None">
+`{keys: [{kid, alg, publicKey, current}]}`，当前密钥排在最前。缓存 300 秒。
+</Endpoint>
+
+当令牌指定了你没有的 `kid` 时，重新获取。
+
+## 变更
+
+<Endpoint method="GET" path="/api/integration/v1/store/changes" auth="Integration" scope="STORE_READ">
+`?since=<cursor>` 返回权益发生变化的玩家。
+</Endpoint>
+
+响应为 `{ok, cursor, reset, more, players}`。不带 `since` 时只返回一个起始游标。每隔几秒轮询一次；如果 `more` 为 true，立即再次调用。`reset: true` 表示你的游标过旧（默认十分钟，网站可配置）或来自未来：请重新读取所有已连接的玩家。
+
+## 代玩家购买
+
+这些是应用 API 接口，用玩家自己的设备会话或网页游戏令牌调用，绝不使用集成凭据。
+
+| 接口 | |
+| --- | --- |
+| `GET /api/app/v1/store/front?appId=` 或 `?serverId=` | 店面、钱包和已拥有内容。登录可选。 |
+| `POST /api/app/v1/store/purchase` | `{itemId, idemKey, price, currency}`。新购买返回 `201`，重放返回 `200`。 |
+| `GET /api/app/v1/store/purchases` | 购买记录。仅限设备会话。 |
+| `GET` 和 `PUT /api/app/v1/store/loadout` | 各槽位装备的内容。头像穿戴物使用 `/api/app/v1/avatar/wearables`。 |
+
+`currency` 为 `POINTS`、`CREDITS` 或 `APP_POINTS`，`price` 是你向玩家展示的价格，因此在此期间发生变化的价格会以 `409` 拒绝。
+
+<Callout type="warning" title="失败时保留幂等键">
+`idemKey` 为 8 到 64 个 `A-Za-z0-9_-` 字符。遇到网络错误或 `5xx` 后，请用**相同**的键重试：换一个新键可能让玩家被扣两次费。
+</Callout>
+
+<Related>
+- [应用积分](/learn/api/integration/points)
+- [`gs-store`](/learn/godot/addons/gs-store)
+</Related>

@@ -1,0 +1,117 @@
+---
+title: "Bibliothèque"
+description: "Abonnements, installations et instantanés de téléchargement : ce que l’application garde synchronisé et ce qu’elle n’envoie délibérément jamais."
+order: 30
+source:
+  - src/types/app-api/contract.ts
+  - src/app/api/app/v1
+---
+
+## Abonnements
+
+<Endpoint method="GET" path="/api/app/v1/subscriptions" auth="Token">
+La bibliothèque, sous forme de delta ou de liste complète. Limité à 120 par minute.
+</Endpoint>
+
+Query : `since` (la dernière `revision` que vous avez reçue) et `limit` (de 1 à 200, 200 par défaut). La réponse est `{ items, removed, revision, full }`. `removed` liste les ids des abonnements à supprimer. Chaque élément porte `kind`, `itemId`, `name`, `description`, `image`, `webUrl`, `app`, les interrupteurs `autoUpdate`, `notifyUpdates` et `paused`, `viaCollectionId` (renseigné lorsqu’une collection l’a créé), `installable`, et `release` avec la `version` et le `file` (`url`, `size`, `sha256`, `name`) de la publication la plus récente.
+
+Trois types peuvent faire l’objet d’un abonnement, et cette liste fermée est structurante : `asset`, `mod`, `collection`. Un serveur ne s’installe pas ; un article n’est pas une chose dont un appareil conserve une copie.
+
+### Synchroniser avec un repère de révision
+
+La réponse porte une **révision** monotone, que l’application renvoie à sa prochaine interrogation. Le serveur répond avec tout ce qui a changé depuis.
+
+C’est ce qui permet à un appareil d’interroger chaque minute sans transférer toute la bibliothèque, et ce qui fait qu’un abonnement créé dans le **navigateur** apparaît sur l’ordinateur en une seule interrogation.
+
+Une réponse peut aussi se déclarer **complète** au lieu d’être un delta, ce qui indique à l’application qu’elle peut abandonner tout ce qu’elle détient et qui n’est pas dans la liste.
+
+<Callout type="info" title="Un abonnement peut ne pointer vers rien d’installable">
+Le fichier auquel un abonnement aboutit est **nullable**, car un abonnement survit à la publication pour laquelle il a été créé : un élément dont la seule publication est masquée ensuite garde un abonnement actif, et l’application doit l’afficher comme « rien à installer pour l’instant » plutôt que d’échouer à analyser toute la liste.
+</Callout>
+
+<Endpoint method="POST" path="/api/app/v1/subscriptions" auth="Token">
+S’abonner ou se désabonner. Limité à 60 par minute, durable.
+</Endpoint>
+
+```json
+{ "kind": "mod", "itemId": 123, "subscribed": true }
+```
+
+`subscribed` est facultatif et bascule l’état s’il est omis. La réponse est `{ subscribed, propagated, skipped }` : pour une collection, `propagated` indique combien d’abonnements à des éléments elle a créés (ou, au désabonnement, supprimés) et `skipped` combien elle n’a pas pu créer. Un élément auquel on ne peut pas s’abonner donne `400 not_installable` avec un message que l’application peut afficher tel quel ; un élément absent ou masqué donne `404 not_found`.
+
+<Endpoint method="POST" path="/api/app/v1/subscriptions/prefs" auth="Token">
+Préférences par abonnement. Limité à 60 par minute, durable.
+</Endpoint>
+
+Envoyez `kind`, `itemId` et n’importe lesquels des booléens `autoUpdate`, `notifyUpdates` et `paused` ; la réponse est `{ "ok": true }`. Les préférences d’un élément auquel vous n’êtes pas abonné donnent `404 not_found`.
+
+S’abonner à une collection crée des abonnements à des éléments en votre nom ; ceux-ci retiennent quelle collection les a créés, de sorte que le nettoyage est correct. Un élément peut se soustraire entièrement aux installations en un clic avec `subDisabled` : voir [Abonnements](/learn/account/subscriptions).
+
+## Installations
+
+<Endpoint method="GET" path="/api/app/v1/installs" auth="Token">
+Les sandbox des machines de ce compte, sous la forme `{ installs: [...] }`. Une query facultative `appId` restreint à un seul jeu. Limité à 120 par minute.
+</Endpoint>
+
+<Endpoint method="POST" path="/api/app/v1/installs" auth="Token">
+Créer une sandbox. Répond `201` avec l’installation. Limité à 20 par 5 minutes, durable.
+</Endpoint>
+
+`PATCH` sur le même chemin en met une à jour (60 par minute, durable) et `DELETE` la supprime (30 par 5 minutes, durable) avec `{ "deleted": true }`. Le corps de `POST` prend `appId`, `name` (de 1 à 64 caractères) et, facultativement, `description`, `gameVersion`, `loader`, `isDefault`, `strategy`, `environment` et un bloc `launch` contenant `args`, `env` et `options`. `PATCH` et `DELETE` identifient la sandbox par `id` dans le corps ; `PATCH` peut aussi vider `description`, `gameVersion` et `loader` avec `null`, et prend `playedSeconds` (jusqu’à un jour) à ajouter au temps de jeu de l’installation. Un jeu que l’application officielle ne sait pas gérer donne `400 app_unsupported`, plus de 50 installations pour un jeu `400 too_many`, et une installation qui n’est pas la vôtre ou qui n’existe pas `404 not_found`.
+
+<Endpoint method="POST" path="/api/app/v1/installs/items" auth="Token">
+Ajouter un élément à une installation.
+</Endpoint>
+
+Le corps est `installId`, `kind` (`asset`, `mod` ou `collection`), `itemId` et, facultativement, `enabled` et `order`. `PATCH` sur le même chemin modifie `enabled` ou `order` (240 par minute) et `DELETE` retire l’élément (120 par minute) ; `POST` est à 120 par minute, tous durables. Chacun répond avec l’installation entière mise à jour. Un élément ou une installation absents donnent `404 not_found`, et une installation contient au plus 1 000 éléments (`400 too_many`).
+
+Une installation, c’est un jeu, un ensemble d’éléments déployés et des options de lancement.
+
+### Stratégie de déploiement
+
+La manière dont l’application place les fichiers d’une sandbox devant le jeu :
+
+| Stratégie | |
+| --- | --- |
+| `direct` | Copie dans le dossier du jeu, en sauvegardant ce qu’elle a remplacé |
+| `hardlink`, `symlink` | Laissent le dossier du jeu constitué de pointeurs |
+| `usvfs` | Interception d’API à l’exécution : déclarée, pas encore implémentée |
+
+Le serveur accepte `direct`, `hardlink`, `symlink` et `usvfs` et utilise `hardlink` par défaut ; une valeur qu’il ne reconnaît pas n’est **pas fatale pour l’application** : elle revient à sa propre valeur par défaut. C’est ce qui permet à une nouvelle stratégie d’arriver dans l’application avant d’arriver ici.
+
+### Environnement
+
+`client`, `server` ou `shared` (`client` par défaut). Ce n’est pas décoratif : il détermine quels mods sont proposés pour la sandbox et quelles options propres au jeu sont affichées. Un serveur dédié et le jeu d’un joueur sont les mêmes fichiers agencés différemment, et un gestionnaire incapable de les distinguer propose à tout le monde les deux moitiés de chaque liste.
+
+`shared` accepte les deux, ce que signifie l’environnement `ALL` d’un mod.
+
+### Options de lancement
+
+Chaque champ est facultatif et chacun a un sens « ne rien changer ». Ce sont `graphics` (`default`, `low`, `medium`, `high`, `ultra`), `windowMode` (`default`, `windowed`, `borderless`, `fullscreen`), `width`, `height`, `monitor`, `fpsLimit` (0 pour aucune), `vsync`, `memoryMb`, `hideOnLaunch` et `confirmUpdates`, chacun vérifié en plage, à côté de `launch.args` (jusqu’à 64) et `launch.env`. L’installation de très loin la plus courante ne surcharge rien, et un lanceur qui impose en silence 1920×1080 à quelqu’un qui n’a rien demandé est pire qu’un lanceur sans aucun réglage.
+
+Ce que chaque clé **signifie** pour un jeu donné est décidé par le plugin de lancement de ce jeu, pas par cette API.
+
+## Téléchargements
+
+<Endpoint method="GET" path="/api/app/v1/downloads" auth="Token">
+Ce que télécharge chacun des appareils de cet utilisateur, sous la forme `{ devices: [...] }`, les plus récemment entendus en premier et au plus 25. Chaque appareil a un `deviceName`, `isThisDevice`, les compteurs `active`, `queued`, `paused`, `failed` et `finished`, `speedBps`, `remainingBytes`, jusqu’à 25 `items` (`id`, `label`, `status`, `done`, `total`, `speedBps`) et `updatedAt`. Limité à 120 par minute.
+</Endpoint>
+
+<Endpoint method="POST" path="/api/app/v1/downloads" auth="Token">
+L’application signale sa file d’attente (répond `{ "ok": true }`). Limité à 600 par 5 minutes.
+</Endpoint>
+
+La ligne est indexée sur le jeton : deux machines font donc deux lignes, et la déconnexion de l’une supprime sa ligne. Une session non liée à un appareil donne `400 no_device`, et un appareil déconnecté depuis `401 no_device`. `DELETE` sur le même chemin vide les lignes du compte (`{ "cleared": true }`, 60 par 5 minutes).
+
+Quelqu’un lance un modpack de 40 Go sur son ordinateur puis veut savoir, depuis son téléphone, s’il est terminé. Il n’y a pas d’autre moyen d’y répondre : seule l’application le sait, et elle n’est pas joignable en dehors de la machine où elle tourne. Elle le signale donc, et ceci conserve la dernière chose qu’elle a dite.
+
+<Callout type="warning" title="C’est un instantané d’affichage, pas une file d’attente">
+Il ne pilote jamais un téléchargement. La file d’attente vit sur l’appareil et fait autorité pour tout ; ceci est écrasé à chaque signalement et peut être perdu sans risque.
+</Callout>
+
+Notez ce qu’une ligne de téléchargement ne porte **pas** : ni URL, ni chemin de fichier, ni identifiant d’appareil au-delà du nom que l’utilisateur a donné à la machine. Un chemin placerait le nom d’utilisateur et l’organisation des disques de quelqu’un dans une ligne.
+
+<Related>
+- [Abonnements et application](/learn/account/subscriptions)
+- [Collections](/learn/content/collections)
+</Related>

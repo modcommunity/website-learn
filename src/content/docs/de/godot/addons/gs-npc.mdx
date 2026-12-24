@@ -1,0 +1,115 @@
+---
+title: "gs-npc"
+description: "Was ein NPC ist: ein Katalog, prüfbar ohne eine Szene zu laden, ein Populationsbudget, Wahrnehmung, die sich auf ein Ziel festlegt, und Navigation, erzeugt aus den Konstanten, aus denen eine per Code gebaute Karte gezeichnet wurde."
+navTitle: "gs-npc"
+order: 320
+badge: new
+keywords:
+  - "npc"
+  - "ai"
+  - "bots"
+  - "navigation"
+  - "navmesh"
+  - "pathfinding"
+  - "perception"
+  - "cover"
+  - "population"
+source:
+  - dev02:godot/gs-npc/README.md
+---
+
+`gs-npc` ist die NPC-Schicht: ein Katalog von Definitionen, ein Spawner mit Populationsbudget und Obergrenze pro Art, Wahrnehmung, Gesundheit, an gs-combat übergeben, wenn vorhanden, und ein Navigationsgraph. Eine 2D-Welt ist seine XZ-Ebene, deshalb laufen Sinne, Steering und Navigation dort unverändert.
+
+Benötigt `gs-core`.
+
+## Verwendung
+
+```gdscript
+var npcs := GSNpcSpawner.new()
+npcs.authoritative = true                       # on the server only
+npcs.catalogue = catalogue
+npcs.limits = GSNpcLimits.new()
+npcs.world_ref = GSNodeRef.of_path(^"../World")
+add_child(npcs)
+
+npcs.set_nav_data(load("res://maps/pg_lobby.nav.tres"))   # once per map change
+
+# Every simulated tick:
+npcs.set_candidates(players_as_candidates())
+npcs.tick(delta)
+```
+
+<Details title="Beispiel: eine Definition und ein Brain">
+
+```gdscript
+var zombie := GSNpcDef.make(&"zombie", "res://npcs/zombie.tscn")
+zombie.brain_script_path = "res://npcs/zombie_brain.gd"   # a PATH, never a class name
+zombie.faction = &"hostile"
+zombie.max_health = 100.0
+zombie.sight_range = 30.0
+zombie.hearing_range = 12.0
+zombie.meta = {"speed": 3.4}
+catalogue.add(zombie)
+```
+
+```gdscript
+extends "res://addons/gs_npc/runtime/gs_npc_brain.gd"
+
+func _npc_think(delta: float) -> void:
+    if not npc.has_target():
+        return
+    steer_along_path(target_position(), tune(&"speed", 3.0), delta)
+```
+
+</Details>
+
+<Callout type="warning" title="Serverautoritativ und nicht vorhergesagt">
+Die Position eines NPC ist das Ergebnis eines Pathfinders, eines Steering-Durchlaufs und bei Rigid-Body-NPCs eines Physiksolvers, nichts davon ist über Rechner hinweg reproduzierbar. Dem Server gehört jeder NPC; ein Client zeichnet, was ihm gesagt wird, einige Dutzend Millisekunden verzögert interpoliert.
+</Callout>
+
+## Wahrnehmung legt sich auf ein Ziel fest
+
+Hysterese und eine Schonfrist, statt jeden Tick den nächsten Kandidaten neu zu wählen. Ein NPC, der ständig neu bewertet, flackert zwischen zwei nah beieinander stehenden Spielern und beendet gegen keinen einen Angriff.
+
+## Navigation
+
+Die Karten, für die das geschrieben wurde (die der Spiele mit NPCs), werden per Code aus Konstanten gebaut, es gibt also keine modellierte Geometrie, aus der ein `NavigationMesh` gebacken werden könnte. `GSNpcNavBuilder` erzeugt einen Punktgraphen aus denselben Konstanten wie die Geometrie, und `GSNpcNavData.source_digest` ist das, was eine Suite vergleicht, um eine verschobene Karte mit unverschobenem Graphen zu erkennen.
+
+Ein Spiel mit modellierter Geometrie sollte stattdessen Godots `NavigationRegion3D` nutzen, und nichts hier hindert daran: Ein Spawner ohne Nav-Daten spawnt überall, und ein Brain mit `NavigationAgent3D` findet damit Pfade.
+
+Was der Graph über A* hinaus kann, abgeschaut bei Recast & Detour und zwanzig Jahren Navigation-Mesh-Praxis:
+
+| | |
+| --- | --- |
+| Glättung | Ein Zwei-Meter-Raster kann nur in acht Richtungen drehen, ein Pfad durch einen offenen Raum ist also eine sichtbare Treppe. `find_smooth_path` entfernt Ecken, die die Welt nicht hat. Standardmäßig an. |
+| Bereiche | Ein Punkt kann Wasser, Gefahr oder Türdurchgang sein. `GSNpcNavFilter` gibt einem Bereich Kosten, sodass ein NPC den Teich umgeht und durchwatet, wenn Umgehen schlechter ist. |
+| Flags | Ducken, Springen, Meiden, Tür. `nav_exclude_flags` sagt, was eine NPC-Art nicht nutzen kann: Ein Kriechtunnel ist eine Tatsache der Karte, ob er ein Durchgang ist, eine Tatsache des NPC. |
+| Teilpfade | Ein unerreichbares Ziel liefert den besten Pfad darauf zu, und `GSNpcPath.partial` sagt es. Ihm zu folgen ist richtig; zu glauben, er komme an, nicht. |
+| Deckung | Wandpositionen und -ausrichtungen werden beim Erzeugen erfasst, sodass ein Brain fragen kann „wo verstecke ich mich davor“; eine Laufzeit, der ein Graph übergeben wird, kann die Karte nicht raycasten, aus der er kam. |
+
+```gdscript
+var filter := GSNpcNavFilter.new()
+filter.set_area_cost(GSNpcNavData.AREA_WATER, 6.0)
+graph.filter = filter
+
+var path := graph.find_smooth_path(from, to, 2.0, true)   # smoothed, may be partial
+var spot := nav.cover_position_from(npc.position(), enemy_position)
+```
+
+Die native Suche ist Standard: `find_path` läuft mit `AStar3D` (eins pro Filtersignatur, beim ersten Gebrauch gebaut), was die Pfadsuchen einer vollen Welle von den meisten Teilen eines Ticks auf einen Bruchteil einer Millisekunde brachte. `use_native_search = false` behält die Skriptsuche, die die Suite als Referenz nutzt. `can_walk_straight` tastet nicht breiter als drei Viertel eines Rasterabstands, sodass Glätten keine Hindernisecke mehr schneidet, und `GSNpcSpawner.smooth_horizon` glättet nur die ersten Punkte eines Pfads (0, Standard, alles), weil ein Verfolger lange vor dem Ende neu plant. Einem Verfolger, der in einen Türpfosten gedrückt wird, den sein geglätteter Pfad streifte, kann man `GSNpcPath.go_rough(now, seconds)` sagen: ungeglättete Ecken und ein Ankunftsradius von einem halben Meter für einige Sekunden.
+
+## Seeds gelten pro Spawn, nicht pro Objekt
+
+Jeder NPC hat ein `GSNpcInstance.seed` (API 2), vom Spawner gesetzt, bevor das Brain bindet, sodass schon die erste Entscheidung es sieht. Es stammt aus `GSNpcSpawner.seed_base` (aus dem Seed der Session setzen, damit ein Replay den des aufgezeichneten Laufs bekommen kann; bei null trifft jeder Server für dieselbe Spawnfolge dieselben Entscheidungen) und der Spawnzahl des Spawners, oder aus der Zahl des Spiels, wenn `seed_source` eine liefert, meist die Entity-id des NPC. **Gib nie `get_instance_id()` zurück:** Eine Objekt-id der Engine hängt davon ab, wie viele Objekte der Prozess zuvor erzeugt hat, wodurch zwei Server, die dieselbe Runde laufen lassen, auseinanderliefen. `instance_id` bleibt die Identität, nach der alles schlüsselt; das Seed ist nur für Entscheidungen.
+
+Der Spawner hält jede Szene und jedes Brain, die er lädt, und `warm()` lädt beim Kartenladen die aller Arten, weil der erste Spawn einer Art früher mitten im Spiel eine Skriptkompilierung kostete.
+
+## Drei Addons, mit Absicht
+
+**gs-npc** ist, was ein NPC ist. [**gs-npc-ai**](/learn/godot/addons/gs-npc-ai) ist, wie einer entscheidet. [**gs-npc-ai-director**](/learn/godot/addons/gs-npc-ai-director) ist Population und Tempo. Ein Spiel, das einen Katalog und ein Budget will, installiert keine Entscheidungsengine, die es nicht nutzt.
+
+<Related>
+- [gs-npc-ai](/learn/godot/addons/gs-npc-ai) · [gs-npc-ai-director](/learn/godot/addons/gs-npc-ai-director)
+- [gs-combat](/learn/godot/addons/gs-combat): wohin der Schaden eines NPC geht, wenn vorhanden
+- [gs-spawn](/learn/godot/addons/gs-spawn): das andere, das entscheidet, wo etwas erscheint
+</Related>

@@ -1,0 +1,131 @@
+---
+title: "gs-log"
+description: "A camada de destinos para o GSLog do gs-core — um ficheiro rotativo, um anel em memória, syslog, uma tabela de banco de dados ou um coletor hospedado, com filtragem, redação e agrupamento feitos uma vez à frente de todos."
+navTitle: "gs-log"
+order: 12
+badge: new
+keywords:
+  - "logging"
+  - "log"
+  - "sink"
+  - "syslog"
+  - "Loki"
+  - "Datadog"
+  - "Seq"
+  - "OpenTelemetry"
+  - "Sentry"
+  - "redaction"
+  - "rate limit"
+source:
+  - dev02:godot/gs-log/README.md
+  - dev02:godot/gs-log/CLAUDE.md
+  - dev02:godot/gs-log/docs/design.md
+  - dev02:godot/gs-log/docs/wiring.md
+---
+
+Todos os outros addons da coleção já chamam `GSLog`. Este decide para onde esses registos realmente vão.
+
+Requer `gs-core`.
+
+```gdscript
+var router := GSLogRouter.new()
+router.set_context({"service": "fc", "env": "prod", "host": "eu-1"})
+
+router.targets.append(GSLogTargetFile.new("user://logs", "fc"))
+router.targets.append(GSLogTargetMemory.new(512))   # the console, and bug reports
+
+add_child(router)                                    # starts on _ready
+```
+
+<Callout type="info" title="`GSLog` é a porta de entrada e não muda">
+Centenas de ficheiros da família chamam `GSLog.info(...)`, e nenhum deles muda. O gs-log se conecta como **destino** e assume a outra metade da questão: o que acontece com um registo depois de emitido. Não há autoload — coloca um `GSLogRouter` onde quiser um.
+</Callout>
+
+## Por que isto é um addon e não quatro linhas de `FileAccess`
+
+O log de um servidor dedicado é um artefato operacional: administradores fazem grep nele, decisões de moderação se justificam por ele, e numa máquina sem ecrã é a única interface que existe. Assim que roda mais de um servidor, as perguntas úteis deixam de poder ser respondidas por um ficheiro numa máquina.
+
+Tudo o que torna enviá-los a algum lugar *seguro*, e não apenas possível, é igual para todo destino, e é isso que este addon é:
+
+<Params>
+  <Param name="Uma enxurrada não pode tornar-se uma falha geral">
+    O log que um servidor produz sob ataque não é o normal: um pacote malformado em loop transforma uma linha por segundo em dez mil, todas idênticas. O gs-log as colapsa numa linha e uma contagem, limita a taxa por canal e diz claramente quantas suprimiu.
+  </Param>
+  <Param name="Uma fila tem de ter limite">
+    Um coletor some, o jogo continua a registar e quarenta minutos depois o servidor é morto por falta de memória — pelo próprio log. Toda fila tem um limite em registos *e* em bytes, uma política de descarte e um registo do que descartou.
+  </Param>
+  <Param name="Os segredos não podem sair">
+    Um ficheiro numa máquina de um administrador pode guardar um ticket de sessão; um serviço hospedado com interface web e noventa dias de retenção não pode, nem o relato de bug que alguém cola num rastreador público. A redação acontece uma vez, à frente de todo destino.
+  </Param>
+  <Param name="Um coletor morto não pode custar frames">
+    Uma requisição em voo, um circuito que abre após falhas repetidas, e um lote que nunca poderá ser aceito é descartado em vez de tentado para sempre atrás de cada registo enfileirado depois.
+  </Param>
+</Params>
+
+## Níveis são uma promessa, não um botão de volume
+
+| Nível | Significa | Quem deve agir |
+| --- | --- | --- |
+| `TRACE` | Detalhe por frame, pacote, entidade | Ninguém. Está depurando agora. |
+| `DEBUG` | Uma decisão ou transição de estado | Você, depois, relendo. |
+| `INFO` | Algo que um administrador gostaria de guardar | Ninguém. É o registo. |
+| `WARN` | Recuperável, e alguém deve olhar algum dia | Alguém, em algum momento. |
+| `ERROR` | A operação falhou | Alguém, hoje. |
+| `FATAL` | O processo não pode continuar | Alguém, agora. |
+
+O valor de `ERROR` está inteiramente em nunca ter significado *"um jogador digitou um comando desconhecido"*.
+
+<Callout type="warning" title="`FATAL` é reservado, e é uma promessa">
+Significa que o boot falhou, que o listener não abriu, que o estado de que o processo precisa sumiu — não "um erro muito ruim". A promessa é que um desligamento vem em seguida, e ela só vale algo porque é feita raramente: há exatamente **um** `FATAL` em toda a família. O gs-log cumpre sua parte e **descarrega todo destino assim que um chega**, porque um registo ainda num buffer quando o processo vai embora é um registo que ninguém lerá. `log test fatal` é recusado pelo mesmo motivo.
+</Callout>
+
+O nível está em toda linha, em todo formato, sempre:
+
+```
+2026-09-14T04:59:08.051Z inf server   booting hostname="fc" port=27015 slots=16
+2026-09-14T04:59:09.114Z WRN vote     could not open the vote yet reason=time
+```
+
+Três caracteres de largura fixa, para que a coluna de mensagens se alinhe num paredão delas e o olho ache as maiúsculas sem ler.
+
+No banco de dados são **duas colunas** — `level` como inteiro para ordenar e filtrar, `level_name` ao lado para ler. Ordenar só pelo nome dá `ERROR < FATAL < INFO < WARN`: alfabético, e quase exatamente a ordem errada.
+
+## Para onde os registos podem ir
+
+| Destino | Para |
+| --- | --- |
+| `GSLogTargetFile` | O ficheiro rotativo que todo servidor dedicado tem. Formato legível ou linhas JSON. |
+| `GSLogTargetMemory` | Um buffer circular: o console do jogo, a saída de `status`, relatos de bug e os rastros anexados a uma falha. |
+| `GSLogTargetSyslog` | RFC 5424 sobre UDP ou TCP. Já escuta em todo host Linux e não precisa de conta. |
+| `GSLogTargetSql` | Uma tabela, por qualquer driver com `execute(sql, params)`. Inserts em lote, eliminação por retenção e uma consulta de cauda. |
+| `GSLogTargetHttp` | Tudo o que é hospedado, com um `GSLogFormat` decidindo os bytes. |
+
+## Formatos de envio
+
+| Formato | Notas |
+| --- | --- |
+| `GSLogFormatNdjson` | Um objeto JSON por linha. O que todo agente, pipeline e receptor escrito à mão aceita. **Comece aqui.** |
+| `GSLogFormatLoki` | A API de push do Grafana Loki, com rótulos mantidos de propósito com baixa cardinalidade. |
+| `GSLogFormatElastic` | Elasticsearch e OpenSearch via `_bulk` — e ele verifica o corpo, porque essa API responde `200` quando rejeitou tudo. |
+| `GSLogFormatSplunk` | O HTTP Event Collector. |
+| `GSLogFormatDatadog` | A ingestão de logs v2. |
+| `GSLogFormatSeq` | Seq, em CLEF. O desta lista que uma comunidade consegue hospedar sozinha numa tarde. |
+| `GSLogFormatGelf` | O GELF do Graylog sobre HTTP. |
+| `GSLogFormatOtlp` | Logs do OpenTelemetry sobre OTLP/HTTP. Aponte para um coletor e distribua dali. |
+| `GSLogFormatSentry` | Rastreamento de erros em vez de coleta de logs: só os registos graves viram eventos, e o buffer circular fornece os rastros. |
+
+Adicionar outro é um ficheiro pequeno — montar o corpo, nomear o caminho e o cabeçalho, dizer como é uma resposta bem-sucedida.
+
+## O comando `log`
+
+`GSLogCommands` tem o formato que o `GSConsoleBridge` do [gs-console](/learn/godot/addons/gs-console) aceita por duck typing, então se conecta a um console de cliente ou servidor sem o gs-log depender de nenhum:
+
+```gdscript
+console.add_source(GSConsoleBridge.wrap(GSLogCommands.new(router), "log"))
+```
+
+<Related>
+- [gs-core](/learn/godot/addons/gs-core) — onde o próprio `GSLog` vive
+- [gs-console](/learn/godot/addons/gs-console)
+- [gs-server](/learn/godot/addons/gs-server) — o único processo com um log que vale a pena acompanhar
+</Related>

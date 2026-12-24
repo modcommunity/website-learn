@@ -1,0 +1,132 @@
+---
+title: "Relais de discussion"
+description: "Relayer la discussion en jeu vers le site, réinjecter la discussion du site dans le jeu, et indiquer au site quelles commandes de console votre serveur accepte."
+order: 20
+badge: updated
+keywords:
+  - "relay"
+  - "chat"
+  - "commands"
+  - "slash commands"
+  - "composer"
+source:
+  - docs/api/integration-api.md
+  - src/app/api/integration/v1/chat/commands
+  - src/types/integration/ingest.ts
+---
+
+Sans relais, la conversation d'une party reste dans un salon qu'aucun des joueurs du match ne peut voir. Ces deux points de terminaison bouclent la boucle.
+
+## Discussion en jeu → le site
+
+<Endpoint method="POST" path="/api/integration/v1/chat" auth="Integration" scope="CHAT_WRITE">
+Relayer une ligne de la discussion en jeu.
+</Endpoint>
+
+```json
+{
+  "partyId": "4471",
+  "player": { "name": "Ashley", "steamId": "76561198000000000" },
+  "body": "nice shot",
+  "ts": 1753822850
+}
+```
+
+`player.name` est requis (1 à 128 caractères), `steamId` et `gameId` sont facultatifs, et `body` compte au moins un caractère et au plus la limite de message de discussion du site (4 000 par défaut). La réponse est `{ "ok": true, "id": "8815" }`, l'id de la ligne publiée.
+
+Omettez `partyId` pour publier plutôt dans le salon de relais en jeu **propre au serveur**. Cette forme exige des identifiants à portée serveur ; tout autre type est refusé avec `403`. Un `serverId` n'est pas nécessaire et, si vous en envoyez un, il doit s'agir du serveur de vos propres identifiants. Avec un `partyId`, les vérifications habituelles de party s'appliquent (`403` hors de votre serveur ou application, `404`, `409` une fois la party terminée).
+
+<Callout type="warning" title="Le corps est du texte brut et il est échappé à l'entrée">
+Il est rendu par le même pipeline Markdown que le reste du site, et n'importe qui sur votre serveur peut écrire dans votre zone de discussion : un joueur ne doit donc pas pouvoir publier ici une image, une intégration ou un titre en le tapant en jeu.
+</Callout>
+
+Un auteur que nous ne pouvons pas identifier garde son nom en jeu et ne mène nulle part. **Un message n'est jamais affiché comme venant d'un membre du site, sauf si nous en avons réellement résolu un.**
+
+## Le site → dans le jeu
+
+<Endpoint method="GET" path="/api/integration/v1/chat/outbound" auth="Integration" scope="CHAT_READ">
+Les lignes tapées sur le site qui doivent être injectées dans le jeu.
+</Endpoint>
+
+```
+GET /api/integration/v1/chat/outbound?since=8813&limit=50
+```
+
+`since` est un id de message et `limit` va de 1 à 100 (50 par défaut). Les messages reviennent du plus ancien au plus récent, et `newest` est l'id à envoyer comme `since` la prochaine fois, ou `null` quand il n'y en a aucun (également quand le serveur n'a pas encore de salon de relais).
+
+```json
+{
+  "ok": true,
+  "messages": [
+    {
+      "id": "8814",
+      "at": "2026-07-29T20:41:02.000Z",
+      "author": "Ashley",
+      "authorId": "clx…",
+      "body": "rotating to B",
+      "muted": false
+    }
+  ],
+  "newest": "8814"
+}
+```
+
+**Identifiants à portée serveur uniquement** ; tout autre type reçoit `403`. Sert le salon de relais propre au serveur **plus** le salon de toute party en cours sur ce serveur.
+
+### Le curseur est un id, pas un horodatage
+
+Interrogez avec l'`id` le plus élevé que vous avez déjà injecté. Deux messages peuvent partager une milliseconde, et un curseur par horodatage sauterait ou redistribuerait une ligne.
+
+Une page contient les `limit` lignes **les plus récentes** après `since`, pas les plus anciennes. Si plus de `limit` lignes sont arrivées depuis votre dernière interrogation, les plus anciennes sont sautées : interrogez assez souvent pour qu'une page couvre l'écart, ou portez `limit` à 100.
+
+L'appeler **sans** `since` renvoie la page la plus récente, de sorte qu'un mod fraîchement redémarré ne rejoue pas tout l'historique dans le jeu.
+
+### Ce qui revient
+
+Uniquement les messages écrits sur le site. Les lignes venues *du* jeu sont exclues (les renvoyer créerait une boucle), tout comme les lignes système, qui relèvent de notre propre comptabilité et ne signifient rien en jeu. Les messages supprimés et masqués sont exclus aussi.
+
+`author` est le nom de l'auteur sur le **site**, pour que vous puissiez étiqueter la ligne en jeu comme venant du site plutôt que d'un joueur présent à côté.
+
+`muted: true` signifie que l'auteur n'était pas dans la party quand il l'a écrit. Le site les affiche en grisé, et vous voudrez peut-être aussi les ignorer ou les atténuer.
+
+## Indiquer au site les commandes que vous acceptez
+
+<Endpoint method="POST" path="/api/integration/v1/chat/commands" auth="Integration" scope="CHAT_WRITE">
+Ce que ce serveur accepte comme commandes de console, pour que l'éditeur de discussion du site puisse les proposer quand un membre tape `/`. **Identifiants à portée serveur uniquement.**
+</Endpoint>
+
+La liste vient du serveur parce que seul le serveur la possède. Un membre qui tape `/` dans une discussion de jeu relayée tape sur une machine que nous ne contrôlons pas, dont la table de commandes dépend du jeu chargé et des modules installés par l'exploitant ; une liste codée en dur ici serait périmée dès le premier changement de l'un ou de l'autre.
+
+<Params>
+  <Param name="commands" type="array" required>
+    Jusqu'à 256, et le champ doit être présent. Chacune a un `name` (un seul mot de lettres, chiffres et `_ . + -`, 64 caractères au plus, sans préfixe), et éventuellement `usage` (`<map_id>`, `[reason]`, 128 au plus), une `description` d'une ligne (256 au plus), `chatAllowed` (un booléen, `false` s'il est omis) et `permission` (64 au plus).
+  </Param>
+  <Param name="prefix" type="string">
+    Le préfixe que les membres tapent devant, 4 caractères au plus, **pour le libellé du menu uniquement**. Le déclencheur propre au site est `/` et reste `/` quoi que dise ce champ : il s'agit de ce que fait le clavier d'un membre, pas de ce que votre serveur analyse. Un serveur dont le préfixe est `!` obtient quand même un menu `/` ici et reçoit la ligne attendue, car le relais écrit le préfixe à l'entrée.
+  </Param>
+</Params>
+
+<Callout type="warning" title="Rien de ce que vous envoyez ici n'est une autorisation">
+Votre serveur décide à chaque fois, selon son propre fichier d'administration, de ce qu'un membre donné peut exécuter. `permission` et `chatAllowed` sont du **texte pour le menu**. Un rapport prétendant qu'une commande n'exige rien n'accorde donc rien, et c'est cette propriété qui rend sûr le fait d'accepter cette liste d'un programme externe.
+</Callout>
+
+La charge est **absolue, pas incrémentielle** : elle remplace ce que nous détenons. Une commande retirée par un exploitant doit disparaître du menu, et une fusion ne peut pas l'exprimer. Une liste vide est la façon dont un serveur désactive le menu.
+
+Deux choses se passent de notre côté et méritent d'être connues. Les noms sont dédupliqués sans tenir compte de la casse avant l'écriture, si bien qu'une charge nommant `map` et `Map` ne fait pas échouer tout le lot ; sinon un exploitant lirait « le site refuse ma liste de commandes » au lieu de « vous en avez indiqué une deux fois ». Et le remplacement est une seule transaction : un serveur qui envoie un rapport pendant qu'un membre a le menu ouvert ne peut jamais lui montrer une liste vide puis une liste pleine.
+
+Des identifiants à portée application sont refusés avec un `403` : ils couvrent tous les serveurs de l'application, et une liste de commandes publiée sous eux n'appartiendrait à aucun serveur. La réponse est `{ "ok": true, "count": 12 }`, le nombre de commandes conservées après suppression des doublons.
+
+## Conservation
+
+La discussion relayée n'a **aucun plafond par rapport**, et ce n'est pas un oubli : relayer est *la raison d'être* du point de terminaison, la seule limite honnête est donc votre débit de requêtes.
+
+Elle est bornée par l'autre bout : une tâche de purge élague les lignes relayées selon une fenêtre de conservation, 30 jours par défaut.
+
+<Callout type="warning" title="Ne considérez pas le relais de discussion comme un stockage durable">
+Si une ligne compte au-delà du salon où elle a été dite, gardez-en votre propre copie.
+</Callout>
+
+<Related>
+- [Parties](/learn/api/integration/parties)
+- [Intégrer un jeu](/learn/parties/integration)
+</Related>

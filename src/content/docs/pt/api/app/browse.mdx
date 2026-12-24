@@ -1,0 +1,117 @@
+---
+title: "Explorar"
+description: "Um único formato de linha para cada tipo de conteúdo, o conjunto completo de filtros, paginação por cursor e as facetas que preenchem um painel de filtros."
+order: 20
+source:
+  - src/types/app-api/contract.ts
+---
+
+<Endpoint method="GET" path="/api/app/v1/browse" auth="Optional">
+Explore qualquer tipo de conteúdo. Um único formato de resposta, seja qual for o tipo.
+</Endpoint>
+
+O token é opcional: uma aplicação sem sessão explora as mesmas linhas públicas, e o token serve para contar o limite (300 por minuto, dimensionado para um endereço partilhado) e para resolver `mine`. `mine` sem token não tem nada a que se resolver e não filtra nada.
+
+## Uma linha para cada tipo
+
+A aplicação desenha uma única grelha, por isso cada tipo (asset, mod, servidor, mapa, artigo, comunidade, coleção, utilizador) regressa no **mesmo formato de resumo**. Normalizar no servidor é o único sítio onde isso pode ser feito uma só vez.
+
+Um servidor leva ainda um bloco em direto; os outros tipos não.
+
+## Filtros
+
+Todos os filtros são opcionais, e **os filtros que um tipo não consegue exprimir são ignorados em vez de recusados**. Um painel de filtros que sobrevive a uma mudança de tipo vale mais do que um `400`.
+
+### Em todo o lado
+
+| Parâmetro | |
+| --- | --- |
+| `kind` | Obrigatório: `asset`, `mod`, `server`, `serverMap`, `article`, `community`, `collection` ou `user` |
+| `search` | Texto livre, até 128 caracteres |
+| `apps` | Ids de aplicações, no máximo 50 |
+| `categories` | Ids de categorias, no máximo 50 |
+| `tags` | Ids de etiquetas, no máximo 50 |
+| `tagsOr` | **E entre etiquetas por predefinição**; `true` muda para QUALQUER |
+| `communityId` | |
+| `ownerId` | |
+| `nsfw`, `archived` | |
+| `mine` | Os itens do próprio utilizador com sessão. Resolvido no servidor a partir do token e prevalece sobre um `ownerId` explícito |
+| `environment` | `ALL` / `SERVER` / `CLIENT`: mods e assets |
+
+As etiquetas combinam-se com E por predefinição porque os chips da aplicação se leem como «todas estas».
+
+### Apenas servidores
+
+| Parâmetro | |
+| --- | --- |
+| `onlineOnly` | |
+| `mapName` | Correspondência parcial no mapa atual |
+| `countries` | Ids de países, de `/facets`, no máximo 50 |
+| `os` | `WINDOWS` / `LINUX` / `MAC` |
+| `password`, `secure`, `isOfficial` | |
+| `hideEmpty`, `hideFull` | |
+| `minUsers`, `maxUsers` | **População** atual |
+| `minSlots`, `maxSlots` | **Capacidade**, com nomes diferentes para não as confundir |
+| `wasOnline` | Visto online dentro da janela de inatividade |
+| `adultAges` | Restringir a servidores cuja **comunidade** declara uma destas idades mínimas (`NONE`, `ADULT_18`, `ADULT_21`, …), no máximo 8 |
+
+<Callout type="warning" title="`wasOnline` não é `já alguma vez esteve online`">
+Significa «visto online dentro da janela de remoção por inatividade». O próprio campo do site tem o mesmo aviso.
+</Callout>
+
+`adultAges` **apenas inclui, nunca é uma lista de eliminação**: um array vazio ou ausente não aplica qualquer restrição. Nada aqui verifica a idade de ninguém; respeita o que uma comunidade diz sobre si própria. Consulte [Comunidades](/learn/content/communities).
+
+### Ordenação e paginação
+
+| Parâmetro | Predefinição |
+| --- | --- |
+| `sort` | `createdAt`. Também `lastEdit`, `name`, `views`, `downloads`, `rating`, `reviews`, `favorites` e, para servidores, `curUsers`, `maxUsers`, `avgUsers`, `bots`, `map`, `lastOnline`, `lastScanned` |
+| `sortDir` | `desc` |
+| `timeRange` | `all`; também `24h`, `7d`, `30d` |
+| `limit` | 30, de 1 a 50 |
+| `cursor` | — |
+
+Uma ordenação que um tipo não suporta é ignorada em vez de recusada, e `players` é a grafia antiga de `curUsers`, ainda aceite porque as aplicações instaladas continuam a enviá-la. **Apenas paginação por cursor.** As grelhas da aplicação são infinitas, nunca numeradas.
+
+```json
+{
+  "items": [ ],
+  "nextCursor": "…",
+  "total": 1284
+}
+```
+
+`nextCursor` é `null` no fim. `total` está presente quando o backend o consegue calcular a baixo custo e é `null` caso contrário: é uma cortesia, não um contrato.
+
+### Booleanos numa cadeia de consulta
+
+Cada indicador booleano aqui é de **ativação explícita**, pelo que tudo o que não seja afirmativo é lido como falso. É propositado: uma conversão ingénua leria a cadeia `"false"` como `true`, exatamente a predefinição errada para um filtro.
+
+## Facetas
+
+<Endpoint method="GET" path="/api/app/v1/facets" auth="Optional">
+Facetas da barra lateral, para que os filtros da aplicação sejam preenchidos com dados reais em vez de uma lista fixa. Recebe `kind` como parâmetro de consulta (obrigatório) e está limitado a 120 por minuto.
+</Endpoint>
+
+Devolve `apps`, `categories` e `countries`, cada um com um `count` para esse tipo. Não há faceta de etiquetas. Os tipos sem jogo (comunidades, coleções, utilizadores) não recebem aplicações, e só os servidores recebem países, limitados aos que alojam pelo menos um. A configuração de consulta de que a aplicação precisa para sondar os servidores de um jogo **não** está aqui: é o bloco `query` no resumo de cada servidor (`protocols`, `timeoutMs`, `swapGamePort`, `portOffset`), que é `null` quando o jogo não declara qualquer protocolo ou o dono ocultou os detalhes de rede.
+
+## Um item
+
+<Endpoint method="GET" path="/api/app/v1/content/{kind}/{id}" auth="Optional">
+A página completa de um único item. Limitado a 300 por minuto. Um tipo desconhecido ou um id que não se resolve dá `404 not_found`.
+</Endpoint>
+
+Os dados de detalhe incluem um `summary` **idêntico byte a byte à linha de exploração desse item**, pelo que uma aplicação que veio de uma grelha não tem de conciliar duas versões da mesma coisa.
+
+Além do resumo, traz versões, multimédia, ligações e dependências.
+
+### As dependências regressam reduzidas
+
+Uma dependência é um nome, um id, algo para desenhar e o **tipo de ligação**, não um resumo completo. A aplicação mostra-as como lista e usa-as para responder a uma pergunta (*do que mais preciso, e vai haver algum conflito?*), pelo que uma linha de cartão triplicaria os dados para um ecrã que não mostra nada disso. Tocar numa navega por tipo e id, o que obtém a linha real.
+
+O tipo de ligação é transmitido precisamente porque juntar todas as ligações em «dependências» transforma *«estes dois não podem ser instalados em conjunto»* em *«instale este também»*. Consulte [Dependências](/learn/content/relations/dependencies).
+
+<Related>
+- [Biblioteca](/learn/api/app/library)
+- [Itens de conteúdo](/learn/content)
+</Related>

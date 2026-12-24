@@ -1,0 +1,169 @@
+---
+title: gs-server-security
+description: "設定によるサーバーの堅牢化。チャット、接続、認証、RCON に対するスライディングウィンドウのルールが warn から gag、kick、ban へと段階的に強まり、アンチチートはサーバーが証明したことと人間が確認すべきことを分け、外部の ban フィードは gs-server に連結されます。"
+navTitle: gs-server-security
+order: 154
+badge: new
+keywords:
+  - "security"
+  - "anti-cheat"
+  - "anticheat"
+  - "spam"
+  - "flood"
+  - "rate limit"
+  - "ban list"
+  - "dry run"
+  - "RCON"
+source:
+  - dev02:godot/gs-server-security/README.md
+---
+
+イベントに対するルール、段階的に重くなる処罰、そして理由を聞かれたときの答えです。チャット、接続、認証、リモートコンソール、アンチチート検出器を監視し、その動作はすべて運営者が読める JSON ドキュメントです。
+
+`gs-core` と [`gs-server`](/learn/godot/addons/gs-server) が必要です。[`gs-moderation`](/learn/godot/addons/gs-moderation)、[`gs-chat`](/learn/godot/addons/gs-chat)、[`gs-auth`](/learn/godot/addons/gs-auth) は任意で、**ソース内のどこにも名前は出てきません**。3 つとも実行時に参照されます。
+
+```gdscript
+var guard := GSSecurityManager.new()
+server.add_child(guard)
+
+var watch := GSSecurityWatch.new()      # wires it to everything worth watching
+server.add_child(watch)
+```
+
+## ドライランの状態で出荷されます
+
+すべてのルールは数え、ログに残し、`sec_status` を埋めますが、あなたが指示するまで誰も罰しません。1 週間動かして `sec_status` を読み、それから `sv_security_dryrun 0` にしてください。
+
+<Callout type="warning" title="インストールした途端に罰するガードは、アンインストールされるガードです">
+  誰も選んでいないしきい値で、見たこともないチャット文化を相手にすれば、最初の誤検知が有効にしていた最後の日になり、サーバーにはガードがまったくなくなります。
+</Callout>
+
+## ルールの形
+
+**ある主体から、このウィンドウ内に、そのイベントがこの回数起きたら、はしごを 1 段進みます。**
+
+```json
+{
+  "id": "chat_flood",
+  "event": "chat.message",
+  "threshold": 6,
+  "window_sec": 10,
+  "scope": "uid",
+  "cooldown_sec": 15,
+  "steps": [
+    {"action": "warn", "message": "Slow down, please."},
+    {"action": "gag",  "duration_sec": 300},
+    {"action": "gag",  "duration_sec": 1800},
+    {"action": "kick"}
+  ]
+}
+```
+
+10 秒間に 6 件のメッセージです。最初は警告、次に 5 分、次に 30 分、そして退場です。違反は `offence_memory_sec` の間記憶されるので、今朝スパムした人は今夜また「warn」から始まりませんが、2 週間前にスパムした人は「warn」から始まります。
+
+**はしごがあるから、これは単なるレートリミッター以上のものになります。** 段のないルールは初回にも 50 回目にも同じ答えしか持たないため、タイピングが速い新規プレイヤーを罰するか、スパマーを野放しにするかを選ぶことになります。
+
+<Callout type="info" title="`cooldown_sec` は思いつかないはずの設定です">
+  これがないと、行動を止めない処置（警告）のルールは次のメッセージで再び発火し、1 秒ではしご全体を登って、4 行で誰かを ban してしまいます。
+</Callout>
+
+## 監視するもの
+
+| | |
+| --- | --- |
+| `chat.message` `chat.duplicate` `chat.caps` `chat.link` `chat.refused` `chat.command` | テキストチャット。サーバー自身の経路と gs-chat のルーターから |
+| `connect.attempt` `connect.rejected` `connect.churn` | 接続。単独の接続はどれも問題なく見える再接続ループも含む |
+| `auth.failed` `auth.rejected` | 認証（gs-auth がインストールされている場合） |
+| `rcon.auth_failed` `rcon.command` | リモートコンソール |
+| `command.denied` | 権限のないコマンドを探っている人 |
+| `cheat.*` | アンチチート検出器 |
+
+**語彙は開かれています。** `guard.report_session(&"fc.buy_menu_spam", session)` の 1 行で、そのイベントはエンジン全体を使えます。ウィンドウ、しきい値、はしご、除外、台帳、ドライラン、`sec_why` です。閉じた enum にしていたら、どのゲームもこれを fork することになっていたでしょう。
+
+## スコープ：人か、接続か
+
+接続を単位に数えると、何も数えていないのと同じです。peer id はソケットとともに消えるので、「10 秒間に 5 件」は再接続でかわせます。
+
+| | |
+| --- | --- |
+| `uid` | 人に属する行動：チャット、コマンド、投票。新しいアドレスにもついていき、同じ接続にいる兄弟を罰しません。 |
+| `address` | 身元が存在する*前*に起こるすべて。攻撃の大部分はこれです：接続の洪水、誤った RCON パスワード、完了しなかった認証。 |
+| `both` | 2 回、別々に数えます。1 つのルールは「このアカウントがスパムしている」を、別のルールは「このアドレスが毎回新しいアカウントでスパムしている」を捕らえます。 |
+
+## アンチチートと、重要な線引き
+
+検出は普通のイベントなので、ルールの仕組みはすべて適用されます。**検出には 2 種類あり、混同することはあらゆる自作アンチチートが犯す間違いです。**
+
+- **不可能**：サーバーがクライアントの主張を再シミュレーションすると、合わないものです。移動コードが生み出せる以上の距離を 1 tick で移動する、武器が許す以上の速さで撃つ、経過した以上のシミュレーション時間を主張する、などです。これは算術上の事実であり、ルールはこれに基づいて行動できます。
+- **疑わしい**：吸い付くエイム、人の手にしては滑らかすぎるエイム、人間の反応時間内の発砲、3 標準偏差外れたヘッドショット率。どれも、絶好調の非常に上手なプレイヤーにも当てはまります。蓄積し、警告し、管理者に知らせます。
+
+**出荷される行動ルールは決して処罰しません**。また検出器は、1 回の検出で処罰するルールの設定を起動時に拒否します。コミュニティは、誤って ban された上手なプレイヤーを、チートよりずっと長く覚えているからです。
+
+最も強力なチェックは再シミュレーションです。
+
+```gdscript
+ac.movement_reference = func(session, from, velocity, command, delta) -> Vector3:
+    return my_controller.simulate(from, velocity, command, delta)
+```
+
+クライアントが送ったコマンドと開始時の状態があれば、決定論的な移動は本来どこに着くべきだったかを正確に示します。それ以外は、サーバーが拒否できる主張です。[`gs-player-controller`](/learn/godot/addons/gs-player-controller) の一人称側がコマンド駆動で決定論的なのは、まさにサーバーが照合できるようにするためです。それがない場合は包絡線のしきい値が代替になりますが、`0`（オフ）の状態で出荷されます。正直な設定方法は、自分のゲームを 1 週間運用したあと `sec_ac_status` からピーク値を読むことだからです。
+
+<Callout type="warning" title="できないことを、はっきり述べます">
+  クライアント側のコンポーネントはなく、今後もありません。Godot のゲームはスクリプトコードをプレイヤーに配布するため、相手のマシンで動くものはすべて読み取り、改変、再送できます。メモリスキャンやドライバーレベルの証明には署名されたネイティブのアンチチートが必要で、ここでまともに作ることはできません。
+
+  よくできた wallhack は検出できません。サーバー側で確実に検出できるものはありません。**対策は検出ではなく、データを送らないことです**。[gs-net](/learn/godot/addons/gs-net) の関心管理です。敵の位置を一度も知らされないクライアントは、敵を枠で囲むことができません。
+</Callout>
+
+## 外部の ban リスト
+
+任意の数のエンドポイントをマージしてキャッシュし、参加のたびに照会します。
+
+```json
+{
+  "id": "network",
+  "url": "https://bans.example.net/api/v1/active",
+  "auth": "bearer",
+  "token_file": "user://cfg/network.token",
+  "list_path": "data.bans",
+  "on_failure": "keep_last"
+}
+```
+
+- **認証**：公開、bearer（固定キーでも JWT でも）、basic、独自ヘッダー、クエリパラメーター、または再送可能なものを一切送らないタイムスタンプ・nonce・HMAC。
+- **形式**：文字列だけの配列、いくつかのフィールド名のいずれかを持つオブジェクトの配列、ラッパーオブジェクト、または `{"uids": [...], "ips": [...]}`。これを向けられないブロックリストは手でファイルにコピーすることになり、すぐに古くなります。
+- **ID、アドレス、CIDR 範囲。** `/24` は展開せずに照合します。`/16` を展開すると、誰かのリストの 1 行が 6 万 5 千件になります。
+- **有効期限は守られます。** 期限を公開するリストと無視する利用側の組み合わせは、期限が切れた 1 週間後も誰かが ban されたままになる原因です。
+- **ディスクにキャッシュする**ので、障害中に再起動しても適用が続きます。
+- **`on_failure`** は `keep_last`（既定）、`ignore`、`refuse_all` です。開いて失敗するか閉じて失敗するかは、あなた次第です。
+
+**置き換えではなく連結します。** gs-moderation は同じ `gs_ban_source` という名前で登録するため、そのままでは後から準備できた方が黙って勝ち、両方入れた環境が片方だけを適用することになります。両方に問い合わせ、両方が許可しなければなりません。
+
+<Callout type="info" title="認証情報はファイルから">
+  環境変数やコマンドラインではなく `token_file` です。どちらも他のプロセスから読め、`ps` の出力や貼り付けられたバグ報告に残ります。[`GSConfig.sensitive_keys`](/learn/godot/conventions) が他のあらゆる場所で適用しているのと同じルールです。
+</Callout>
+
+## gs-moderation がある場合とない場合
+
+ある場合、gag は記録になります。保存され、期限があり、取り消せて、再接続や再起動をまたぎ、人間が出したものと並んでその addon の一覧に載ります。
+
+ない場合、gag はセッションオブジェクト上の 2 つの真偽値です。本物で効果もありますが、再接続すると失われます。どちらもサポートされます。gs-moderation がなければ行動しないとすると、この addon が別の任意の addon に依存してしまいますし、再接続で抜け出すことを思いつかない 99 パーセントに対しては、5 分の gag にも十分価値があるからです。
+
+## 理由を説明する
+
+```
+] sec_why Someone
+2 record(s) matching 'Someone':
+  2026-09-12T14:02:11  chat_flood  account u-8813  offence 2: 7 x chat.message in 10s -> gag 5m
+  2026-09-12T14:39:40  chat_repeat account u-8813  offence 1: 3 x chat.duplicate in 30s -> warn
+```
+
+誰も説明できない自動処罰は、よく見ずに解除されるか、よく見ずに却下され、2 回目には運営者がガードを切ります。`sec_forget` はもう半分です。手動で処罰を解除したら、その人のカウンターを消してください。そうしないと次のイベントがはしごの続きから強まり、許したばかりの人がメッセージ 1 件でまた gag されます。
+
+ほかに `sec_status`、`sec_rules`、`sec_rule <id>`、`sec_log`、`sec_enable` / `sec_disable`、`sec_reload`、`sec_dump`、`sec_test`（合成イベントを与えてルールが発火することを確かめる）、`sec_bans`、`sec_bans_refresh`、`sec_bans_check`、`sec_ac_status`、`sec_ac_dryrun`、そして `sv_security` と `sv_security_dryrun`（どちらも稼働中に変更可）があります。
+
+<Related>
+- [gs-server](/learn/godot/addons/gs-server) — 接続する先
+- [gs-moderation](/learn/godot/addons/gs-moderation) — 処罰が記録になる場所
+- [gs-server-query](/learn/godot/addons/gs-server-query) — 公開ポートに必要なもう 1 つのもの
+- [サーバーのホスティング](/learn/godot/hosting) — 実際の運用環境で有効にする
+</Related>

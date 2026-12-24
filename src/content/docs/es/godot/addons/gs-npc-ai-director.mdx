@@ -1,0 +1,71 @@
+---
+title: "gs-npc-ai-director"
+description: "Población y ritmo: acumular, sostener, desvanecer, relajar, guiado por una estimación de lo que viven los jugadores y no por un temporizador, generando delante de ellos a lo largo del camino crítico del mapa."
+navTitle: "gs-npc-ai-director"
+order: 340
+badge: new
+keywords:
+  - "director"
+  - "pacing"
+  - "spawning"
+  - "population"
+  - "intensity"
+  - "difficulty"
+  - "critical path"
+source:
+  - dev02:godot/gs-npc-ai-director/README.md
+---
+
+`gs-npc-ai-director` decide cuántos NPC hay y dónde llegan, en un ciclo de acumular / sostener / desvanecer / relajar.
+
+Requiere `gs-core` y [gs-npc](/learn/godot/addons/gs-npc), y a propósito no [gs-npc-ai](/learn/godot/addons/gs-npc-ai): este decide cuántos y dónde, y lo que hace cada uno al llegar es cosa de un cerebro.
+
+## Uso
+
+```gdscript
+var director := GSNpcDirector.new()
+director.spawner = npcs                               # a GSNpcSpawner
+director.rules = GSNpcDirectorRules.new()
+director.population = [&"zombie", &"zombie", &"zombie", &"brute"]   # 1 brute in 4
+director.spawn_points = nav.points                    # or the map's own list
+director.flow = GSNpcDirectorFlow.new(map.critical_path)
+add_child(director)
+
+# Every simulated tick:
+for player in players:
+    director.report_player(player.id, player.position, player.health / player.max_health)
+
+director.tick(delta)
+```
+
+La salud llega como **fracción**, no como daño: un juego que tuviera que informar el daño debería acordarse en cada vía de daño, y la que olvida es la que importa.
+
+## Por qué no es un temporizador de aparición
+
+Un temporizador da a todos la misma partida ganen o pierdan. Esto se guía por lo que viven los jugadores (daño recibido, enemigos cerca, tiempo sin descanso), así que un equipo en apuros tiene un respiro y uno cómodo tiene qué hacer. El ritmo no necesita un ajuste de dificultad para eso.
+
+Encima hay tres capas opcionales (API 3, desactivadas por defecto en `GSNpcDirectorRules`): una estimación de habilidad por jugador (`skill_enabled`, leída con `skill_multiplier(id)`, alimentada por `report_death`, `report_revive` y `report_kill`), un dial o preajuste de dificultad (`difficulty_enabled`; `easy`, `normal`, `hard`, `nightmare`) cuyos `enemy_accuracy_multiplier()` y `enemy_damage_multiplier()` el juego aplica a sus enemigos, y un presupuesto con enfriamiento para tipos especiales (`specials_enabled`). El director no conoce ningún addon de combate; solo publica los números.
+
+<Callout type="warning" title="La relajación necesita reloj y distancia">
+Solo el tiempo deja que un equipo parado discutiendo por una puerta sea atacado según el horario. Solo la distancia deja que un equipo corriendo sea atacado cada pocos segundos. Y la distancia es la del jugador que **menos** ha avanzado, porque alguien explorando delante no ha movido al grupo.
+</Callout>
+
+## Un calendario para una defensa
+
+El ciclo de estrés marca el ritmo de un equipo que *se mueve*; su relajación espera distancia, que un equipo que mantiene un sitio nunca recorre. `GSNpcDirectorWaves` (API 2) es la otra mitad, un calendario fijo en uno de tres estilos que elige el dueño del servidor:
+
+| Estilo | Forma |
+| --- | --- |
+| `ROUNDS` | Calma, oleada 1, calma, oleada 2, etc. Cada oleada es un número de enemigos, se limpia matándolos y es mayor que la anterior. |
+| `CYCLE` | Día, noche 1, día, noche 2. Una noche es un tiempo que se sobrevive, no se limpia; `daylight()` da una rampa para el cielo. |
+| `CLOCK` | Un solo tramo, cada vez más duro; 0 segundos dura mientras aguante alguien. |
+
+No genera nada ni posee nada. El juego llama a `begin(players)` y `tick(delta, alive, players)`, pide con `take(room)` cuántos de la oleada generar ahora, devuelve con `give_back(n)` las apariciones que rechazó y lee `strength()` para saber lo duro del tramo. Una oleada se libera poco a poco a `release_rate()`, que sube con la oleada, de modo que la 1 gotea y la 10 llega como una inundación y no como cien cuerpos en un fotograma por una puerta. Las señales son `stage_changed(stage, index)`, `finished()` y, cuando un conjunto de oleadas (API 4, un perfil `waves`) resuelve cada una, `wave_started(spec)`.
+
+Una oleada ROUNDS termina cuando se ha liberado toda y no queda nadie vivo. Dos salvaguardas evitan que un cuerpo atascado tras una caja retenga el descanso para siempre: termina `overtime_seconds` tras la última liberación, y antes, `straggler_seconds` (30) después, cuando quedan como mucho `straggler_count` (3). El cambio de fase lo indica con `overtime`; qué hacer con los rezagados lo decide el juego.
+
+<Related>
+- [gs-npc](/learn/godot/addons/gs-npc) — el generador que maneja
+- [gs-npc-ai](/learn/godot/addons/gs-npc-ai) — lo que hace cada uno al llegar
+- [gs-map](/learn/godot/addons/gs-map) — de dónde sale un camino crítico
+</Related>

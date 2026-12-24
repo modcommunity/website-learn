@@ -1,0 +1,208 @@
+---
+title: "Releases en bestanden"
+description: "Versies en de bestanden die mensen downloaden — uploads, groottelimieten, scanstatus en releases automatisch spiegelen vanuit een repository waarvan je hebt bewezen dat die van jou is."
+order: 10
+badge: updated
+keywords:
+  - "release"
+  - "version"
+  - "mirror"
+  - "sync"
+  - "repository"
+  - "GitHub"
+  - "prerelease"
+  - "artifact"
+source:
+  - prisma/models/release.prisma
+  - prisma/models/file-upload.prisma
+  - prisma/models/content-release-sync.prisma
+  - src/worker/jobs/content/release-sync.ts
+  - src/types/content/repo_ownership.ts
+---
+
+Een **release** is een versie van een item: een versiestring, optionele notities en een set bestanden. Mods, assets en servers kunnen ze allemaal maken.
+
+## Een release toevoegen in de browser
+
+1. Open de editor van je item. Bij een mod is dit **Distributie**, bij een asset **Publicatie**. Het tabblad **Releases** van de itempagina heeft ook **Release toevoegen**.
+2. Druk op **Release toevoegen**. Op de pagina opent een blok met de naam **Release 1**.
+3. Vul de **Versie** in (tot 191 tekens) en eventuele notities.
+4. Voeg je bestanden toe. Een gewoon account mag **20 MB per bestand** uploaden; supporters en hoger krijgen 1 GB. Een release bevat tot 200 bestanden.
+5. Een hele map upload je met **Een map uploaden**, die hem in een archief verpakt.
+6. Wacht tot elk bestand **Geüpload** toont.
+7. Laat de schakelaar **Verborgen** uit om de release te publiceren. Zet hem aan om haar achter te houden. Druk dan op **Wijzigingen opslaan**.
+
+![Een nieuw releaseblok met de schakelaar Hidden uit, Version, Title en Description](/learn/img/publish/mod-release-form.webp)
+
+Onder de lijst kun je ook een repository koppelen om van te bouwen, releases die op je repository zijn gepubliceerd spiegelen en beperken hoeveel oude releases bewaard blijven.
+
+Een release verwijderen vraagt eerst om bevestiging en is niet ongedaan te maken. Een release kan worden vastgehouden voor een moderator, bijvoorbeeld bij een riskant bestandstype.
+
+## De release zelf
+
+<Params>
+  <Param name="version" type="string" required>
+    De versiestring. Vrije tekst — we leggen geen semver op, omdat veel projecten het niet gebruiken.
+  </Param>
+  <Param name="title" type="string">
+    Een kop voor de release ("Bug fixes", "The Vehicles Update").
+  </Param>
+  <Param name="description" type="string">
+    Eén regel, voor lijsten.
+  </Param>
+  <Param name="content" type="markdown">
+    De volledige release notes.
+  </Param>
+  <Param name="hidden" type="boolean" default="false">
+    Een conceptrelease. Gedraagt zich als een verborgen item: onzichtbaar voor iedereen zonder toegang.
+  </Param>
+  <Param name="files" type="string[]">
+    Bestands-id's die aan deze release zijn gekoppeld.
+  </Param>
+</Params>
+
+Volgers van het item kunnen een melding krijgen als er een release verschijnt — dat staat standaard aan voor iedereen die iets volgt. Zie [Volgen](/learn/content/relations/following).
+
+## Bestanden
+
+Bestanden worden apart geüpload en met een id gekoppeld. Ze zijn altijd van de uploader en staan in een naamruimte per gebruiker.
+
+| Limiet | Standaardaccount | Supporter en hoger |
+| --- | --- | --- |
+| Per bestand | 20 MB | 1 GB |
+| Bestanden per API-verzoek | 20 | 20 |
+
+De uploader in de browser en de API hanteren dezelfde ruimte. Ze verschillen in werking: de browser ondertekent vooraf een directe upload naar de opslag, terwijl de **API de bytes zelf ontvangt**, zodat er nooit een uploadreferentie aan een script wordt gegeven.
+
+### Scanstatus
+
+Elk geüpload bestand heeft een **scanstatus** — onze scan, aan onze kant uitgevoerd.
+
+Dat staat los van `virusScanLink` op het item, een door de **auteur aangeleverde** link naar een rapport van derden. De itempagina toont beide apart, zodat een lezer "de auteur zegt dat hij heeft gescand" kan onderscheiden van "wij hebben gescand". Haal ze niet door elkaar en presenteer het ene niet als het andere.
+
+## Uploaden via de API
+
+Ruwe bytes — het eenvoudigst aan te roepen vanuit een shellscript:
+
+```bash
+curl -X POST "https://api.moddingcommunity.com/api/content/file?name=mod.zip" \
+  -H "Authorization: Bearer $TMC_TOKEN" \
+  -H "Content-Type: application/zip" \
+  --data-binary @dist/mod.zip
+```
+
+Of multipart, dat meerdere bestanden tegelijk accepteert:
+
+```bash
+curl -X POST https://api.moddingcommunity.com/api/content/file \
+  -H "Authorization: Bearer $TMC_TOKEN" \
+  -F "file=@dist/mod.zip" \
+  -F "file=@dist/readme.txt"
+```
+
+<Callout type="info" title="De twee vormen antwoorden verschillend">
+Multipart antwoordt **altijd** met een array, ook voor één bestand. Ruwe bytes antwoorden met één object. Dat is geen inconsistentie om omheen te werken — zo weet de aanroeper welke vorm hij gebruikte.
+</Callout>
+
+### Koppelen tijdens het uploaden
+
+Geef `releaseId` mee om de upload direct aan een release te koppelen:
+
+```bash
+curl -X POST "https://api.moddingcommunity.com/api/content/file?releaseId=42" \
+  -H "Authorization: Bearer $TMC_TOKEN" -F "file=@dist/mod.zip"
+```
+
+Een release hoort bij een contentitem, dus eraan koppelen is een **bewerking van dat item**: je hebt schrijftoegang nodig tot de bovenliggende mod, asset of server, niet alleen omdat je de release hebt gemaakt. De toegang wordt gecontroleerd *voordat* er iets de opslag bereikt.
+
+Het alternatief — eerst uploaden, dan naar de id's verwijzen — past beter als je de hele bestandsset van een release vervangt:
+
+```bash
+curl -X PUT https://api.moddingcommunity.com/api/content/asset/10/releases \
+  -H "Authorization: Bearer $TMC_TOKEN" -H "Content-Type: application/json" \
+  -d '[{ "id": 5, "version": "1.0.1", "files": ["<file-id>"] }]'
+```
+
+## Releases spiegelen vanuit een repository
+
+Een auteur publiceert `v1.2.0` met notities op zijn repository, en het tabblad Releases van het item zegt niets tot hij eraan denkt het nog een keer te schrijven. Een **releasebron** leest het eerste en maakt het tweede.
+
+Beschikbaar bij **mods** en **assets**. Een item heeft hoogstens één releasebron.
+
+### Vier schakelaars, en ze zijn niet even groot
+
+<Params>
+  <Param name="auto" default="false">
+    Elke nacht releases importeren. Dit is het voordeel voor **supporters**, en de rol wordt bij elke ronde opnieuw van het configurerende account gelezen in plaats van vastgelegd toen de rij werd geschreven — de bron van een verlopen supporter stopt vanzelf met importeren. De **handmatige ophaalactie** in de editor is beschikbaar voor iedereen die het item mag bewerken.
+  </Param>
+  <Param name="prereleases" default="false">
+    Prereleases als **verborgen** releases spiegelen in plaats van ze over te slaan, zodat later inschakelen niet stilletjes een gat in je versiegeschiedenis achterlaat.
+  </Param>
+  <Param name="assets" default="false">
+    Ook de **bestanden** ophalen die de CI van de forge aan elke release heeft gehangen. Deze schakelaar maakt van een notitiespiegel een artefactenpijplijn: je eigen workflow bouwt de release en wij slaan op wat die opleverde in plaats van zelf te bouwen.
+  </Param>
+  <Param name="publish" default="false">
+    Zodra die bestanden binnen zijn, de release publiceren als **ondertekend pack**. Alleen voor assets — een pack wordt geadresseerd als `<owner>/<repo>` en in een draaiend spel gemount, en een mod heeft geen content-id om te herleiden. Bij een mod doet het niets in plaats van een fout te geven.
+  </Param>
+</Params>
+
+Er is bewust geen instelling voor branch of ref. Een release wordt genoemd naar haar eigen tag; "de releases op een branch" is geen vraag die een forge beantwoordt, en een veld dat iets lijkt te beperken maar dat niet doet, is erger dan geen veld.
+
+### Bewijzen dat de repository van jou is
+
+Een repository **koppelen** vraagt schrijftoegang op het item en verder niets — net als elke andere functie die een repository-URL leest. Release*notities* spiegelen is hetzelfde: je kunt al met de hand een release schrijven, inclusief melding, dus automatiseren wat je al mag doen geeft niemand iets extra's.
+
+Pas de stap daarna vraagt bewijs. De release-**artefacten** van een repository downloaden en als ondertekend pack publiceren zet iemands bestanden in de processen van spelers, onder jouw naam, ondertekend met de sleutel van deze site. "Ik kan een URL plakken" geeft daar geen recht op.
+
+<Callout type="info" title="Het bewijs is een identiteitsvergelijking, geen tokenjacht">
+Anders dan bij het [claimen van een server](/learn/servers/listing) hoef je geen token te plaatsen. Koppel je GitHub-account op het tabblad Koppelingen — dezelfde aanmeldflow — en we vergelijken GitHubs eigen blijvende gebruikers-id met de eigenaar van de repository. Bij een organisatie controleren we in plaats daarvan de openbare leden.
+
+Jij hoeft niets te doen, er is geen vervalvenster, en het overleeft een naamswijziging, want een id is geen naam.
+</Callout>
+
+Zes antwoorden, elk waar je iets mee kunt:
+
+| | |
+| --- | --- |
+| `no-link` | Er is geen GitHub-account aan je profiel gekoppeld. |
+| `unsupported-host` | GitLab en Codeberg koppelen en spiegelen notities prima — maar deze site heeft alleen voor GitHub een OAuth-koppeling, dus er is niets om tegen te vergelijken voor publicatie. |
+| `not-yours` | De eigenaar van de repository ben jij niet. |
+| `org-private` | Je lidmaatschap van die organisatie is privé. GitHub antwoordt identiek op "geen lid" en "niet zichtbaar", dus melden we het geval waar je iets aan kunt doen: maak je lidmaatschap openbaar. |
+| `no-such-owner` | De eigenaar bestaat niet. |
+| `unreachable` | We konden het niet vragen. |
+
+<Callout type="warning" title="Niet kunnen *vragen* is geen nee">
+Alleen `unreachable` is tijdelijk, en een tijdelijke fout laat een bestaand bewijs ongemoeid. Eén slechte nacht bij GitHub die elke repository op de site ongeverifieerd maakt, is een ergere storing dan een nacht zonder imports.
+</Callout>
+
+Het bewijs wordt opnieuw gevraagd als het **verouderd** raakt — standaard na een week — en niet bij elke ronde, omdat het een verzoek aan GitHub kost. De lijst met toegestane hosts en de supporterrol zijn lokale leesacties en worden elke ronde opnieuw gecontroleerd.
+
+Een **externe medewerker** kan zo helemaal niet worden geverifieerd. Dat geval wordt benoemd in plaats van verzwegen.
+
+### Wat de nachtelijke ronde wel en niet doet
+
+<Params>
+  <Param name="Een nog nooit gelezen bron importeert stil de hele achterstand">
+    Een bestaand project op zijn repository richten zou anders in één keer voor elke historische tag een melding naar elke volger sturen.
+  </Param>
+  <Param name="Daarna hoogstens tien releases per item per ronde">
+    Een release waaiert uit — elke volger en abonnee hoort ervan — dus het tempo is begrensd, ook als een repository er in een keer veel publiceert.
+  </Param>
+  <Param name="Een versie die het item al heeft, wordt nooit aangeraakt">
+    Degene die het schreef. Gespiegelde releases dragen de tag waar ze van komen; zo kan een latere ronde haar eigen werk bijwerken en een met de hand geschreven release met rust laten — en zo kun je de notities van een gespiegelde release bewerken zonder dat de volgende ronde je terugdraait.
+  </Param>
+  <Param name="Een fout verwijdert nooit een release">
+    Het item houdt de geschiedenis die het heeft. De reden van de laatste mislukking staat in het paneel van de bron en wordt gewist bij succes.
+  </Param>
+  <Param name="De bron verwijderen wist je releases niet">
+    Het worden gewone, met de hand geschreven releases.
+  </Param>
+</Params>
+
+Een repository waarvan de nieuwste tag sinds de vorige ronde niet is veranderd kost helemaal niets, waardoor een nachtelijke taak over een afgerond project gratis blijft.
+
+<Related>
+- [Bronnen](/learn/content/relations/sources) — waar de repolink zelf staat
+- [Bestanden via de API](/learn/api/content/files)
+- [Packs publiceren](/learn/api/app/publishing) — wat een ondertekend pack is en de naamruimteregels ervan
+</Related>

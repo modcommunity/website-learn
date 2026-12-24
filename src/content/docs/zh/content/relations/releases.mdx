@@ -1,0 +1,208 @@
+---
+title: "发布版本和文件"
+description: "版本以及人们下载的文件——上传、大小限制、扫描状态，以及从你已证明归属的仓库自动同步发布版本。"
+order: 10
+badge: updated
+keywords:
+  - "release"
+  - "version"
+  - "mirror"
+  - "sync"
+  - "repository"
+  - "GitHub"
+  - "prerelease"
+  - "artifact"
+source:
+  - prisma/models/release.prisma
+  - prisma/models/file-upload.prisma
+  - prisma/models/content-release-sync.prisma
+  - src/worker/jobs/content/release-sync.ts
+  - src/types/content/repo_ownership.ts
+---
+
+**发布版本**（release）是条目的一个版本：版本号字符串、可选说明和一组文件。模组、资源和服务器都可以创建。
+
+## 在浏览器中添加发布版本
+
+1. 打开条目的编辑器。模组对应 **分发**，资源对应 **发布**。条目页面的 **发布版本** 标签页也有 **添加版本**。
+2. 点击 **添加版本**。页面中会展开名为 **Release 1** 的区块。
+3. 填写 **版本号**（最多 191 个字符）和说明。
+4. 添加文件。普通账户**每个文件**可上传 **20 MB**；supporter 及以上为 1 GB。一个版本最多包含 200 个文件。
+5. 可用 **上传文件夹** 上传整个文件夹，它会打包成压缩包。
+6. 等待每个文件显示 **已上传**。
+7. 保持 **隐藏** 开关关闭即发布该版本；打开则暂不发布。然后点击 **保存更改**。
+
+![一个新的版本区块：Hidden 开关关闭，含 Version、Title 和 Description](/learn/img/publish/mod-release-form.webp)
+
+列表下方还可以关联用于构建的仓库、同步仓库中发布的版本，并限制保留多少个旧版本。
+
+删除版本会先要求确认且无法撤销。版本可能被暂扣等待版主审核，例如包含有风险的文件类型时。
+
+## 版本本身
+
+<Params>
+  <Param name="version" type="string" required>
+    版本号字符串。自由文本——我们不强制 semver，因为很多项目并不使用。
+  </Param>
+  <Param name="title" type="string">
+    版本的标题（“Bug fixes”、“The Vehicles Update”）。
+  </Param>
+  <Param name="description" type="string">
+    一行文字，用于列表。
+  </Param>
+  <Param name="content" type="markdown">
+    完整的更新说明。
+  </Param>
+  <Param name="hidden" type="boolean" default="false">
+    草稿版本。行为与隐藏条目相同：没有权限的人看不到。
+  </Param>
+  <Param name="files" type="string[]">
+    附加到此版本的文件 id。
+  </Param>
+</Params>
+
+条目的关注者可以在版本发布时收到通知——关注任何内容的人默认开启。参见[关注](/learn/content/relations/following)。
+
+## 文件
+
+文件单独上传，再按 id 附加。它们始终归上传者所有，位于按用户划分的命名空间中。
+
+| 限制 | 标准账户 | Supporter 及以上 |
+| --- | --- | --- |
+| 每个文件 | 20 MB | 1 GB |
+| 每个 API 请求的文件数 | 20 | 20 |
+
+浏览器上传器和 API 采用相同的额度。区别在于机制：浏览器预签名后直传存储，而 **API 自己接收字节**，因此绝不会把上传凭证交给脚本。
+
+### 扫描状态
+
+每个上传的文件都带有**扫描状态**——由我们在服务器端执行的扫描。
+
+这与条目上的 `virusScanLink` 不同，后者是**作者提供**的第三方报告链接。条目页面将两者分开呈现，让读者能区分“作者说他扫描过”和“我们扫描过”。不要混为一谈，也不要把其中一个当作另一个展示。
+
+## 通过 API 上传
+
+原始字节——从 shell 脚本调用最省事：
+
+```bash
+curl -X POST "https://api.moddingcommunity.com/api/content/file?name=mod.zip" \
+  -H "Authorization: Bearer $TMC_TOKEN" \
+  -H "Content-Type: application/zip" \
+  --data-binary @dist/mod.zip
+```
+
+或用 multipart，一次接受多个文件：
+
+```bash
+curl -X POST https://api.moddingcommunity.com/api/content/file \
+  -H "Authorization: Bearer $TMC_TOKEN" \
+  -F "file=@dist/mod.zip" \
+  -F "file=@dist/readme.txt"
+```
+
+<Callout type="info" title="两种形式的响应不同">
+multipart **总是**返回数组，即使只有一个文件。原始字节返回单个对象。这不是需要绕开的不一致——调用方正是借此知道自己用了哪种形式。
+</Callout>
+
+### 上传时直接附加
+
+传入 `releaseId` 可将上传内容直接附加到版本：
+
+```bash
+curl -X POST "https://api.moddingcommunity.com/api/content/file?releaseId=42" \
+  -H "Authorization: Bearer $TMC_TOKEN" -F "file=@dist/mod.zip"
+```
+
+版本属于某个内容条目，因此向其附加就是**编辑该条目**：你需要对父级模组、资源或服务器有写权限，而不仅仅是创建过该版本。权限在任何内容到达存储*之前*检查。
+
+另一种方式——先上传再引用 id——更适合整体替换某版本的文件集：
+
+```bash
+curl -X PUT https://api.moddingcommunity.com/api/content/asset/10/releases \
+  -H "Authorization: Bearer $TMC_TOKEN" -H "Content-Type: application/json" \
+  -d '[{ "id": 5, "version": "1.0.1", "files": ["<file-id>"] }]'
+```
+
+## 从仓库同步发布版本
+
+作者在仓库发布了带说明的 `v1.2.0`，而条目的 Releases 标签页在他想起来再写一遍之前什么也不显示。**发布来源**读取前者，生成后者。
+
+适用于**模组**和**资源**。一个条目最多有一个发布来源。
+
+### 四个开关，分量各不相同
+
+<Params>
+  <Param name="auto" default="false">
+    每晚导入发布版本。这是 **supporter** 权益，每次运行时都会重新读取配置账户的身份，而不是在写入记录时固定下来——supporter 身份过期后，其来源会自动停止导入。编辑器中的**手动拉取**对所有能编辑该条目的人开放。
+  </Param>
+  <Param name="prereleases" default="false">
+    把预发布版本同步为**隐藏**版本而不是跳过，这样以后开启时不会悄悄在版本历史中留下空缺。
+  </Param>
+  <Param name="assets" default="false">
+    同时获取代码托管平台 CI 附加在每个版本上的**文件**。这个开关把说明同步变成产物流水线：版本由你自己的工作流构建，我们保存其产出，而不是自己构建。
+  </Param>
+  <Param name="publish" default="false">
+    这些文件到位后，把版本发布为**签名包**。仅限资源——包以 `<owner>/<repo>` 寻址并挂载到运行中的游戏里，而模组没有可解析的内容 id。对模组它不起作用，也不报错。
+  </Param>
+</Params>
+
+刻意没有分支或 ref 设置。版本以自己的标签命名；“某分支上的版本”不是任何托管平台能回答的问题，一个看似在缩小范围实则没有作用的字段，比没有更糟。
+
+### 证明仓库是你的
+
+**关联**仓库只需对条目有写权限——和其他读取仓库 URL 的功能一样。同步版本*说明*也是如此：你本来就能手动编写版本（含通知），把已被允许的事自动化并没有给任何人额外权限。
+
+需要证明的是下一步。下载仓库的版本**产物**并作为签名包发布，会以你的名义、用本站密钥签名，把某人的文件送进玩家的进程。“我会粘贴 URL”并不构成这种权利。
+
+<Callout type="info" title="证明方式是身份比对，不是找令牌">
+与[认领服务器](/learn/servers/listing)不同，无需放置令牌。在 关联账户 标签页关联 GitHub 账户（同样的登录流程），我们会将 GitHub 的永久用户 id 与仓库所有者比对。对于组织，则检查其公开成员。
+
+你无需做任何事，没有有效期，改名也不受影响，因为 id 不是名字。
+</Callout>
+
+六种回答，每种都可据以行动：
+
+| | |
+| --- | --- |
+| `no-link` | 你的个人资料没有关联 GitHub 账户。 |
+| `unsupported-host` | GitLab 和 Codeberg 可以正常关联和同步说明——但本站只有 GitHub 的 OAuth 关联，因此发布时无从比对。 |
+| `not-yours` | 仓库的所有者不是你。 |
+| `org-private` | 你在该组织的成员身份未公开。GitHub 对“不是成员”和“看不到”的回答完全相同，所以我们报告你能处理的那一种：公开你的成员身份。 |
+| `no-such-owner` | 该所有者不存在。 |
+| `unreachable` | 我们无法查询。 |
+
+<Callout type="warning" title="*查询*失败不等于回答“否”">
+只有 `unreachable` 是暂时性的，暂时性失败不会影响已有的证明。GitHub 出一晚问题就让全站仓库都失去验证，比一晚没有导入更严重。
+</Callout>
+
+证明在**过期**时（默认一周）才重新查询，而不是每次运行都查，因为它要向 GitHub 发请求。主机白名单和 supporter 身份是本地读取，每个周期都重新检查。
+
+**外部协作者**完全无法用这种方式验证。这种情况明确列出，而非隐瞒。
+
+### 每晚任务会做什么、不会做什么
+
+<Params>
+  <Param name="从未读取过的来源会静默导入全部历史版本">
+    否则把已有项目指向其仓库时，会一次性为每个历史标签向每位关注者发通知。
+  </Param>
+  <Param name="此后每个条目每轮最多十个发布版本">
+    版本发布会扩散开来——每位关注者和订阅者都会收到——因此即使仓库一次发布很多，速率也有上限。
+  </Param>
+  <Param name="条目已有的版本绝不会被改动">
+    取决于是谁写的。同步来的版本带有来源标签，因此后续运行可以更新自己生成的内容而不动手写的版本——你也可以编辑同步版本的说明而不会被下次运行还原。
+  </Param>
+  <Param name="失败绝不会移除发布版本">
+    条目保留已有的历史。最近一次失败的原因显示在来源面板上，成功后清除。
+  </Param>
+  <Param name="移除来源不会删除你的发布版本">
+    它们变成普通的手写版本。
+  </Param>
+</Params>
+
+最新标签自上次运行以来没有变化的仓库完全不消耗资源，所以对已完结项目的每晚任务是免费的。
+
+<Related>
+- [来源](/learn/content/relations/sources)——仓库链接本身的存放位置
+- [通过 API 处理文件](/learn/api/content/files)
+- [发布资源包](/learn/api/app/publishing)——什么是签名包及其命名空间规则
+</Related>

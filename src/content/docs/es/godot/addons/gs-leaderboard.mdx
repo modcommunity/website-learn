@@ -1,0 +1,101 @@
+---
+title: "gs-leaderboard"
+description: "Tablas (un orden sobre un número por jugador, acotado por claves de texto) más estadísticas por jugador, puntos de clasificación, una interfaz de almacenamiento y un informador por lotes para el backbone de TMC."
+navTitle: "gs-leaderboard"
+order: 390
+keywords:
+  - "leaderboard"
+  - "board"
+  - "ranking"
+  - "rank"
+  - "top"
+  - "scores"
+  - "points"
+  - "statistics"
+source:
+  - dev02:godot/gs-leaderboard/README.md
+  - dev02:godot/gs-leaderboard/CLAUDE.md
+  - dev02:godot/gs-leaderboard/docs/backbone.md
+---
+
+Una tabla es **un orden sobre un número por jugador, acotado por claves de texto**: «mejor tiempo en surf_beginner, pista principal, estilo normal», «más bajas esta semana» y «mayor puntuación de arena» son lo mismo con tres configuraciones.
+
+Requiere `gs-core`. `gs-auth` es opcional y nunca se importa.
+
+```gdscript
+var boards := GSLeaderboardManager.new()
+boards.store = GSLeaderboardStoreMemory.new()
+add_child(boards)
+
+var fastest := GSLeaderboardDef.make(&"fastest", GSLeaderboardDef.Kind.TIME)
+fastest.display_name = "Fastest time"
+fastest.publish = true                # opt in to the site leaderboard
+boards.define(fastest)
+
+# one definition, one board per (map, track, style)
+await boards.submit(&"fastest",
+    {"map": "surf_beginner", "track": "0", "style": "normal"},
+    player_id, player_name, run.time())
+
+var page := await boards.page(&"fastest", {"map": "surf_beginner", ...})
+```
+
+Cuatro ordenaciones (`TIME`, `SCORE`, `POINTS`, `PENALTY`) y un render que distingue un tiempo de una puntuación. **El almacén en memoria materializa los rangos al escribir**, porque «¿voy primero?» se pregunta mucho más de lo que se escribe; el almacén SQL los calcula al leer (los empates comparten rango), pues guardar el rango cuesta una escritura por jugador en cada envío.
+
+## Estadísticas
+
+```gdscript
+var session := GSStatSet.new()
+session.add(&"jumps", stats.jumps)
+session.add(&"distance", metres)
+session.set_best(&"top_speed", stats.max_speed)
+
+await boards.add_stats(player_id, session)
+await boards.publish_stat(&"most_jumps", {}, player_id, player_name, &"jumps")
+```
+
+Cualquier contador puede ser una tabla. Tablas y estadísticas son problemas distintos (un número ordenado frente a muchos acumulados), por eso existe [`gs-stats`](/learn/godot/addons/gs-stats) para lo segundo.
+
+## Dónde se enchufa un juego
+
+<Params>
+  <Param name="Subclase de GSLeaderboardStore">
+    `put`, `page`, `entry_for`, `count_on`, `remove`, `add_stats`, `stats_for`. Vienen dos implementaciones: `GSLeaderboardStoreMemory` y `GSLeaderboardStoreSql`, que guarda tablas y estadísticas en tablas reales mediante un driver de `gs-sql` (tomado por duck typing, así que `gs-leaderboard` no depende de `gs-sql`). Toda llamada SQL suspende, así que con él usa `submit_async`, `page_async` y `entry_for_async`; las formas simples lo rechazan. Cambia entre ellas y nada por encima cambia. **El gestor ordena; el almacén no tiene que hacerlo.**
+  </Param>
+  <Param name="GSLeaderboardDef">
+    Tipo, nombre visible, claves de ámbito, formato del valor y `publish`, la adhesión a la clasificación del sitio.
+  </Param>
+  <Param name="GSLeaderboardReporter">
+    Agrupa envíos al backbone, conserva la cola durante una caída y está acotado para que un backbone caído un día no agote el servidor. `boards.reporter.client` toma el `GSBackboneClient` de `gs-auth`.
+  </Param>
+  <Param name="Señales">
+    `entry_accepted`, `entry_refused`, `stats_changed`.
+  </Param>
+</Params>
+
+## Informar al sitio
+
+```gdscript
+boards.report_to_backbone = true
+boards.reporter.client = backbone_client
+```
+
+Necesita el scope `LEADERBOARD_WRITE` en una integración de servidor o app. No se envía nada por evento: las entradas se encolan y se vuelcan por lotes.
+
+<Callout type="info" title="Seudónimo, a propósito">
+Un servidor que afirma «este jugador es ese miembro» puede poner el nombre de cualquiera en cualquier puntuación, así que el vínculo lo debe demostrar el *jugador*, que es para lo que están los flujos de código de dispositivo y ticket de [`gs-auth`](/learn/godot/addons/gs-auth).
+</Callout>
+
+<Callout type="warning" title="`to_dictionary()` no debe entregar su propio diccionario">
+Un `Dictionary` es una referencia en GDScript, y `GSLeaderboardDef.scoped()` pasa por uno, así que cada tabla acotada y su plantilla eran **un solo objeto**, y todas las tablas del servidor acababan con el último ámbito pedido. El mismo aliasing apareció luego en otros tres sitios.
+</Callout>
+
+<Callout type="warning" title="Las claves de ámbito se ordenan por texto">
+`scope_key()` construye la dirección de la tabla con las claves del ámbito en orden. `Array.sort()` ordena los StringName por dónde se internó cada uno, no por su texto, de modo que el mismo ámbito podía apuntar a otra tabla (una fila, una dirección del sitio) en cada proceso. Ahora ordena por texto, y claves `StringName` o mezcladas `String` / `StringName` dan la misma tabla.
+</Callout>
+
+<Related>
+- [`gs-stats`](/learn/godot/addons/gs-stats)
+- [`gs-timer`](/learn/godot/addons/gs-timer)
+- [API de integración](/learn/api/integration/leaderboards)
+</Related>

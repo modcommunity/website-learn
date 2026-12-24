@@ -1,0 +1,93 @@
+---
+title: "gs-procedural-generation"
+description: "把关卡生成做成对一份文档执行的一串有序的确定性步骤：房间、洞穴、刻意带环路的走廊、标记点，以及会拒绝无人能通关地图的校验器。"
+navTitle: "gs-procedural-generation"
+order: 470
+badge: new
+keywords:
+  - "procedural"
+  - "generation"
+  - "levels"
+  - "rooms"
+  - "caves"
+  - "corridors"
+  - "seed"
+  - "validator"
+  - "flood fill"
+source:
+  - dev02:godot/gs-procedural-generation/README.md
+---
+
+`gs-procedural-generation` 把关卡生成为一份**文档**（网格、房间列表、连接列表和标记列表），搭建工作交给游戏。
+
+需要 `gs-core`。
+
+## 为什么是文档而不是场景树
+
+边生成边实例化节点的生成器，无法在两台机器之间比较，无法由测试套件断言，无法由 2D 和 3D 游戏共用，也无法中途暂停。改为操作 `GSProcGenDoc` 能换来四件事，按重要性排列：
+
+- **两个对端靠比较哈希达成一致。** 一个种子和一个 `fingerprint()`，而不是一张地图。
+- **“能通关吗？”是可以提出的问题。** 它就是在网格上做一次洪水填充。
+- **一个生成器，两种维度。** 俯视角游戏把网格当作图块读取；第一人称游戏把它挤出成立体。
+- **可以分多帧生成**，不会有人走进建了一半的世界。
+
+## 用法
+
+```gdscript
+var p := GSProcGenPipeline.new()
+p.width = 64
+p.height = 64
+p.add(rooms).add(corridors).add(spawns).add(validate)
+p.seed_source = rng                       # optional; takes the session's seed
+
+var res := p.generate(seed)
+if res.ok:
+    build(res.value as GSProcGenDoc)
+```
+
+或者分帧执行，在主线程上一次一步，因为大多数 web 模板没有线程。分帧运行和阻塞运行生成完全相同的地图，因此分帧只是实现细节。
+
+<Details title="示例：分帧运行器">
+
+```gdscript
+runner.pipeline = p
+runner.finished.connect(_build)
+runner.begin(seed)
+```
+
+</Details>
+
+## 校验器
+
+生成很容易。难的是保证生成不出无法游玩的一局。元胞自动机洞穴*在构造上*就会有封闭空腔；房间放置器可能把先前挖出的起点堵死；大约每三十个种子就有一次，散布的目标会落进没有门的房间。这些情况对其他任何检查都是不可见的：地图格式正确、数量无误、房间大小合适，而玩家走进去却无法完成。
+
+```gdscript
+var check := GSProcGenValidate.new()
+check.from_kind = &"spawn"
+check.min_connected_fraction = 0.6     # connected AND not mostly wasted
+check.fill_unreachable = true          # usually better than failing
+```
+
+<Callout type="info" title="失败后用混合出的种子重试，而不是下一个种子">
+`seed + 1` 是别人的世界，所以种子 41 失败时，会悄悄把本应由种子 42 生成的地图交给玩家。
+</Callout>
+
+## 每一步从自己的随机流取数
+
+共用一个生成器时，插入一个步骤会让后面的所有随机数发生偏移，于是增加一个“撒些碎石”的步骤就会改变房间布局。`GSProcGenRandom` 通过对名称做哈希派生子流，两个子流永远不会互相干扰。
+
+`GSProcGenRandom` 是本插件在 [gs-core](/learn/godot/addons/gs-core#可复现的随机性) 的 `GSRandomStream` 之上的命名（`stream(name)`、`at(index)`），每个数都由后者抽取；`core()` 可访问底层的流。它曾经带有自己的混合器副本。用多个种子比较两者发现完全一致，所以改成包装器时没有任何种子的地图发生变化，它也不应再长出自己的混合器。调用方提供的是**种子**，通过鸭子类型的 `seed_source`，只需一个 `seed_for(name)` 方法。
+
+## 生成树是糟糕的关卡
+
+`GSProcGenConnect` 先构建最小生成树（保证整体连通的最省走廊），再额外添加 `extra_loops` 条。树上任意两个房间之间只有一条路线，于是每场战斗都发生在走廊里，每次撤退都是原路返回，地图读起来像一个序列而不是一个地方。
+
+<Callout type="info" title="`to_ascii()` 比看上去更有价值">
+这类代码里的每个生成器错误，在十行文本里一眼可见，而在任何不打印文本的断言里都看不出来。检查失败时就把地图打印出来。
+</Callout>
+
+<Related>
+- [gs-core](/learn/godot/addons/gs-core#可复现的随机性) — 合集的带种子随机流，也是 `seed_source` 可以采用的实现之一
+- [gs-map](/learn/godot/addons/gs-map) — 作为内容的地图，手工制作的那一半
+- [gs-npc](/learn/godot/addons/gs-npc) — 在代码构建的地图上导航
+</Related>

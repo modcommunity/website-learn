@@ -1,0 +1,157 @@
+---
+title: "Spelen en avatars"
+description: "De app-catalogus, het afhandelen van een start, de spelersleutel met scope die een game aan zijn server geeft, en de eigen avatar van de speler."
+navTitle: "Spelen en avatars"
+order: 40
+keywords:
+  - "launch"
+  - "web player"
+  - "loader"
+  - "scope key"
+  - "catalogue"
+  - "games list"
+  - "tmc://"
+  - "join link"
+  - "server lookup"
+  - "installable"
+source:
+  - src/app/api/app/v1/apps
+  - src/app/api/app/v1/play
+  - src/app/api/app/v1/avatar
+  - src/app/api/app/v1/servers/lookup
+---
+
+## De app-catalogus
+
+<Endpoint method="GET" path="/api/app/v1/apps">
+Elke game, engine en VoIP-platform dat de site bijhoudt. Authenticatie is **optioneel**.
+</Endpoint>
+
+De voordeur van de app. De website heeft niets vergelijkbaars, omdat de opmaak daar rond één gekozen game is gebouwd; de app opent op een platte lijst van alle games, dus heeft hij de lijst zelf nodig.
+
+Niets hier is aan een account gebonden — het is dezelfde openbare catalogus die een anonieme bezoeker pagina voor pagina op de site leest. Een bearer-token wordt *geaccepteerd* zodat de snelheidslimiet per account wordt geteld in plaats van per adres, wat uitmaakt voor een huishouden achter één adres.
+
+Accepteert `search` (tot 120 tekens), `ids` en `slugs` (elk tot 100), `type` (`GAME`, `GAME_SINGLEPLAYER`, `GAME_ENGINE`, `VOIP` of `OTHER`), `playable`, `managed`, `installable`, `sort` (standaard `players`, of `servers`, `content`, `name`), `cursor` en `limit` (1 tot 100, standaard 50). Het antwoord is `{ apps, nextCursor, total, playEnabled }`. Beperkt tot 120 per minuut.
+
+`installable=true` beperkt de lijst tot de games die deze app daadwerkelijk op schijf kan zetten, zodat een launcher geen installatieknop tekent die hij daarna moet intrekken. Waar die build *staat*, komt uit een tweede verzoek — zie [`/apps/:id/build`](/learn/api/app/releases#waar-is-de-build-van-deze-game).
+
+<Callout type="info" title="`playEnabled` wordt ook beantwoord als het false is">
+Het speelcentrum is een instelling die een beheerder kan uitschakelen. Een app die "uitgeschakeld" niet kan onderscheiden van "geen game hier is speelbaar" zou een catalogus tekenen die stilletjes elke Play-knop kwijtraakt, zonder de gebruiker iets te lezen te geven.
+</Callout>
+
+## Een start afhandelen
+
+<Endpoint method="POST" path="/api/app/v1/play/launch">
+Eén start, afgehandeld. Authenticatie is **optioneel** — niets hier onthult iets wat een uitgelogde bezoeker niet al kon lezen.
+</Endpoint>
+
+Dezelfde overdracht die de eigen speler van de website uitvoert, over het transport van de app. Elke beslissing wordt aan de serverkant genomen en de client krijgt het antwoord te horen. De body is `appId`, `mode` (`web` of `app`) en optioneel `serverId`, `locale` (standaard `en`), `options` en `build` (een buildnaam, letters, cijfers en `._-`). Het antwoord is `data: null` wanneer het van hieruit niet beschikbaar is; anders is het voor `web` `{ mode, loaderUrl, boot }`, waarbij `boot` de descriptor is die de gameloader leest (inclusief een eenmalige overdrachtscode als het lid is ingelogd), en voor `app` `{ mode, uri, solo }`, de `tmc://`-link die aan de geïnstalleerde app wordt gegeven. Een `build` die de game niet aanbiedt wordt, anders dan al het andere hier, geweigerd met `400 build_unsupported` of een andere `400 build_…`-code die de reden noemt, omdat een stille vervanging een andere build zou zijn dan die waarover een bugrapport gaat. Beperkt tot 120 per 5 minuten.
+
+<Params>
+  <Param name="null betekent &quot;niet vanaf hier&quot;">
+    De app is verborgen, de functie staat uit, de modus is niet beschikbaar, de genoemde server hoort bij een andere game, of direct spelen staat uit en er is geen server gekozen. **Eén vocabulaire voor allemaal** — noemen welke het is, zou een aanroeper vertellen welke kolom hij moet aftasten, en geen ervan verandert wat de app met het antwoord doet.
+  </Param>
+  <Param name="Optiewaarden worden omgezet volgens de eigen declaratie van de app">
+    Ze komen van een apparaat, dus een onbekende sleutel wordt verwijderd, een verkeerd type valt terug op de standaard van de app en een geheel getal wordt binnen de gedeclareerde band gehouden. Zonder dat is een optie een niet-gevalideerde string die in een URI voor een native client wordt ingevoegd.
+  </Param>
+  <Param name="Direct spelen wordt afgedwongen, niet alleen verborgen">
+    Zonder dit tekent de app geen Play-knop — maar een deeplink en een niet-passende server bereiken deze code allebei zonder er een te passeren, en het tweede zou anders stilletjes vervallen tot precies de serverloze start die de vlag verbiedt.
+  </Param>
+</Params>
+
+Het adres van een server is afgeschermd op zijn eigen `showNetInfo`, door dezelfde helper die de serverpagina gebruikt.
+
+## De lijsten van het speelcentrum
+
+<Endpoint method="GET" path="/api/app/v1/play/page">
+De pagina van het speelcentrum: games, servers, lobby's of uitnodigingen. Authenticatie is **optioneel**; een token voegt de party van de kijker toe. Beperkt tot 240 per 5 minuten.
+</Endpoint>
+
+Query: `tab` (`games`, `servers`, `lobbies` of `invites`), `q` (tot 120 tekens), `appId`, `mode`, `sort` (`players`, `recent`, `name`, `servers`, `popular`, `trending` of `newest`), `populated`, `joinable` en `cursor` (een offset, geen ondoorzichtige string). Het antwoord is `{ tab, apps, servers, lobbies, nextCursor, anyPlayable, party, totals }` en is `null` wanneer het speelcentrum is uitgeschakeld. Rijen bevatten alleen wat een kaart tekent; een serverrij heeft `curUsers`, `maxUsers`, `map` en, als de eigenaar het toont, `host` en `port`.
+
+<Endpoint method="GET" path="/api/app/v1/play/playable">
+Welke games gespeeld kunnen worden, zodat een knop alleen wordt getekend waar hij werkt. Authenticatie is **optioneel**. Beperkt tot 240 per 5 minuten.
+</Endpoint>
+
+Het antwoord is `{ enabled, appIds, directIds, soloIds }`: de games die überhaupt speelbaar zijn, die waaraan je zonder gekozen server kunt deelnemen en die solo draaien.
+
+<Endpoint method="POST" path="/api/app/v1/play/quick-match">
+De servers van een game rangschikken en er één kiezen. Authenticatie is **optioneel**, omdat niets in de rangschikking afhangt van de kijker. Beperkt tot 60 per 5 minuten.
+</Endpoint>
+
+De body is `{ "appId": 12, "rotation": false }`. Het antwoord is `null` wanneer spelen uitstaat, of `{ appName, country, rotation, scanned, full, stale, rotationHits, top, best, tookMs }`, waarbij `best` een serverrij is en `top` de gerangschikte kandidaten met een `score` en de redenen (`why`) daarvoor.
+
+## Een server vinden vanuit een link
+
+<Endpoint method="GET" path="/api/app/v1/servers/lookup?host=&port=">
+Welke vermelde server op dat adres zit. Authenticatie is **optioneel**. Het antwoord is `{ servers }`, hooguit 10 browserrijen.
+</Endpoint>
+
+Wat de app aanroept wanneer hij een `tmc://play/<host>:<port>`-link krijgt. De rijen die terugkomen zijn de openbare catalogus — dezelfde die de browser al publiceert — dus antwoorden onthult niets nieuws, en een **uit de lijst gehaalde server wordt nog steeds gevonden**, omdat een speler die een link ernaar volgt te horen moet krijgen wat het is in plaats van niets te zien.
+
+<Params>
+  <Param name="host" type="string" required>
+    Hostnaam of IP-literal, zonder vierkante haken, tot 255 tekens. De app haalt de haken van een IPv6-adres af voordat hij vraagt.
+  </Param>
+  <Param name="port" type="number">
+    Optioneel (1 tot 65535), omdat `tmc://play/example.com` een geldige link is. Ontbreekt hij, dan komt elke poort op die host overeen, en een host met twee servers antwoordt met beide — wat de app als keuze toont in plaats van te gokken.
+  </Param>
+</Params>
+
+<Callout type="info" title="De snelheidslimiet is hier veel strenger dan bij `/browse`">
+Dertig per minuut. Een persoon volgt één link tegelijk, dus zo'n lage bovengrens raakt alleen een client met een kapotte herhaalpoging — en het voorkomt ook dat het endpoint als adresorakel wordt afgelopen.
+</Callout>
+
+## De spelersleutel met scope
+
+<Endpoint method="POST" path="/api/app/v1/play/scope-key" auth="Token">
+De identificatie van de aanroeper op één server.
+</Endpoint>
+
+```json
+{ "scope": "server:412" }
+```
+
+Het antwoord is `{ "scope": "server:412", "key": "…" }`. Een gamesessie mag deze aanroepen, en hij is beperkt tot 30 per minuut omdat elke sleutel een rij schrijft. De client van een speler vraagt erom op weg een game in en geeft het antwoord aan de server, die daarna de avatar van die speler kan lezen en schrijven — en zijn statistieken kan indienen — **zonder ooit zijn account-id te weten te komen**. Zie [de afleiding](/learn/api/integration/avatars#de-spelerssleutel).
+
+<Callout type="warning" title="Een sleutel is een identificatie, geen bewijs">
+Iedereen die er een heeft, kan hem noemen, en een client zou een server een sleutel kunnen geven die hij van een andere speler kreeg. Wat dat oplevert is **de outfit van iemand anders dragen**, omdat de endpoints erachter beperkt zijn tot de eigen inloggegevens van de server — een gestolen sleutel leest een avatar die de dief ook kon zien door naast de eigenaar te staan.
+
+Waar een server nodig heeft dat de speler heeft *bewezen* wie hij is, daarvoor zijn de connect-tickets van `gs-auth`, en de sleutel reist dan in het ticket mee in plaats van hier te worden opgevraagd.
+</Callout>
+
+**De scope is wat de aanroeper zegt**, en dat moet ook: de client treedt toe tot een server waarvan alleen hij de naam kent, en de garantie van de afleiding is dat *verschillende* scopes niet te correleren zijn — niet dat een bepaalde scope verboden is. Een speler die om `global` vraagt, kiest ervoor overal herkend te worden, en dat is zijn keuze.
+
+Een scope bestaat uit letters, cijfers en `_ . : -`, tot 64 tekens; al het andere is `400 bad_request`.
+
+## De eigen avatar van de speler
+
+<Endpoint method="GET" path="/api/app/v1/avatar" auth="Token">
+Het eigen avatardocument van de aanroeper. Een gamesessie mag het lezen (60 per minuut).
+</Endpoint>
+
+<Endpoint method="PUT" path="/api/app/v1/avatar" auth="Token">
+Opslaan. Een gamesessie wordt geweigerd: een avatar wordt op de site gemaakt, en een loader die er een kon publiceren, zou het uiterlijk van een lid stilletjes kunnen vervangen overal waar het wordt getoond. Beperkt tot 20 per minuut.
+</Endpoint>
+
+Beide antwoorden met `404 not_found` wanneer avatars op de site zijn uitgeschakeld. Een document dat de avatarcode weigert, is een `409` waarvan de `code` de reden is.
+
+Dezelfde documenten die [de integratie-endpoints](/learn/api/integration/avatars) verplaatsen, geadresseerd als "me" en geauthenticeerd met het eigen token van de speler in plaats van met serverinloggegevens. Dit is wat een game met een eigen avatar-editor in het spel aanroept, en wat de desktop-app aanroept om de figuur op zijn profielscherm te tekenen.
+
+**Er staat bewust geen sleutel met scope in dit adres.** De scoping bestaat zodat een *server* een speler niet over het platform heen kan correleren; een speler die naar zichzelf vraagt, hoeft nergens tegen beschermd te worden, en eerst zijn eigen sleutel moeten afleiden zou een ritueel zijn zonder eigenschap erachter.
+
+Een publicatie hier is precies even gezaghebbend als een vanuit de eigen editor van de site — het is het lid dat voor zichzelf handelt — dus gaat hij door dezelfde code, en een document dat een ander schema noemt, wordt om dezelfde reden geweigerd.
+
+## De cross-origin-helft
+
+Een game die **in de browser** draait, is code van derden op een eigen origin — die iframegrens is de bedoeling, geen toeval van de hosting — dus de paar routes die hij nodig heeft beantwoorden een preflight en zijn ervandaan aan te roepen: `auth/handoff`, `auth/refresh`, `auth/revoke`, `me`, `play/scope-key`, `avatar`, de vier [statistiek](/learn/api/integration/stats#zelfgerapporteerde-cijfers)routes en de twee workshoproutes. Ze accepteren allemaal een gamesessie, met twee beperkingen: `me` en `avatar` alleen om te lezen, en de tokenroutes alleen voor de eigen sessie. Elke andere route weigert die met `403 wrong_credential`.
+
+Niets anders in de app-API doet dat. De rest is een geïnstalleerde client die met ons praat, en er is geen reden om die vanaf een webpagina bereikbaar te maken.
+
+De inloggegevens van een webspeler zijn ook **geen apparaattoken** — zie [de overdrachtsflow](/learn/api/app/auth#de-overdracht-naar-de-webspeler).
+
+<Related>
+- [Avatars](/learn/api/integration/avatars) — de serverhelft
+- [Statistieken](/learn/api/integration/stats#zelfgerapporteerde-cijfers)
+- [App-API](/learn/api/app)
+</Related>

@@ -1,0 +1,99 @@
+---
+title: "gs-player-class"
+description: "Классы как ограниченный документ, который сервер может проверить без загрузки контента: здоровье, броня, множители движения, лимиты на команду и права доступа, с отказами, объясняющими причину. Смена класса вступает в силу при следующем возрождении."
+navTitle: "gs-player-class"
+order: 50
+badge: new
+keywords:
+  - "class"
+  - "classes"
+  - "loadout"
+  - "armour"
+  - "armor"
+  - "limits"
+  - "entitlement"
+  - "team shooter"
+  - "respawn"
+source:
+  - dev02:godot/gs-player-class/README.md
+---
+
+`gs-player-class` описывает, кем игрок *является* (здоровье, броня, множители движения, идентификаторы способностей и снаряжения, ограничения команд и лимиты), в виде документа, который выделенный сервер может проверить, не загружая меш, набор анимаций или оружие.
+
+Требуются `gs-core` и `gs-player`.
+
+## Использование
+
+```gdscript
+var classes := GSPlayerClassManager.new()
+classes.catalogue = GSPlayerClassCatalogue.team_shooter()
+classes.rules     = GSPlayerClassRules.standard()
+classes.team_fn   = func(key): return teams.team_of(key)
+classes.alive_fn  = func(key): return roster.get_record(key).alive
+add_child(classes)
+classes.setup()
+
+var res := classes.request("ada", &"sniper")
+if not res.ok:
+    hud.say(res.error.message)   # "Your side already has 2 Sniper."
+```
+
+## Смена вступает в силу при следующем возрождении
+
+Смена класса, пока в вас стреляют, меняет здоровье, скорость и оружие прямо посреди боя. Вместо этого записывается запрос, и его выполняет следующее возрождение:
+
+```gdscript
+classes.request("ada", &"medic")     # accepted, but not yet
+classes.pending_of("ada")            # &"medic"
+classes.class_of("ada")              # still &"assault"
+
+var spawning_as := classes.apply_pending("ada")   # on spawn: &"medic"
+```
+
+Уже мёртвый игрок получает изменение сразу: использовать тут нечего, а заставлять его ждать второй смерти только сбивает с толку.
+
+## Что внутри
+
+| | |
+| --- | --- |
+| `GSPlayerClassDef` | Один класс: здоровье, броня и её поглощение, множители движения, масса, идентификаторы контента, способности, ограничения команд, лимиты, право доступа. |
+| `GSPlayerClassCatalogue` | Набор классов. Три пресета: `single`, `team_shooter` (шесть классов, настроенных относительно друг друга) и `asymmetric`. |
+| `GSPlayerClassRules` | Когда можно сделать выбор и когда он вступает в силу. Четыре пресета и `GSConfig`. |
+| `GSPlayerClassManager` | Текущий класс, ожидающий класс, лимиты, права доступа и зеркало для клиентов. |
+| `GSPlayerClassApply` | Записывает числа класса туда, где они используются (`to_health(def, health)`, `to_movement(def, tunables)`, `knockback_scale(def)`), по принципу утиной типизации, поэтому ни gs-combat, ни gs-player-controller не называются. До него менеджер решал, кто кем является, а числа из документа никуда не попадали. |
+
+`single()` существует, чтобы и у игры без классов был один: если моделировать это как *отсутствие каталога*, каждый потребитель будет ветвиться по наличию классов.
+
+## Всё — это число или идентификатор
+
+Класс **называет** своё снаряжение, модель, набор анимаций и способности, но не содержит их. Разрешение происходит на клиенте через каталог и [gs-cloud](/learn/godot/addons/gs-cloud). Самотест дополнения не загружает контент, и это проверка данного обещания.
+
+## Отказы объясняют причину
+
+Каждая точка входа возвращает `GSResult`, потому что у каждого отказа есть фраза, которую игроку нужно прочитать.
+
+| | |
+| --- | --- |
+| `limit_per_team` | «На вашей стороне уже есть 2 Sniper.» |
+| `teams` | «Breacher недоступен вашей стороне.» |
+| `requires_entitlement` | «У вас нет Heavy.» Сама проверка принадлежит игре: дополнение, решающее вопрос прав, клиент мог бы пропатчить. |
+| `allow_midround_change` | «После начала раунда классы заблокированы.» |
+
+`options_for(key)` возвращает каждый класс с `available`, `why`, `taken` и `limit` — разница между серой кнопкой и серой кнопкой с подсказкой.
+
+## Арифметика брони
+
+```gdscript
+var hit := def.absorb(50.0, current_armour)
+health -= hit["health_damage"]
+armour  = hit["armour_left"]
+```
+
+Она находится здесь, а не в [gs-combat](/learn/godot/addons/gs-combat), потому что здесь находятся определяющие её числа, а игра, считающая всё сама, — это игра, где экран классов и модель урона расходятся в том, что значит 150 брони.
+
+<Related>
+- [gs-player](/learn/godot/addons/gs-player) · [gs-player-char](/learn/godot/addons/gs-player-char)
+- [gs-loadout](/learn/godot/addons/gs-loadout): что вы берёте с собой
+- [gs-team](/learn/godot/addons/gs-team): стороны, по которым считается лимит
+- [gs-combat](/learn/godot/addons/gs-combat): на что расходуется броня
+</Related>

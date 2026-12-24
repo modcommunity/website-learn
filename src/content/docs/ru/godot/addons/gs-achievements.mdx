@@ -1,0 +1,85 @@
+---
+title: "gs-achievements"
+description: "Заслуги игрока в виде правил над его числами: счётчики, лучшие результаты, уровни, скрытые и секретные записи, каталог, который сервер проверяет при запуске, подключаемое хранилище и пакетный отправитель в бэкбон."
+navTitle: "gs-achievements"
+order: 410
+badge: new
+keywords:
+  - "achievements"
+  - "unlocks"
+  - "progress"
+  - "tiers"
+  - "hidden"
+  - "secret"
+  - "stats"
+source:
+  - dev02:godot/gs-achievements/README.md
+---
+
+`gs-achievements` описывает достижение как данные (правила над числами игрока), а не как код внутри того, что его выдаёт. Условие в выдающем коде нельзя перечислить, показать прогресс по нему или сверить с сохранением.
+
+Требуется `gs-core`. [gs-stats](/learn/godot/addons/gs-stats) — естественный источник чисел, а [gs-auth](/learn/godot/addons/gs-auth) даёт клиент бэкбона; в исходниках ни тот, ни другой не называется.
+
+## Использование
+
+```gdscript
+var catalogue := GSAchievementCatalogue.of([
+    GSAchievement.counter(&"k10",  "First Blood", &"kills", 10),
+    GSAchievement.counter(&"k100", "Centurion",   &"kills", 100),
+    GSAchievement.make(&"flawless", "Flawless", [
+        GSAchievementRule.make(&"round_wins", 1),
+        GSAchievementRule.make(&"deaths", 0, GSAchievementRule.Op.AT_MOST),
+    ]),
+])
+
+var tracker := GSAchievementTracker.new()
+tracker.catalogue = catalogue
+tracker.store = GSAchievementStoreFile.new("user://achievements")
+tracker.unlocked.connect(func(player: String, a: GSAchievement) -> void:
+    hud.toast("%s unlocked" % a.display_name))
+add_child(tracker)
+
+await tracker.begin(player_key)         # loads their lifetime numbers
+tracker.record(player_key, &"kills", 1)
+await tracker.end(player_key)           # saves
+```
+
+`record()` объединяет по виду, объявленному правилом: счётчик складывает, а лучший результат сохраняет лучшее. Один вызов обслуживает любую статистику, и игра не может перепутать направление.
+
+Проверка каталога не загружает ни меш, ни иконку, ни сцену, поэтому выделенный сервер может решить, что кто-то заслужил, и сообщить об этом — то же правило, что в [gs-loadout](/learn/godot/addons/gs-loadout).
+
+## С gs-stats
+
+```gdscript
+var link := GSAchievementStatsLink.new()
+link.tracker = tracker
+link.stats = stats_tracker
+add_child(link)
+```
+
+<Callout type="warning" title="Итоги сессии — не приращения за всё время">
+Сигнал `recorded` из gs-stats несёт итог игрока за **сессию**, а достижение — за всю жизнь. Если подключить сигнал прямо к `record()`, нарастающий итог будет прибавляться при каждом убийстве: три после второго, шесть после третьего, десять после четвёртого.
+
+Связка хранит базовую точку и записывает разницу, а уменьшение итога считает новой сессией, а не отрицательным приращением.
+</Callout>
+
+## Отображение
+
+```gdscript
+for row in tracker.listing(player_key):
+    print(row["name"], row.get("progress", row.get("unlocked")))
+```
+
+Скрытых записей нет, пока они не получены, а секретные приходят без описания. Фильтрация происходит здесь, а не в UI, потому что описание, придержанное отрисовывающим интерфейсом, всё равно было отправлено клиенту.
+
+## Отчёт в бэкбон
+
+Включите `report_to_backbone`, и трекер сам управляет своим `GSAchievementReporter`: каждые `report_interval` секунд (по умолчанию десять) он объявляет каталог один раз (с повтором с удваивающейся задержкой, пока бэкбон недоступен; после отказа отбрасывает) и отправляет накопленные открытия одним пакетом, так что конец раунда с дюжиной наград — один запрос. `report_app` — id приложения, отправляемый с объявлением, а `await tracker.report()` отправляет по требованию. Хост, который вот-вот завершит работу, вместо этого вызывает `await tracker.drain()`: он сохраняет каждого изменившегося игрока и отправляет всё из очереди, дожидаясь уже идущей отправки, тогда как `report()` вернулся бы сразу. Пакет, не отправленный по временной причине, возвращается в начало очереди. Таймер принадлежит трекеру, потому что это единственный узел, который хост и так размещает; раньше никто в семействе не опустошал очередь, и каждое открытие лежало, пока лимит не отбрасывал его.
+
+Сайт обслуживает три маршрута отправителя (`define`, `unlock` и `player`) в том виде, в каком он их шлёт. Когда ответ 200 перечисляет `refused`-открытия — достижения без определения на сайте, — отправитель пишет их в ERROR: эти открытия потеряны, а раньше об этом не говорилось.
+
+<Related>
+- [gs-stats](/learn/godot/addons/gs-stats) — естественный источник чисел
+- [gs-leaderboard](/learn/godot/addons/gs-leaderboard) — другое, что хранит бэкбон
+- [Integration API](/learn/api/integration) — сторона бэкбона для отправителя
+</Related>

@@ -1,0 +1,182 @@
+---
+title: "Statistiken"
+description: "Werte pro Spieler, die ein Spiel führt – deklarieren, Messwerte melden und wie ein Messwert auf den bereits gespeicherten Wert trifft."
+navTitle: "Statistiken"
+order: 40
+keywords:
+  - "counter"
+  - "gauge"
+  - "kills"
+  - "playtime"
+  - "metrics"
+  - "telemetry"
+  - "player stats"
+source:
+  - docs/api/integration-api.md
+  - src/app/api/integration/v1/stats
+  - src/app/api/app/v1/stats
+---
+
+Statistiken sind die Zahlen, die ein Spiel **pro Spieler** führt: Abschüsse, Sprünge, gelaufene Meter, gespielte Sekunden, ein Level, eine Höchstgeschwindigkeit.
+
+<Callout type="info" title="Eine Statistik ist keine Bestenliste">
+Eine [Bestenliste](/learn/api/integration/leaderboards) ist eine Zahl pro Spieler, geordnet. Eine Statistik sind viele Zahlen pro Spieler, aufsummiert, und nichts hier ordnet beim Schreiben irgendetwas.
+
+„Meiste Abschüsse“ ist eine Liste, die ein Spiel über seine Statistik `kills` deklarieren kann, oder der Lesezugriff `top` unten. **Die Statistik ist die Tatsache, die Liste ist eine Sicht darauf.**
+</Callout>
+
+Wie bei Bestenlisten nennt nichts im Body eine App oder einen Server: Das Token entscheidet, wessen Statistiken das sind. App-bezogene Zugangsdaten halten die des Spiels; serverbezogene die dieses Servers.
+
+## Eine Statistik deklarieren
+
+<Endpoint method="POST" path="/api/integration/v1/stats/define" auth="Integration" scope="STATS_WRITE">
+Die Statistiken deklarieren, die das Spiel führt. Idempotent – sende beim Start die ganze Tabelle, und nur die geänderten werden angepasst.
+</Endpoint>
+
+```json
+{
+  "stats": [
+    { "key": "kills",     "name": "Kills",     "kind": "COUNTER" },
+    { "key": "level",     "name": "Level",     "kind": "GAUGE" },
+    { "key": "top_speed", "name": "Top speed", "kind": "BEST", "unit": "m/s", "decimals": 1 },
+    { "key": "best_lap",  "name": "Best lap",  "kind": "LOWEST", "decimals": 3 }
+  ],
+  "ts": 1735689600,
+  "nonce": "…"
+}
+```
+
+```json
+{ "ok": true, "created": 4, "updated": 0 }
+```
+
+Obergrenzen: **25 Statistiken pro Anfrage, 200 pro Besitzer.** Pro Statistik ist `key` ein Bezeichner von höchstens 64 Zeichen (Buchstaben, Ziffern, Punkt, Unterstrich, Doppelpunkt, Bindestrich, beginnend mit Buchstabe oder Ziffer), `name` 1 bis 120 Zeichen, `description` höchstens 500, `kind` standardmäßig `COUNTER`, `decimals` 0 bis 6 (Standard 0), `unit` höchstens 16 Zeichen und `visible` standardmäßig `true`. `define` und `submit` akzeptieren `POST` und `PUT`; die beiden Lesezugriffe nur `GET`, und jedes andere Verb ergibt `405` mit einem `Allow`-Header. Zugangsdaten, die weder an eine App noch an einen ihrer Server gebunden sind, ergeben `400`.
+
+### Die Art ist der gesamte Vertrag
+
+Sie legt fest, wie ein neuer Messwert auf den gespeicherten Wert trifft, und ist das Einzige, worin sich der zählende Server, der bündelnde Melder und diese Website alle einig sein müssen:
+
+| Art | Bei einem neuen Messwert |
+| --- | --- |
+| `COUNTER` | **Addiert** ihn. Abschüsse, Sprünge, Meter, gespielte Sekunden |
+| `GAUGE` | **Ersetzt** den gespeicherten Wert. Ein Level, ein Rang, eine Bewertung |
+| `BEST` | Behält den **höheren**. Höchstgeschwindigkeit, längste Serie |
+| `LOWEST` | Behält den **niedrigeren**. Eine persönliche Bestleistung, bei der weniger gewinnt |
+
+Ein erster Messwert gilt unverändert, egal welche Art – die erste Differenz eines Zählers ist seine erste Summe, und ein `LOWEST`, das gegen eine implizite Null verglichen würde, könnte nie geschlagen werden.
+
+<Callout type="danger" title="Eine Art ändert sich nie">
+Ein `define`, das eine bestehende Statistik mit anderer Art nennt, wird für diese Statistik in `refused[]` abgelehnt, der Rest wird angewendet.
+
+Bei einem als Gauge neu definierten Zähler würde jede gespeicherte Summe als Messwert gelesen, und jeder Wert wäre von da an falsch, **ohne dass etwas fehlschlägt**. Deklariere stattdessen einen neuen Schlüssel.
+</Callout>
+
+## Messwerte melden
+
+<Endpoint method="POST" path="/api/integration/v1/stats/submit" auth="Integration" scope="STATS_WRITE">
+Bis zu fünfzig Spieler pro Anfrage, je ein Messwert pro Statistik.
+</Endpoint>
+
+```json
+{
+  "players": [
+    {
+      "player": "srv-scoped-pseudonym",
+      "name": "Christian",
+      "stats": { "kills": 3, "level": 5, "top_speed": 41.2, "best_lap": 40.117 }
+    }
+  ],
+  "ts": 1735689600,
+  "nonce": "…"
+}
+```
+
+```json
+{ "ok": true, "players": 1, "readings": 4 }
+```
+
+`players` enthält 1 bis 50 Einträge. Jeder `player` ist der Schlüssel des Servers (bis zu 64 Zeichen aus Buchstaben, Ziffern, Punkt, Unterstrich, Doppelpunkt, Bindestrich), `name` 1 bis 64 Zeichen, und `stats` eine Map mit 1 bis 200 Messwerten, jeder eine endliche Zahl innerhalb von ±1e12. Ein abgelehnter Messwert wird in `refused` genannt, das entfällt, wenn es leer ist.
+
+**Was ankommt, ist eine Differenz, keine Summe.** Ein Melder fasst alles, was einem Spieler seit dem letzten Senden passiert ist, nach denselben Regeln der Art zu einer Zeile zusammen – `kills: 3` heißt also „drei addieren“ und `top_speed: 41.2` heißt „das Beste seit dem letzten Mal war 41.2“. Jeder Messwert wird dann nach der Art seiner Statistik mit dem gespeicherten Wert zusammengeführt.
+
+So können zwei Server denselben Spieler melden, ohne dass einer den anderen überschreibt, und die Reihenfolge, in der die Pakete ankommen, ist egal.
+
+**Die Statistik muss bereits existieren.** Ein Messwert für eine nicht deklarierte wird namentlich in `refused[]` abgelehnt – sie hat keine Art, also ließe sich der zweite Messwert nicht zusammenführen –, der Rest des Pakets wird angewendet.
+
+Ein zusammengeführter Wert jenseits von ±1e12 wird **begrenzt statt abgelehnt**, weil die Differenz, die ihn darüber brachte, für sich in Ordnung war. Eine Statistik führt Werte für **50 000 Spieler** und entfernt darüber hinaus die nach ihrer Art schlechtesten.
+
+`player` ist nie eine Nutzer-ID der Website und wird nie zu einer aufgelöst – dieselbe Regel wie bei einem [Bestenlisteneintrag](/learn/api/integration/leaderboards#player-ist-nie-ein-konto-der-website), aus demselben Grund. Weil der Schlüssel auf die *Zugangsdaten* bezogen ist, sind ein Spieler auf zwei Servern eines Spiels zwei Schlüssel, die nichts verbinden kann. **Das ist die Datenschutzeigenschaft, keine Lücke.**
+
+## Zurücklesen
+
+<Endpoint method="GET" path="/api/integration/v1/stats/player" auth="Integration" scope="STATS_READ">
+Alle Werte, die ein Spieler unter dem Besitzer der Zugangsdaten hat.
+</Endpoint>
+
+```
+GET /api/integration/v1/stats/player?player=srv-scoped-pseudonym
+```
+
+```json
+{
+  "ok": true,
+  "player": "…",
+  "name": "Christian",
+  "stats": [
+    { "key": "kills", "name": "Kills", "kind": "COUNTER", "unit": "", "decimals": 0, "value": 412 }
+  ]
+}
+```
+
+`player` ist erforderlich. Für eine Anzeigetafel, die Werte der gesamten Laufzeit neben denen der Sitzung zeigt. Ein Spieler ohne Einträge ergibt eine leere `stats`-Liste und einen `name` von `null`.
+
+<Endpoint method="GET" path="/api/integration/v1/stats/top" auth="Integration" scope="STATS_READ">
+Eine Statistik als Rangliste gelesen.
+</Endpoint>
+
+```
+GET /api/integration/v1/stats/top?stat=kills&offset=0&limit=25&player=srv-scoped-pseudonym
+```
+
+```json
+{
+  "ok": true,
+  "stat": { "key": "kills", "name": "Kills", "kind": "COUNTER", "unit": "", "decimals": 0, "players": 1204 },
+  "rows": [ { "rank": 1, "player": "…", "name": "…", "value": 9130 } ],
+  "self": { "rank": 37, "player": "…", "name": "…", "value": 412 }
+}
+```
+
+`stat` ist erforderlich, `offset` 0 bis 100.000 (Standard 0), `limit` 1 bis 100 (Standard 25), und `player` ist optional und füllt `self` (sonst ist es `null`). Eine nie deklarierte Statistik ergibt `404` mit `No such stat.`
+
+Ein `LOWEST` wird aufsteigend gerankt, alles andere absteigend. Ränge sind abgeleitet, und `self` ist die Anzahl strikt besserer Werte plus eins, genau wie beim [Lesen der Bestenliste](/learn/api/integration/leaderboards#eine-liste-zurücklesen).
+
+## Selbst gemeldete Werte
+
+Der **eigene Client** eines Spielers darf Messwerte über sich selbst melden, mit den Zugangsdaten des Spielers statt denen einer Integration:
+
+<Endpoint method="POST" path="/api/app/v1/stats/submit" auth="App token">
+`{ "app": 12, "stats": { "launches": 1 } }`
+</Endpoint>
+
+`GET /api/app/v1/stats/me?app=<id>` und `GET /api/app/v1/stats/top?app=<id>&stat=<key>` lesen sie zurück. `app` stammt aus einem Spielsitzungs-Token, sofern vorhanden, und ist für ein Geräte-Token erforderlich; eine Spielsitzung, die eine andere App nennt, wird abgelehnt statt befolgt.
+
+Die Statistik muss eine sein, die die App über `define` deklariert hat – **ein Client kann nicht deklarieren.**
+
+Sie landen auf **denselben Zeilen**, die eine app-bezogene Integration meldet und liest, weil der Schlüssel des Clients der Schlüssel des Mitglieds für den Scope `app:<id>` ist – genau das, worauf das Ziel app-bezogener Zugangsdaten aufgelöst wird, und genau das, was [`play/scope-key`](/learn/api/app/play#der-bereichsgebundene-spielerschlüssel) dem Client für diesen Scope gibt. So liest der eigene Dienst der App die selbst gemeldeten Einträge eines Spielers und die Werte seiner Server mit einem einzigen `stats/player`-Aufruf, und ein Server, auf dem das Spiel läuft, sieht diesen Spieler unter derselben ID.
+
+<Callout type="warning" title="Nichts beweist einen selbst gemeldeten Wert">
+Ein Spiel hält alles Kompetitive auf seinem Server und nutzt dies für Starts, Zeit in Menüs, Einstellungen – **ein Tagebuch, keine Anzeigetafel.**
+</Callout>
+
+## Warum das keine Spalte in einer Tabelle ist
+
+Die eigene Roster-Tabelle der Website hat mehr als hundert Millionen Zeilen, bekommt keine neuen Indizes, und jede ihrer Spalten wird jeder Roster-Zeile angelastet, die der Scanner je schreibt. Ihre Spalten sind das, was *wir* an jedem Server jedes Spiels messen; die Statistiken eines Spiels benennt das Spiel selbst, und ein fester Satz nullbarer Spalten überlebt weder das zweite Spiel noch das dritte Jahr.
+
+Eine Tabelle pro Spiel ist die andere falsche Antwort – eine Migration pro Spiel und keine gemeinsame Oberfläche. Also: **ein deklariertes Schema und darauf geschlüsselte Zeilen.**
+
+<Related>
+- [Bestenlisten](/learn/api/integration/leaderboards)
+- [Avatare](/learn/api/integration/avatars) – woher der bereichsgebundene Spielerschlüssel kommt
+- [Integrations-API](/learn/api/integration)
+</Related>

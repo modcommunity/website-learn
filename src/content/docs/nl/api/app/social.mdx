@@ -1,0 +1,255 @@
+---
+title: "Parties, vrienden en aanwezigheid"
+description: "Wat een gameclient spreekt om sociaal te zijn — een party binnengaan en leiden, de gereedronde, boekingen, vriendschapsverzoeken en vrienden vertellen waar een speler is."
+navTitle: "Parties en vrienden"
+order: 45
+badge: new
+keywords:
+  - "party"
+  - "friends"
+  - "friend request"
+  - "presence"
+  - "online status"
+  - "ready check"
+  - "invite"
+  - "reservation"
+  - "gs-party"
+  - "gs-friends"
+source:
+  - docs/api/app-social.md
+  - src/app/api/app/v1/party
+  - src/app/api/app/v1/friends
+  - src/app/api/app/v1/presence
+  - src/lib/party/limits.ts
+---
+
+Dit zijn de routes die een **gameclient** aanroept om sociaal te zijn: de party-routes die `GSPartyBackendApp` van [gs-party](/learn/godot/addons/gs-party) aanroept, en de vrienden- en aanwezigheidsroutes die `GSFriendsBackendApp` van [gs-friends](/learn/godot/addons/gs-friends) aanroept.
+
+Elk staat onder `/api/app/v1`, neemt het eigen token van de speler, antwoordt cross-origin (preflight inbegrepen) en **accepteert een gametoken** — de inloggegevens die een game in [de webspeler](/learn/api/app/auth#de-overdracht-naar-de-webspeler) heeft. Een apparaattoken werkt ook.
+
+De helft van de game*server* — de deelnemerslijst van een party lezen, haar status melden, vernemen dat hij geboekt is — is de integratie-API: zie [Parties](/learn/api/integration/parties).
+
+## Eén implementatie, twee voordeuren
+
+**Elke route is een dunne schil om de functie die de eigen party- of vriendenprocedure van de website aanroept**, met de controles en snelheidslimiet van die procedure — onder dezelfde bucketnaam. Een lid dat wisselt tussen een browsertabblad en een game krijgt wat elk afzonderlijk krijgt, niet het dubbele.
+
+Daarom ziet een weigering er ook zo uit.
+
+<Params>
+  <Param name="code is de eigen vertaalsleutel van de site">
+    `party.join.deny.full`, `friends.request.deny.cooldown` — precies de sleutel die de website gooit en die haar pagina vertaalt. `message` is de Engelse zin erachter. Vertak op `code`; gs-party en gs-friends zetten die in `GSError.detail`.
+  </Param>
+  <Param name="Een weigering zonder eigen sleutel">
+    Valt terug op een algemene code voor zijn soort: `not_found`, `forbidden`, `conflict`, `invalid`, `rate_limited`.
+  </Param>
+  <Param name="De eigen weigeringen van de pipeline blijven gelijk">
+    `unauthorized`, `token_expired`, `wrong_credential`, `bad_request` (de body klopte niet), `rate_limited` met `retryAfter`, en `internal_error`. Zie [de envelop](/learn/api/app#de-envelop).
+  </Param>
+</Params>
+
+<Callout type="info" title="Inloggegevens van een game bereiken alleen de eigen game">
+Elke route die een party aanspreekt, weigert er een uit een andere app met `party.deny.otherApp`; `party/mine` en `party/invites` tonen alleen die van de eigen game; `party/create` haalt de app uit het token en weigert een `appId` die niet overeenkomt. Inloggegevens van een apparaat zijn aan geen app gebonden en worden niet ingeperkt.
+</Callout>
+
+## Parties
+
+Id's zijn decimale **strings** — ze kunnen 2^53 overschrijden. Datums zijn ISO-strings. Voor de betekenis van de fasen en rollen, zie [de levenscyclus van een party](/learn/parties/lifecycle).
+
+| Route | Body / query | `data` | Per 5 min |
+| --- | --- | --- | --: |
+| `GET party/mine` | — | de party, of `null` | 600 |
+| `GET party/{id}` | — | de party | 200 |
+| `POST party/create` | de aanmaakinvoer van de website; `appId` optioneel bij een gametoken | de party | 5 |
+| `POST party/join` | `{ id, password?, token? }` | `{ partyId, role, leftPartyId }` | 30 |
+| `POST party/leave` | `{ id, silent? }` | `{ left, ended }` | 60 |
+| `POST party/heartbeat` | `{ id }` | `null` | 120 |
+| `POST party/kick` | `{ id, userId, ban? }` | `null` | 60 |
+| `POST party/role` | `{ id, userId, role }` — `CO_HOST` of `MEMBER` | `null` | 60 |
+| `POST party/transfer` | `{ id, userId }` | `null` | 10 |
+| `POST party/invite` | `{ id, userIds[1..25], message? }` | de aangemaakte uitnodigings-id's | 3 |
+| `GET party/invites` | — | `[{ id, partyId, partyName, inviterId, message }]` | 240 |
+| `POST party/invite/respond` | `{ inviteId, accept }` | `null`, of zoals bij `join` indien geaccepteerd | 60 |
+| `POST party/start` | `{ id, serverId? }` | het gereedoverzicht | 20 |
+| `GET party/{id}/ready` | — | het gereedoverzicht | 400 |
+| `POST party/ready` | `{ id, ready? }` — `ready` is standaard `true` | het gereedoverzicht | 60 |
+| `POST party/connected` | `{ id }` | `null` | 60 |
+| `POST party/force-start` | `{ id }` | `null` | 20 |
+| `POST party/cancel` | `{ id }` | `null` | 30 |
+| `POST party/end` | `{ id }` | `null` | 20 |
+| `GET party/{id}/reserve/offer?serverId=` | — | het boekingsaanbod | 240 |
+| `POST party/reserve` | `{ partyId, serverId, minutes, private?, note? }` | de reservering | 10 |
+| `POST party/reserve/cancel` | `{ reservationId }` | de reservering | 30 |
+
+Elke limiet geldt per lid en wordt, op de twee polling-leesacties hieronder na, gedeeld met de gelijknamige bucket van de website. `POST party/start` met een `serverId` put ook uit de server-instellen-bucket van de website (30 per 5 minuten), dus je kunt er de server van een party niet sneller mee wijzigen dan de website toestaat. `POST party/create` heeft ook de controles van de website: een host die al een actieve party heeft, wordt geweigerd met een `409` (`conflict`), en wie het dagbudget voor parties voorbij is krijgt een `429` (`rate_limited`) met de wachttijd in het bericht. Beide zijn hier benoemde weigeringen, terwijl aanmaken in de integratie-API er nog een kale `500` voor geeft. Een geraakte limiet is een `429` met `retryAfter`.
+
+### Het party-object
+
+Plat: de [party van de integratie-API](/learn/api/integration/parties#een-party-lezen) met `stage` en `members` erin.
+
+```json
+{
+  "id": "4471", "name": "Scrim", "type": "PUBLIC", "techType": "NATIVE",
+  "maxUsers": 10, "users": 4, "stage": "LOBBY",
+  "startTime": "2026-09-23T20:00:00.000Z", "endTime": null,
+  "mapName": null, "gameMode": null, "hostId": "clx…", "appId": 3, "serverId": null,
+  "members": [
+    {
+      "userId": "clx…", "displayName": "Ashley", "gameName": null,
+      "role": "HOST", "state": "JOINED", "presence": "NONE",
+      "joinedAt": "…", "leftAt": null, "readyAt": null, "connectedAt": null,
+      "score": 0, "kills": 0, "deaths": 0, "assist": 0
+    }
+  ]
+}
+```
+
+Ze wordt precies zo afgeschermd als de partypagina. Of de party überhaupt zichtbaar is, of haar deelnemerslijst meegaat, en elk lid via de eigen [privacyafhandeling](/learn/account/privacy) van de kijker — een anoniem lid, een lid dat zich heeft afgemeld voor vermeldingen en een lid dat door een van beide kanten is geblokkeerd, worden **weggelaten** in plaats van genoemd. `hostId` is `null` als de host iemand is die deze kijker niet mag noemen.
+
+<Callout type="warning" title="De eigen rij van de aanroeper is er altijd">
+In welke staat die ook is, en zelfs nadat de party voor hem onzichtbaar is geworden. Een game pollt dit om te weten wat er met zijn speler gebeurde, en gekickt, verbannen en vertrokken zijn verschillende dingen om hem te vertellen. Een lid dat uit een `PRIVATE` party is gekickt, zou haar volgens de gewone regel niet meer kunnen zien — zonder dit zou de kick lijken alsof de party verdween.
+</Callout>
+
+### Waarin het verschilt van de website
+
+<Params>
+  <Param name="heartbeat">
+    Weigert met `party.heartbeat.deny.member` wanneer de speler niet meer in de party zit — gekickt, of na genoeg stilte verwijderd — waar de procedure van de website `{ alive: false }` antwoordt. Een client behandelt de weigering als "je ligt eruit".
+  </Param>
+  <Param name="invite/respond">
+    Accepteren **neemt** ook **deel**, via de gewone deelname, dus capaciteit en bans beslissen nog steeds. Een party die sinds de uitnodiging vol is geraakt, antwoordt `party.join.deny.full`, en de uitnodiging blijft bruikbaar.
+  </Param>
+  <Param name="start">
+    Opent de gereedronde op een server — `serverId` als die is opgegeven (het moet de game van de party zijn), anders die welke de party al heeft, en `party.search.err.noServer` als er geen is. De op criteria gebaseerde [zoekfunctie](/learn/parties/matchmaking) van de website wordt hier **niet** aangeboden: een game die een server wil vinden, kiest er zelf een.
+  </Param>
+  <Param name="{id}/ready">
+    Een `GET` die de ronde **vooruit zet**, zoals die van de website: het lezen ervan start een automatische start waarvan de aftelling is verstreken. Het is idempotent, dus pollen is veilig.
+  </Param>
+  <Param name="create">
+    Slaat de captcha van het websiteformulier over — de aanroeper heeft een token dat is uitgegeven voor een aangemeld lid, en daar staat een captcha voor — en behoudt elke andere controle, inclusief het dagbudget voor parties.
+  </Param>
+</Params>
+
+De reservering is `{ id, partyId, serverId, status, private, startsAt, endsAt, releasedAt, requestedById, note }` — dezelfde vorm die de geboekte server leest uit [`GET /party/reservation`](/learn/api/integration/parties#vernemen-dat-een-server-geboekt-is).
+
+### Pollingbudgetten
+
+Twee leesacties hebben geen websiteprocedure om een limiet van te lenen, dus hebben ze eigen app-buckets:
+
+| Route | Bucket |
+| --- | --- |
+| `GET party/mine` | `app:party-mine` |
+| `GET party/invites` | `app:party-read` |
+
+De limieten staan in de tabel hierboven (600 en 240 per 5 minuten). `party/mine` is berekend op **drie clients op één account** die de gereedronde elke 1,5 seconde pollen. Voorheen deelden de twee één bucket, tot een speler met de webspeler open in een tabblad *en* de desktopgame draaiend zichzelf midden in een ronde een 429 bezorgde.
+
+## Vrienden
+
+De vriendschapsstroom van de website, regel voor regel:
+
+- **Eén rij per paar**, wie het ook eerst vroeg.
+- **Iemand vragen die jou al gevraagd heeft, accepteert die persoon.**
+- Na een afwijzing wacht **alleen de afgewezen afzender** zeven dagen; een nieuw verzoek hergebruikt de rij, omgedraaid naar de nieuwe vrager.
+- Alleen de geadresseerde mag antwoorden. Verwijderen wist de rij.
+
+| Route | Body / query | `data` | Limiet |
+| --- | --- | --- | --- |
+| `GET friends` | — | `[{ userId, displayName, avatarUrl, presence }]` | 120 per minuut |
+| `GET friends/requests` | — | `{ incoming: [Request], outgoing: [Request] }` | 120 per minuut |
+| `POST friends/request` | `{ userId }` | `{ id }` | 20 per 5 minuten, duurzaam |
+| `POST friends/respond` | `{ requestId, accept }` | `null` | 60 per 5 minuten, duurzaam |
+| `POST friends/cancel` | `{ requestId }` — de `id` van een `outgoing`-verzoek | `null` | 20 per 5 minuten, duurzaam |
+| `POST friends/remove` | `{ userId }` | `null` | 30 per 5 minuten, duurzaam |
+
+Een `Request` is `{ id, userId, displayName, createdAt }`. `id` is een **geheel getal** en gaat als `requestId` terug; `userId` is altijd de *andere* persoon.
+
+`GET friends` toont wie het vriendendock van de website toont: een blokkade in een van beide richtingen, of een lid dat zich heeft afgemeld voor sociale vermeldingen, wordt weggelaten.
+
+<Details title="Weigeringscodes">
+
+| `code` | Wanneer |
+| --- | --- |
+| `friends.request.deny.self` | Jezelf vragen |
+| `friends.request.deny.notFound` | Geen zo'n lid, **of geblokkeerd** — nooit onderscheiden |
+| `friends.request.deny.closed` | Het lid heeft vriendschapsverzoeken uitgezet |
+| `friends.request.deny.already` | Al vrienden |
+| `friends.request.deny.pending` | Je hebt al gevraagd en er is nog geen antwoord |
+| `friends.request.deny.cooldown` | Ze wezen je minder dan zeven dagen geleden af |
+| `friends.respond.deny.notFound` | Geen openstaand verzoek aan jou (een geblokkeerde aanvrager leest hetzelfde) |
+| `friends.cancel.deny.notFound` | Geen openstaand verzoek dat jij stuurde — al beantwoord, ingetrokken of van iemand anders |
+| `friends.remove.deny.notFriends` | Geen vrienden |
+
+</Details>
+
+<Callout type="info" title="Niet gevonden en geblokkeerd lezen bewust hetzelfde">
+Een apart antwoord "geblokkeerd" zou iedereen die geblokkeerd is vertellen dat dat zo is.
+</Callout>
+
+## Aanwezigheid
+
+Wat een game meldt over waar zijn speler is, zodat vrienden hem kunnen volgen.
+
+<Endpoint method="POST" path="/api/app/v1/presence" auth="Token">
+Meld waar de speler is. Antwoordt `{ ttlSec }`. Beperkt tot 60 per minuut.
+</Endpoint>
+
+```json
+{ "status": "in_game", "serverId": 4821, "partyId": "4471", "joinable": true, "detail": "Round 3" }
+```
+
+<Endpoint method="GET" path="/api/app/v1/presence?userIds=a,b" auth="Token">
+De aanwezigheid van vrienden, op gebruikers-id. Maximaal 100 id's, door komma's gescheiden. Beperkt tot 120 per minuut.
+</Endpoint>
+
+```json
+{
+  "status": "in_game",
+  "appId": 3, "appName": "Fatal Contact",
+  "serverId": 4821, "serverName": "EU #1",
+  "partyId": "4471",
+  "joinable": true,
+  "detail": "Round 3",
+  "updatedAt": "2026-09-23T20:00:10.000Z"
+}
+```
+
+`status` is `offline`, `online`, `in_game` of `away`.
+
+<Params>
+  <Param name="Een melding leeft ttlSec na de laatste">
+    Daarna leest het als offline; `offline` posten wist het meteen. Stuur de heartbeat ruim binnen het venster — gs-friends post vaak genoeg dat twee verloren berichten een speler niet even offline laten knipperen.
+  </Param>
+  <Param name="Elke melding vervangt de hele aanwezigheid">
+    Een weggelaten veld wordt gewist, niet behouden.
+  </Param>
+  <Param name="De app is die van het token, nooit die van de melding">
+    Een `serverId` die verborgen is of van een andere game, en een `partyId` waar de speler niet in zit, worden uit het bericht **geschrapt** in plaats van geweigerd. `joinable` betekent niets zonder een van die twee en wordt mee geschrapt.
+  </Param>
+  <Param name="Alleen een gametoken plaatst zijn speler">
+    Een apparaattoken is aan geen game gebonden, dus zijn bericht behoudt `status` en `detail` en laat `serverId`, `partyId` en `joinable` vallen — zonder game om tegen te controleren zou het anders de server van elke game kunnen noemen.
+  </Param>
+  <Param name="Zonder recente melding van de game">
+    Een vriend leest de eigen aanwezigheid van de website: actief op de site is `online`, inactief is `away`, al het andere offline.
+  </Param>
+</Params>
+
+**Offline is leeg**: elk nullable veld null, `joinable` false, `updatedAt` null. Dat is het antwoord voor een verlopen bericht, een gepost `offline` en **een lid wiens [privacyinstellingen](/learn/account/privacy) zijn activiteit verbergen** — dat voor iedereen offline leest, ook voor vrienden.
+
+Wat een lezer wordt verteld, wordt getoetst aan wat hij op de site kon zien: een `PRIVATE` party, of een beëindigde, wordt niet genoemd, en een verborgen server ook niet.
+
+<Callout type="warning" title="Alleen vrienden — en geen &quot;offline&quot; voor vreemden">
+`GET presence` **laat** iedereen **weg** die geen vriend van de aanroeper is, in plaats van offline voor hen te antwoorden. "Offline" zou nog steeds bevestigen dat de id iemand is.
+</Callout>
+
+| Weigerings-`code` | Wanneer |
+| --- | --- |
+| `presence.deny.status` | `status` is geen van de vier |
+| `presence.deny.detail` | `detail` langer dan 128 tekens |
+| `presence.deny.batch` | Meer dan 100 id's |
+
+<Related>
+- [Parties, conceptueel](/learn/parties)
+- [Deelnemen aan een party](/learn/parties/joining)
+- [Parties in de integratie-API](/learn/api/integration/parties) — de serverhelft
+- [Privacy](/learn/account/privacy)
+- [gs-party](/learn/godot/addons/gs-party) en [gs-friends](/learn/godot/addons/gs-friends)
+</Related>

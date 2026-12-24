@@ -1,0 +1,98 @@
+---
+title: gs-user
+description: "Spelersprofielen die iemand van server naar server volgen zonder dat die servers kunnen achterhalen dat het dezelfde persoon is: een pseudoniem id per scope, validatie van weergavenamen en verwisselbare opslag."
+navTitle: gs-user
+order: 100
+keywords:
+  - "profile"
+  - "display name"
+  - "username"
+  - "pseudonymous"
+  - "HMAC"
+  - "scoped id"
+  - "privacy"
+  - "correlation"
+source:
+  - dev02:godot/gs-user/README.md
+  - dev02:godot/gs-user/CLAUDE.md
+  - dev02:godot/gs-user/docs/design.md
+---
+
+Weergavenaam, avatarverwijzing, voorkeuren. Eén keer opgehaald bij het joinen, gecachet en nooit opnieuw gelezen op het hot path.
+
+Vereist `gs-core`.
+
+```gdscript
+var manager := GSUserManager.new()
+manager.server_id = "eu-west-1"
+add_child(manager)
+
+# identity is anything with uid, display_name and is_guest.
+var resolved := await manager.resolve(identity)
+```
+
+Het importeert niets en is geen autoload. `GSUserManager` registreert zichzelf als `gs_user_manager`, en zo vinden `gs-server` en `gs-user-avatar` hem.
+
+## Het identiteitsprobleem en het antwoord
+
+De voor de hand liggende sleutel voor een profiel is het account-id. Geef dat aan elke door de community gedraaide server en twee willekeurige beheerders kunnen logs vergelijken en reconstrueren waar iemand is geweest. Niemand hoeft kwaadwillig te zijn; het is een eigenschap van de identifier.
+
+Een server ziet het account-id dus nooit. Hij ziet een **scope-id**:
+
+```
+scoped_id = base64url(HMAC-SHA256(key, scope + U+001F + account_id))[:22]
+```
+
+Stabiel voor die speler op die server, dus bans en profielen werken. Anders in elke andere scope, dus beheerders kunnen niets correleren. Niet omkeerbaar, omdat de sleutel nooit weggaat bij wie de identiteiten uitgeeft.
+
+Een speler die over een reeks servers herkend *wil* worden, kiest voor een gedeelde scope. Een losse server zonder uitgever genereert bij de eerste start zijn eigen sleutel en krijgt dezelfde isolatie gratis.
+
+**Als de site er al een heeft uitgegeven, is dat de sleutel.** Een sleutel die van het eigen geheim van een server is afgeleid, is een goed pseudoniem dat de website nooit kan herleiden, zodat de avatar-, profiel- en statistiekenroutes de speler niet zouden kennen. De scope-introspectie van [gs-auth](/learn/godot/addons/gs-auth) draagt de sleutel per server van de site in de claim `scoped_key` van de identiteit, en `key_for` controleert hem tegen de sleutelvorm van de backbone en gebruikt hem zoals hij is; alleen een identiteit zonder krijgt een lokaal afgeleide sleutel.
+
+<Callout type="warning" title="Drie eigenschappen, en zonder één ervan is het toneel">
+De sleutel verlaat de uitgever nooit. De afleiding is een **MAC met sleutel**, geen hash: een hash zonder sleutel van een numeriek id is door opsomming binnen seconden om te keren. En kiezen voor een gedeelde scope geldt **per scope**, niet globaal: „herken me op de servers van deze community" mag niet betekenen „herken me overal".
+</Callout>
+
+## Weergavenamen
+
+Een weergavenaam is de vijandigste string die een platform accepteert: hij wordt aan elke andere speler getoond en gekozen door degene voor wie hij getoond wordt. `GSUserName` verwijdert bidirectionele overrides, tekens zonder breedte, gestapelde combinerende tekens en stuurtekens, voegt witruimte samen en weigert namen die leeg of te lang zijn of alleen uit leestekens bestaan.
+
+Het zegt niets over of een naam *aanstootgevend* is. Dat is een beleidsvraag met in elke community een ander antwoord.
+
+Standaard kan een geauthenticeerde speler zichzelf niet hernoemen: de naam komt van het account, en wie die kan overschrijven, kan als iemand anders verschijnen. Gasten hebben geen accountnaam en mogen er dus een kiezen.
+
+## Waar een game inplugt
+
+<Params>
+  <Param name="Subklasse van GSUserStore">
+    `_fetch`, `_store`, `_remove`, `_open`, `_close`, `_writable`, `_store_name`. `Memory`, `Local` (JSON-bestanden) en `Backbone` (HTTP) worden meegeleverd.
+
+    **Afwezig is geen fout.** Een nieuwe speler is het gewone geval, en een opslag die bij hem faalt, zou van elke nieuwe speler een supportticket maken. Een fout betekent dat de opslag niet kon *antwoorden*, en dat behandelt de manager anders.
+
+    `Backbone` is in gebruik: `GSPlatformIdentity` van [gs-platform](/learn/godot/addons/gs-platform) bouwt het op de integratiegegevens van de server en stuurt alleen sleutels door die de site ervoor heeft uitgegeven (de claim `scoped_key`). Op een lokaal afgeleide sleutel antwoordt de backbone met 404, dus die blijft in de lokale opslag. `GSUserStore.open()` voert één poging tegelijk uit en een tweede aanroeper wacht op het resultaat, zodat zowel de `_ready` van een manager als de `setup()` van zijn host hem kan openen.
+  </Param>
+  <Param name="GSUserManager.name_filter" type="Callable">
+    De beleidshook voor wat een naam mag zijn, bovenop de structurele opschoning.
+  </Param>
+  <Param name="GSUserScope">
+    De afleiding hierboven, plus verificatie en opslag van de sleutel. Richt hem op de sleutel van je eigen uitgever.
+  </Param>
+  <Param name="GSUserConfig">
+    Gelaagd: geëxporteerde standaardwaarden < JSON < `GS_USER_*` < `--user-*`. Bevat `resolve_timeout_sec`: een opslag die nooit antwoordt, houdt de speler anders voor altijd in de profielfase.
+  </Param>
+  <Param name="Signalen">
+    `profile_resolved`, `profile_saved`, `name_changed`, `resolve_degraded`.
+  </Param>
+</Params>
+
+## Twee opslagregels, op de harde manier geleerd
+
+**Laden mag traag zijn; opzoeken op het join-pad niet.** Een opgehaald profiel blijft gecachet nadat de speler weg is, zodat een mapwissel niet voor iedereen tegelijk opnieuw leest.
+
+**Een mislukte lezing vernietigt nooit een profiel.** Als de opslag niet kan antwoorden, krijgt de speler een profiel *alleen voor de sessie*, gemarkeerd met `created_at == 0`, dat `save()` weigert op te slaan. Een nieuw profiel schrijven zou bij het verbreken het echte profiel overschrijven en een netwerkhapering veranderen in gegevensverlies bij het *vertrekken* in plaats van bij het binnenkomen.
+
+<Related>
+- [`gs-platform`](/learn/godot/addons/gs-platform): waar de scope-sleutel wordt afgeleid
+- [`gs-user-avatar`](/learn/godot/addons/gs-user-avatar)
+- [Accountinstellingen op de site](/learn/account/profile)
+</Related>

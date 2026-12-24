@@ -1,0 +1,163 @@
+---
+title: "Crie o seu primeiro jogo"
+description: "O percurso para um programador que quer fazer um jogo sobre o GameSpice — copiar o modelo, mudar-lhe o nome, ligar os addons, executá-lo offline e contra um servidor local com o game.sh, testá-lo, e as cinco ideias do gs-core em que cada linha se apoia."
+navTitle: "Criar um jogo"
+order: 6
+badge: new
+keywords:
+  - "template"
+  - "gs-game-template"
+  - "game.sh"
+  - "third party"
+  - "tutorial"
+  - "coin grab"
+  - "rename"
+  - "GSResult"
+  - "GSNodeRef"
+  - "GSRegistry"
+  - "GSConfig"
+  - "GSLog"
+  - "achievements"
+  - "leaderboards"
+source:
+  - dev02:godot/gs-game-template/README.md
+  - dev02:godot/gs-game-template/CLAUDE.md
+  - dev02:godot/game-fatal-contact/game.sh
+  - dev02:godot/gs-game/docs/client-migration.md
+  - dev02:godot/gs-core/README.md
+  - dev02:CLAUDE.md
+---
+
+[Primeiros passos](/learn/godot/getting-started) põe a coleção na sua máquina e um jogo a funcionar. Esta página é o passo seguinte: quer **fazer** um jogo que qualquer pessoa com um servidor possa instalar e qualquer pessoa com o cliente possa jogar, sem transferir nada além do seu jogo.
+
+## 1. Comece pelo modelo
+
+O [`game-template`](https://github.com/gamespice-platform/game-template) é um jogo em rede pequeno e completo, o **Coin Grab**, escrito da forma que a plataforma quer que um jogo seja escrito: com autoridade do servidor, previsto no cliente, entregue como um pacote assinado e jogável offline a partir da mesma cena. Carregue em **Use this template** no GitHub, ou clone-o, e depois mude-lhe o nome uma vez:
+
+```bash
+git clone --depth 1 https://github.com/gamespice-platform/game-template crate-rush
+cd crate-rush && rm -rf .git && git init -b main
+tools/rename.sh cr crate-rush
+```
+
+O prefixo (`cr`) é o que separa os seus ficheiros de todos os outros jogos que um servidor tem instalados, porque um jogo entregue **não tem `class_name`**: o script muda o nome de cada ficheiro `tpl_` e de cada nome `Tpl`, e de cada menção ao repositório do modelo, para os seus. Use o nome exato do seu repositório.
+
+<Callout type="warning" title="Sem class_name num jogo, nem caminhos res:// soltos">
+Um jogo é montado em tempo de execução sob um caminho que depende da sua versão, por isso não pode declarar um nome de classe global e tem de envolver os caminhos dos seus próprios ficheiros (`TplPaths.rebase()` no modelo). A suite de pacote do modelo recusa ambos, e a CI executa-a.
+</Callout>
+
+## 2. Ligue os addons
+
+Os addons não são copiados para o seu repositório. O `addons.lock` lista cada um com a etiqueta de versão contra a qual é compilado, e um script clona essas etiquetas e liga-as:
+
+```bash
+git clone https://github.com/gamespice-platform/ci ../ci
+../ci/scripts/resolve-deps.sh .
+godot --headless --path . --import
+```
+
+Volte a executar a importação sempre que um addon adicione um `class_name`: cada projeto mantém a sua própria cache de classes, e uma desatualizada parece um addon avariado (`Identifier "GSX" not declared`).
+
+Para usar outro addon, adicione uma linha `/addons/<name>` ao `.gitignore`, reescreva o lock a partir dessas linhas e volte a ligar:
+
+```bash
+echo /addons/gs_party >> .gitignore
+tools/sync-lock.sh              # or: tools/sync-lock.sh path/to/server-deploy
+../ci/scripts/resolve-deps.sh .
+godot --headless --path . --import
+```
+
+A linha do `.gitignore` sozinha não faz nada, porque o lock é a lista que o script lê. O `sync-lock.sh` usa a etiqueta que o seu servidor instala quando encontra um checkout do `server-deploy`, e caso contrário a etiqueta de versão mais recente. Se a página de um addon disser para usar `main` em vez da última etiqueta, escreva depois `main` como ref no `addons.lock`.
+
+Trabalha dentro de toda a família? O [`bootstrap`](https://github.com/gamespice-platform/bootstrap) faz tudo isto para todos os repositórios de uma vez.
+
+## 3. Execute, aloje, teste
+
+O modelo verifica-se a si próprio com `tools/check.sh` (importar, analisar cada script, cada suite e a mudança de nome). Os **jogos de referência** têm também um `./game.sh` com um verbo para cada coisa que se faz o dia todo, e o mesmo script está em todos, por isso vale a pena conhecê-los:
+
+| Comando | O que faz |
+| --- | --- |
+| `./game.sh` ou `./game.sh play` | Joga offline, numa janela. Os argumentos depois de `--` vão para o jogo. |
+| `./game.sh online` | Um servidor local mais o cliente de navegador, e imprime a ligação. `./game.sh online down` para-o. |
+| `./game.sh server` | Apenas um servidor dedicado. `server check` inicia-o, carrega o jogo, para e sai com 0 se tiver funcionado. |
+| `./game.sh test` | Analisa cada script e depois executa cada suite, cada uma com tempo limite, e lê o stderr de cada suite. `test NAME...` executa apenas essas suites. |
+| `./game.sh shot` | Guarda uma captura em `screenshots/`. |
+| `./game.sh soak [MAP] [MIN]` | Corre bots sem interface durante algum tempo e avalia o resultado: [Testes de resistência com bots](/learn/godot/soak-testing). |
+| `./game.sh suites` | Lista as suites. |
+
+As opções vêm **antes** do comando: `./game.sh --no-parse test`, nunca `test --no-parse`. `online` e `server` usam o [`server-deploy`](/learn/godot/tooling#a-ferramenta-de-servidor-da-tmc) ao lado do seu repositório e reconstroem primeiro o pacote do jogo, por isso joga o que está agora no disco.
+
+<Callout type="info" title="Olhe para ele também">
+Nenhuma asserção chega a uma interface ou a um movimento. Cada alteração de vista ou de UI pede que se renderize um fotograma e se olhe para ele; é para isso que serve o `shot`.
+</Callout>
+
+O README do modelo percorre o mesmo caminho à mão, incluindo publicar um pacote num servidor local e entrar a partir de dois clientes; leia-o quando quiser ver o que o `online` faz por si.
+
+## 4. As cinco ideias por baixo de cada linha
+
+Estas são as convenções do [gs-core](/learn/godot/addons/gs-core) que o resto da família pressupõe. A versão longa, com as razões, está em [Convenções](/learn/godot/conventions).
+
+- **Sem autoloads.** Um autoload reserva um nome global em cada consumidor e não pode ser instanciado duas vezes, o que excluiria um servidor e um cliente no mesmo processo. É o programador que coloca os nós e encontra os serviços através do `GSRegistry`.
+- **`GSResult` para tudo o que pode falhar.** Nunca `null`, nunca um par. Verifique `ok`, ramifique segundo `error.code` face às constantes `GSError.CODE_*` (nunca segundo a mensagem) e acrescente contexto com `wrap()`.
+- **`GSNodeRef` em vez de caminhos de cena.** Um componente que precisa de um nó anfitrião exporta um `GSNodeRef` (relativo, absoluto, grupo, registo, antepassado mais próximo de um tipo, ou criar se faltar), por isso funciona onde quer que o coloque.
+- **`GSConfig` para as definições.** Declare propriedades `@export` e são sobrepostas da mesma forma em todo o lado: valores exportados predefinidos, depois um ficheiro JSON, depois o ambiente, depois a linha de comandos. Os segredos são recusados a partir do ambiente e do argv.
+- **`GSLog` para registo, com uma promessa no nível.** TRACE é detalhe por fotograma, DEBUG uma decisão, INFO o que um administrador guardaria, WARN algo recuperável que alguém deve ver, ERROR uma operação falhada, FATAL o processo não pode continuar. `print` é a saída de um programa, não é registo.
+
+```gdscript
+const CHANNEL := "crate"
+
+func join(uid: String) -> GSResult:
+    var seat := _free_seat()
+    if seat < 0:
+        return GSResult.fail(GSError.CODE_CONFLICT, "server is full")
+    GSLog.info(CHANNEL, "seated", {"uid": uid, "seat": seat})
+    return GSResult.success(seat)
+
+# a caller
+var res := join(uid)
+if not res.ok:
+    GSLog.warn(CHANNEL, "join refused: %s" % res.error)
+    return
+```
+
+Tudo nos addons tem o prefixo `GS` porque o `class_name` é global; o prefixo do seu jogo desempenha o mesmo papel.
+
+## 5. O cliente começa no `GSGameClient`
+
+Cada cliente de jogo adiciona primeiro, no `_ready`, o `GSGameClient` do [`gs-game`](/learn/godot/addons/gs-game). É a camada de plataforma que todos os jogos repetem: o ecrã de carregamento, o menu de definições e de Escape, a consola, Tab para o quadro, M para o menu de mapas, e a entrada retida enquanto o ecrã está visível ou há um menu aberto. Acrescente as suas próprias retenções na porta dele (`gate.hold(&"map", "Loading the map")` e depois `gate.release(&"map")`). O `game/tpl_client.gd` do modelo é o cliente convertido a copiar, e o `docs/client-migration.md` do gs-game lista os passos e o que um jogo apaga depois.
+
+## 6. O que os jogadores recebem na plataforma
+
+O modelo já inicia a sessão dos jogadores e guarda o que fazem, num servidor com uma credencial de site (ver [Inscrição de servidores](/learn/api/integration/enrolment)). Offline, e num servidor sem ela, o jogo joga-se da mesma forma e nada é enviado.
+
+| Funcionalidade | O que recebe | Onde alterar |
+| --- | --- | --- |
+| Início de sessão | A conta do site de um jogador é quem ele é no seu servidor; um convidado pode entrar na mesma. | `_make_identity` em `game/tpl_module.gd` |
+| Avatar | O servidor lê-o, com um esquema genérico quando o jogo não tem um. O Coin Grab desenha discos, por isso um jogo com personagens desenha-o. | [`GSPlatformIdentity`](/learn/godot/addons/gs-platform) |
+| [Estatísticas](/learn/api/integration/stats) | `tpl.coins` e `tpl.best_score`, guardadas e enviadas para o site. | `game/tpl_progress.gd` |
+| [Conquistas](/learn/api/integration/achievements) | `tpl.first_coin` e `tpl.hoarder`, anunciadas a todos. | `game/tpl_progress.gd` |
+| [Tabela de classificação](/learn/api/integration/leaderboards) | `tpl_coins`, publicada no site. | `boards` em `game/tpl_progress.gd` |
+| [Loja](/learn/api/integration/store) | A página da loja dentro do jogo, no menu Esc, num servidor. | `use_store_page` em `GSGameClient` |
+| Emotes | Os emotes do site de um jogador com sessão iniciada, mostrados por nome sobre o seu disco. Precisa de um servidor, por isso não em modo solo. | `gesture` em `game/tpl_view.gd` |
+| [Pontos da aplicação](/learn/api/integration/points) | Uma conquista obtida comunica `tpl_achievement`, assim que o servidor tenha `app_id` e uma chave (`user://app_points.json` ou `GS_POINTS_*`). | `_on_earned` em `game/tpl_module.gd` |
+
+`stats_report 0` no servidor mantém locais as estatísticas, conquistas e tabelas. Mude os id para o seu prefixo e declare no site os que mantiver para a sua aplicação.
+
+Os [saves na nuvem](/learn/godot/addons/gs-save) não estão no modelo: substitua `_cloud_save_slot()` e `_cloud_save_loaded()` no seu módulo para os usar.
+
+<Callout type="info" title="Etiquetas de addons antigas">
+O envio ativo por predefinição, a página da loja por predefinição e os pontos da aplicação precisam de versões atuais do `gs-game`, `gs-platform` e `gs-stats`. Um servidor com etiquetas mais antigas executa o jogo sem eles.
+</Callout>
+
+## 7. Publique
+
+Envie uma etiqueta `v*` e o [ci](/learn/godot/tooling#ci) empacota o jogo; o site assina-o e publica-o como `<your site username>/<repository>`, e um servidor instala-o por esse nome. A ordem das etiquetas entre addons, lock e shell está em [Publicar versões](/learn/godot/releasing).
+
+<Related>
+- [Primeiros passos](/learn/godot/getting-started)
+- [Convenções](/learn/godot/conventions)
+- [Pontos de extensão](/learn/godot/extending)
+- [Jogos de referência](/learn/godot/games)
+- [Testes de resistência com bots](/learn/godot/soak-testing)
+- [Publicar versões](/learn/godot/releasing)
+</Related>

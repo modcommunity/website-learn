@@ -1,0 +1,144 @@
+---
+title: gs-props
+description: "サンドボックス層。スポーンできる prop のカタログ、プレイヤーごとの予算と取り消しスタック、掴んで固定するフィジックスガン、弾き飛ばすグラビティガンがあります。"
+navTitle: gs-props
+order: 380
+keywords:
+  - "sandbox"
+  - "props"
+  - "spawn menu"
+  - "physics gun"
+  - "gravity gun"
+  - "gmod"
+  - "undo"
+  - "budget"
+  - "cleanup"
+source:
+  - dev02:godot/gs-props/README.md
+  - dev02:godot/gs-props/CLAUDE.md
+  - dev02:godot/gs-props/docs/spawning.md
+---
+
+スポーンできる prop、サーバーを生かし続ける制限、そしてそれらを動かすツールです。
+
+`gs-core` が必要です。
+
+## サーバー権威で、予測しない
+
+剛体物理はマシン間で再現できません。ソルバーの反復順序や各 float の最下位ビットが異なるため、予測した prop は常に訂正される prop になります。**すべての prop はサーバーが所有し、クライアントは言われたとおりに描画し、ツールは意図を送ります。**
+
+```gdscript
+var spawner := GSPropSpawner.new()
+spawner.authoritative = true                  # on the server only
+spawner.catalogue = GSPropCatalogue.load_json("res://props.json").value
+spawner.limits = GSPropLimits.new()
+spawner.world_ref = GSNodeRef.of_path(^"../World")
+add_child(spawner)
+
+spawner.refused.connect(func(player, prop, reason): tell(player, reason))
+
+spawner.advance(delta)
+spawner.spawn(&"crate", player_id, aim_point, Basis.IDENTITY)
+```
+
+```json
+{
+  "format": 1,
+  "props": [
+    {"id": "crate", "name": "Crate", "category": "props",
+     "scene": "res://props/crate.tscn", "mass": 20},
+    {"id": "safe", "category": "props",
+     "scene": "res://props/safe.tscn", "mass": 900, "cost": 8},
+    {"id": "pillar", "category": "scenery",
+     "scene": "res://props/pillar.tscn", "can_grab": false}
+  ]
+}
+```
+
+## ツール
+
+```gdscript
+var gun := GSPhysGun.new()
+gun.spawner = spawner
+gun.wielder = player_id
+
+gun.grab(space_state, eye_position, aim_direction, view_basis)
+gun.hold(eye_position, aim_direction, view_basis, delta)   # every physics tick
+gun.push(scroll_amount, delta)
+gun.release()
+gun.freeze_held()
+```
+
+```gdscript
+var grav := GSGravGun.new()
+grav.pull(space_state, eye_position, aim_direction)
+grav.carry(eye_position, aim_direction, delta)
+grav.punt(space_state, eye_position, aim_direction)
+```
+
+フィジックスガンは変換ではなく**バネ**で掴みます。剛体に変換を直接設定するとソルバーと争い、震えて触れるものを何でも突き飛ばす prop になります。
+
+## prop を壊す、上に立つ
+
+`GSPropDamage` は prop のヒットポイントを持ち、誰にもダメージを与えません。数値は `GSPropDef` の `max_health` と `break_impact_speed` にあるため、シーンを読み込まずに定義を確認できます。状態はインスタンス ID をキーにするので、壊れる prop もルートに `RigidBody3D` がある普通のシーンのままです。`break_impact_speed` がダメージではなく速度なのは、木箱は人がぶつかって歩いても壊れず、バスには耐えてはならないからです。`max_health = 0` は破壊不可です。このフィールドより前に書かれた prop はすべてゼロにデコードされるためです。何かが爆発すると爆風を記述してほかの prop を押します。それが人に何をするかは [gs-combat](/learn/godot/addons/gs-combat) の担当です。シグナルは `damaged`、`broken`、`exploded` です。
+
+`GSPropCarry` は木箱を背景ではなく物体にします。キャラクターのモーターは形状をスイープして滑るため、これがないと木箱は床とまったく同じく固く動きません。`stand()` はプレイヤーの重みを足元の prop にかけ、`ride()` はプレイヤーを一緒に運び（角速度も含みます。そうしないと回る木箱の上のプレイヤーは中心へ流れます）、`push()` は押します。モーターの `ground_id` を読みますが、これはローカルなハンドルで、意図的にシミュレーションには含めていません。
+
+## モデルのフォルダーから prop を作る
+
+`GSPropFolder.load_into()` は `.glb` と `.gltf` のフォルダーをコードなしでカタログの prop にします。スキャン対象のディレクトリに現れたモデルは prop で、サブフォルダーがカテゴリになり、`props.json` やモデルの隣の JSON（と `.png` のサムネイル）が名前、カテゴリ、クレジットなどを指定します。`GSPropModel` は、ボディの見た目、ハル、質量としてのモデルファイルです。衝突形状はモデルの形に沿うため、prop は境界を囲む箱ではありません。`GSPropCatalogue.follow_content()` はソロではプレイヤーが購読している Workshop の prop を列挙します。オンラインでは何も出さず、ゲーム自身の ID が優先されます。
+
+## おもちゃ
+
+おもちゃは、マップがデータで配置する、ネットワーク対応の物理おもちゃや操作できる物です。ボール、シーソー、回転遊具、トランポリン、鐘などがあり、`GSPropToyBox` が保持します。サーバーがシミュレートし、クライアントは送られた内容を描画します。
+
+- **射撃と爆風。** `shot(collider, point, direction, damage)` はヒットスキャンのダメージを押す力に変え、おもちゃのインデックスを返します（おもちゃでなければ -1）。`shot_along(origin, direction, reach, damage, wall_mask)` は、おもちゃの占有範囲が物理空間に存在せず、自前のトレースがおもちゃに当たらないゲーム向けです。`blast(at, radius, speed)` は重さに関係なく同じ速度でおもちゃを飛ばし、撃たれた鐘は鳴ります。
+- **運ぶ。** 回転遊具は、`GSPropCarry.toys` を通じて上に立つ人を軸の周りに運びます。
+- **Cvar。** `sv_toys` で無効にし、`sv_toys_awake` で同時にシミュレートする数の上限を決め、`sv_toys_push` で歩いてぶつかったときに押す強さを設定します。`GSPropToyCatalogue.merge_json()` でおもちゃを追加、再調整します。
+
+## ゲームとの接続点
+
+<Params>
+  <Param name="GSPropCatalogue / GSPropDef">
+    スポーンできるものです。ID、名前、カテゴリ、シーン、質量、コスト、
+    `can_grab`、体力、`meta` 辞書があります。配信された prop は `content_id` を
+    持ち、`ensure_content()` がカタログの prop を含むパックを取得します。
+  </Param>
+  <Param name="GSPropDef.meta.script" type="a PATH">
+    コードを持つ prop です。**`class_name` ではなくパス**です。マウントした
+    `.pck` は `class_name` のグローバルを登録できないため、配信される prop が取れる
+    形はパスだけです。
+    [game-playlot](/learn/godot/games#game-playlot) を参照してください。
+  </Param>
+  <Param name="GSPropLimits">
+    プレイヤーごとの数、固定した数、スポーンのクールダウン、取り消しの深さ、
+    全体の上限、掴める質量の制限です。それぞれがサンドボックスサーバーが落ちる
+    特定の原因を防ぎます。
+  </Param>
+  <Param name="GSPropTool のサブクラス">
+    `effective_reach`、`target`、`may_act_on`。新しいサンドボックスツールや武器を
+    作れます。同梱のものは `GSPhysGun` と `GSGravGun` です。
+  </Param>
+  <Param name="シグナル">
+    スポナーの `spawned`、`removed`、`refused`、`GSPhysGun` の `grabbed`、
+    `released`、`freeze_changed` です。
+  </Param>
+</Params>
+
+<Callout type="warning" title="所有と取り消しは別のリスト">
+1 つのリストだった頃は、取り消しの深さに切り詰めると、履歴だけでなく所有者の
+*アカウント*からも prop が外れました。プレイヤーは `undo_depth` 個を予算に数え
+させ、それを超える分はいくつでも無料で持てました。そして `clear_player` は残りを
+ワールドに残しました。
+</Callout>
+
+<Callout type="warning" title="`GSPropDef.mass` はボディに届かなければならない">
+20 kg で保存したシーンに、カタログで 900 kg と指定すると、フィジックスガンは重すぎる
+として拒否し、グラビティガンはビーチボールのように投げます。これは、1 つのシーンを
+十数個の prop で使い回すという安上がりな方法でゲームを出した瞬間に現れます。
+</Callout>
+
+<Related>
+- [`gs-player-controller`](/learn/godot/addons/gs-player-controller)
+- [game-playlot](/learn/godot/games#game-playlot)
+</Related>

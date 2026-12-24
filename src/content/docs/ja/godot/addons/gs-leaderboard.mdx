@@ -1,0 +1,101 @@
+---
+title: "gs-leaderboard"
+description: "ボード（プレイヤー 1 人につき 1 つの数値の順位で、文字列キーで範囲を限定）に加え、プレイヤー別統計、ランキングポイント、ストアインターフェイス、TMC バックボーンへのバッチ送信。"
+navTitle: "gs-leaderboard"
+order: 390
+keywords:
+  - "leaderboard"
+  - "board"
+  - "ranking"
+  - "rank"
+  - "top"
+  - "scores"
+  - "points"
+  - "statistics"
+source:
+  - dev02:godot/gs-leaderboard/README.md
+  - dev02:godot/gs-leaderboard/CLAUDE.md
+  - dev02:godot/gs-leaderboard/docs/backbone.md
+---
+
+ボードは**プレイヤー 1 人につき 1 つの数値の順位で、文字列キーで範囲を限定するもの**です。「surf_beginner のメイントラック、通常スタイルの最速タイム」「今週の最多キル」「アリーナ最高スコア」は、設定が違うだけの同じものです。
+
+`gs-core` が必要です。`gs-auth` は任意で、決して import されません。
+
+```gdscript
+var boards := GSLeaderboardManager.new()
+boards.store = GSLeaderboardStoreMemory.new()
+add_child(boards)
+
+var fastest := GSLeaderboardDef.make(&"fastest", GSLeaderboardDef.Kind.TIME)
+fastest.display_name = "Fastest time"
+fastest.publish = true                # opt in to the site leaderboard
+boards.define(fastest)
+
+# one definition, one board per (map, track, style)
+await boards.submit(&"fastest",
+    {"map": "surf_beginner", "track": "0", "style": "normal"},
+    player_id, player_name, run.time())
+
+var page := await boards.page(&"fastest", {"map": "surf_beginner", ...})
+```
+
+順序は 4 つ（`TIME`、`SCORE`、`POINTS`、`PENALTY`）で、表示はタイムとスコアを区別します。**インメモリストアは書き込み時に順位を確定します**。「自分は 1 位か」は書き込みよりずっと多く聞かれるからです。SQL ストアは読み取り時に計算します（同点は同順位）。順位を保存すると、投稿のたびにボードの全プレイヤー分の書き込みが必要になるためです。
+
+## 統計
+
+```gdscript
+var session := GSStatSet.new()
+session.add(&"jumps", stats.jumps)
+session.add(&"distance", metres)
+session.set_best(&"top_speed", stats.max_speed)
+
+await boards.add_stats(player_id, session)
+await boards.publish_stat(&"most_jumps", {}, player_id, player_name, &"jumps")
+```
+
+どのカウンターもボードにできます。ボードと統計は別の問題（順位付けする 1 つの数値と、蓄積する多数の数値）なので、後者には [`gs-stats`](/learn/godot/addons/gs-stats) が別にあります。
+
+## ゲームの接続点
+
+<Params>
+  <Param name="GSLeaderboardStore のサブクラス">
+    `put`、`page`、`entry_for`、`count_on`、`remove`、`add_stats`、`stats_for`。実装は 2 つあります。`GSLeaderboardStoreMemory` と、`gs-sql` ドライバーで実テーブルに保存する `GSLeaderboardStoreSql`（ダックタイピングで保持するので `gs-leaderboard` は `gs-sql` に依存しません）。SQL 呼び出しはすべて中断するので、その場合は `submit_async`、`page_async`、`entry_for_async` を使います。通常の形式は拒否します。両者を入れ替えても上位は何も変わりません。**並べ替えはマネージャーが行い、ストアは行う必要がありません。**
+  </Param>
+  <Param name="GSLeaderboardDef">
+    種類、表示名、スコープキー、値の書式、そしてサイトのリーダーボードへの参加を示す `publish`。
+  </Param>
+  <Param name="GSLeaderboardReporter">
+    バックボーンへの投稿をまとめ、障害中もキューを保持し、1 日停止してもサーバーを枯渇させないよう上限があります。`boards.reporter.client` は `gs-auth` の `GSBackboneClient` を受け取ります。
+  </Param>
+  <Param name="シグナル">
+    `entry_accepted`, `entry_refused`, `stats_changed`.
+  </Param>
+</Params>
+
+## サイトへの報告
+
+```gdscript
+boards.report_to_backbone = true
+boards.reporter.client = backbone_client
+```
+
+サーバーまたはアプリ単位の連携で `LEADERBOARD_WRITE` スコープが必要です。イベントごとには送信せず、エントリはキューに入れてまとめて送ります。
+
+<Callout type="info" title="意図的に仮名">
+「このプレイヤーはあのメンバーだ」と主張できるサーバーは、任意のスコアに任意の名前を付けられます。だから紐付けは*プレイヤー*が証明する必要があり、[`gs-auth`](/learn/godot/addons/gs-auth) のデバイスコードとチケットの流れはそのためにあります。
+</Callout>
+
+<Callout type="warning" title="`to_dictionary()` は自身の辞書を渡してはならない">
+GDScript の `Dictionary` は参照で、`GSLeaderboardDef.scoped()` はそれを経由します。そのためスコープ付きボードと元のテンプレートは**同じオブジェクト**になり、サーバー上のすべてのボードが最後に要求されたスコープになっていました。同じエイリアスはさらに 3 か所で見つかりました。
+</Callout>
+
+<Callout type="warning" title="スコープキーはテキストでソート">
+`scope_key()` はスコープのキーを順に並べてボードのアドレスを作ります。`Array.sort()` は StringName をテキストではなくインターンされた位置で並べるため、同じスコープがプロセスごとに別のボード（ストアの行、サイトのアドレス）を指すことがありました。今はテキストで並べ、`StringName` や `String` / `StringName` 混在のキーでも同じボードになります。
+</Callout>
+
+<Related>
+- [`gs-stats`](/learn/godot/addons/gs-stats)
+- [`gs-timer`](/learn/godot/addons/gs-timer)
+- [連携 API](/learn/api/integration/leaderboards)
+</Related>

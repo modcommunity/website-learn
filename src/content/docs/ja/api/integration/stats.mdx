@@ -1,0 +1,182 @@
+---
+title: "統計"
+description: "ゲームが保持するプレイヤーごとの数値。宣言方法、読み取り値の登録、読み取り値が保持中の値にどう反映されるかを説明します。"
+navTitle: "統計"
+order: 40
+keywords:
+  - "counter"
+  - "gauge"
+  - "kills"
+  - "playtime"
+  - "metrics"
+  - "telemetry"
+  - "player stats"
+source:
+  - docs/api/integration-api.md
+  - src/app/api/integration/v1/stats
+  - src/app/api/app/v1/stats
+---
+
+統計は、ゲームが**プレイヤーごと**に保持する数値です。キル数、ジャンプ数、走った距離、プレイ時間、レベル、最高速度などです。
+
+<Callout type="info" title="統計はリーダーボードではありません">
+[リーダーボード](/learn/api/integration/leaderboards)はプレイヤーごとに 1 つの数値を順位付けしたものです。統計はプレイヤーごとの多数の数値の累積で、ここでは書き込み時に何も順位付けしません。
+
+「キル数最多」は、ゲームが `kills` 統計に対して宣言できるボードか、下記の `top` 読み取りです。**統計が事実で、ボードはその見え方です。**
+</Callout>
+
+リーダーボードと同じく、ボディはアプリもサーバーも指定しません。どちらの統計かはトークンが決めます。アプリスコープの認証情報はゲームの統計を、サーバースコープのものはそのサーバー自身の統計を持ちます。
+
+## 統計の宣言
+
+<Endpoint method="POST" path="/api/integration/v1/stats/define" auth="Integration" scope="STATS_WRITE">
+ゲームが保持する統計を宣言します。冪等なので、起動時に表全体を送れば、変更されたものだけが反映されます。
+</Endpoint>
+
+```json
+{
+  "stats": [
+    { "key": "kills",     "name": "Kills",     "kind": "COUNTER" },
+    { "key": "level",     "name": "Level",     "kind": "GAUGE" },
+    { "key": "top_speed", "name": "Top speed", "kind": "BEST", "unit": "m/s", "decimals": 1 },
+    { "key": "best_lap",  "name": "Best lap",  "kind": "LOWEST", "decimals": 3 }
+  ],
+  "ts": 1735689600,
+  "nonce": "…"
+}
+```
+
+```json
+{ "ok": true, "created": 4, "updated": 0 }
+```
+
+上限は **1 リクエストあたり 25 件、所有者あたり 200 件**です。統計ごとに、`key` は 64 文字以内の識別子（英字、数字、ドット、アンダースコア、コロン、ハイフン。先頭は英字か数字）、`name` は 1 から 120 文字、`description` は 500 以内、`kind` は既定で `COUNTER`、`decimals` は 0 から 6（既定値 0）、`unit` は 16 文字以内、`visible` は既定で `true` です。`define` と `submit` は `POST` と `PUT` を受け付け、2 つの読み取りは `GET` のみで、他の動詞は `Allow` ヘッダー付きの `405` です。アプリにもそのサーバーにも紐づかない認証情報は `400` です。
+
+### 種類がすべての取り決めです
+
+新しい読み取り値が保持値にどう反映されるかを定めるもので、数えるサーバー、まとめて送るレポーター、このサイトの三者が一致していなければならない唯一の点です。
+
+| 種類 | 新しい読み取り値が来たとき |
+| --- | --- |
+| `COUNTER` | **加算**します。キル、ジャンプ、距離、プレイ秒数 |
+| `GAUGE` | 保持値を**置き換え**ます。レベル、ランク、レーティング |
+| `BEST` | **大きい方**を保持します。最高速度、最長連勝 |
+| `LOWEST` | **小さい方**を保持します。小さいほど良い自己ベスト |
+
+最初の読み取り値は種類に関係なくそのまま保持されます。カウンターの最初の差分は最初の合計であり、`LOWEST` を暗黙のゼロと比べれば決して更新できなくなるからです。
+
+<Callout type="danger" title="種類は変更できません">
+既存の統計を別の種類で指定した `define` は、その統計について `refused[]` で拒否され、残りは適用されます。
+
+カウンターをゲージとして再定義すると、保持中の合計がすべて読み取り値として解釈し直され、**何も失敗しないまま**以後のすべての値が誤りになります。代わりに新しいキーを宣言してください。
+</Callout>
+
+## 読み取り値の登録
+
+<Endpoint method="POST" path="/api/integration/v1/stats/submit" auth="Integration" scope="STATS_WRITE">
+1 リクエストで最大 50 人、各プレイヤーは統計ごとに 1 つの読み取り値です。
+</Endpoint>
+
+```json
+{
+  "players": [
+    {
+      "player": "srv-scoped-pseudonym",
+      "name": "Christian",
+      "stats": { "kills": 3, "level": 5, "top_speed": 41.2, "best_lap": 40.117 }
+    }
+  ],
+  "ts": 1735689600,
+  "nonce": "…"
+}
+```
+
+```json
+{ "ok": true, "players": 1, "readings": 4 }
+```
+
+`players` は 1 から 50 件です。各 `player` はサーバーのキー（英字、数字、ドット、アンダースコア、コロン、ハイフンの最大 64 文字）、`name` は 1 から 64 文字、`stats` は 1 から 200 件の読み取り値のマップで、各値は ±1e12 以内の有限数です。拒否された値は `refused` に示され、空なら省略されます。
+
+**届くのは合計ではなく差分です。** レポーターは前回の送信以降にプレイヤーに起きたことを、同じ種類のルールで 1 行にまとめます。つまり `kills: 3` は「3 を加える」、`top_speed: 41.2` は「前回以降の最高は 41.2」です。各読み取り値はその統計の種類に従って保持値に合成されます。
+
+これにより 2 台のサーバーが互いを上書きせずに同じプレイヤーを報告でき、バッチの到着順も関係なくなります。
+
+**統計はあらかじめ存在していなければなりません。** 未宣言の統計への読み取り値は、名前を挙げて `refused[]` で拒否されます（種類がないので 2 回目の値を合成できません）。バッチの残りは適用されます。
+
+合成後の値が ±1e12 を超える場合は**拒否せず上限で打ち切ります**。超えさせた差分自体は正しかったためです。1 つの統計は **50,000 人**分の値を保持し、超えると種類に照らして最も悪いものから削除します。
+
+`player` はサイトのユーザー ID ではなく、解決されることもありません。[リーダーボードのエントリ](/learn/api/integration/leaderboards#player-はサイトのアカウントではありません)と同じルールで、理由も同じです。キーは*認証情報*ごとにスコープされるため、同じゲームの 2 つのサーバーにいるプレイヤーは、何にも結び付けられない 2 つのキーになります。**これは欠陥ではなく、プライバシー上の特性です。**
+
+## 読み出し
+
+<Endpoint method="GET" path="/api/integration/v1/stats/player" auth="Integration" scope="STATS_READ">
+認証情報の所有者の下で、1 人のプレイヤーが持つすべての値です。
+</Endpoint>
+
+```
+GET /api/integration/v1/stats/player?player=srv-scoped-pseudonym
+```
+
+```json
+{
+  "ok": true,
+  "player": "…",
+  "name": "Christian",
+  "stats": [
+    { "key": "kills", "name": "Kills", "kind": "COUNTER", "unit": "", "decimals": 0, "value": 412 }
+  ]
+}
+```
+
+`player` は必須です。セッションの数値の横に通算の数値を表示するスコアボード向けです。記録のないプレイヤーには空の `stats` 一覧と `null` の `name` を返します。
+
+<Endpoint method="GET" path="/api/integration/v1/stats/top" auth="Integration" scope="STATS_READ">
+1 つの統計をランキングとして読み出します。
+</Endpoint>
+
+```
+GET /api/integration/v1/stats/top?stat=kills&offset=0&limit=25&player=srv-scoped-pseudonym
+```
+
+```json
+{
+  "ok": true,
+  "stat": { "key": "kills", "name": "Kills", "kind": "COUNTER", "unit": "", "decimals": 0, "players": 1204 },
+  "rows": [ { "rank": 1, "player": "…", "name": "…", "value": 9130 } ],
+  "self": { "rank": 37, "player": "…", "name": "…", "value": 412 }
+}
+```
+
+`stat` は必須、`offset` は 0 から 100,000（既定値 0）、`limit` は 1 から 100（既定値 25）、`player` は任意で `self` を埋めます（指定しなければ `null`）。宣言されていない統計は `No such stat.` の `404` です。
+
+`LOWEST` は昇順、それ以外は降順で順位付けします。順位は算出値で、`self` は自分より厳密に良い値の数に 1 を足したもので、[リーダーボードの読み出し](/learn/api/integration/leaderboards#ボードの読み出し)とまったく同じです。
+
+## 自己申告の値
+
+プレイヤー**自身のクライアント**は、連携の認証情報ではなくプレイヤー本人の認証情報で、自分についての読み取り値を登録できます。
+
+<Endpoint method="POST" path="/api/app/v1/stats/submit" auth="App token">
+`{ "app": 12, "stats": { "launches": 1 } }`
+</Endpoint>
+
+`GET /api/app/v1/stats/me?app=<id>` と `GET /api/app/v1/stats/top?app=<id>&stat=<key>` で読み出します。`app` はゲームセッショントークンがあればそこから取り、デバイストークンでは必須です。別のアプリを指定したゲームセッションは従わずに拒否します。
+
+統計はアプリが `define` で宣言したものでなければなりません。**クライアントは宣言できません。**
+
+これらはアプリスコープの連携が登録・読み出すのと**同じ行**に入ります。クライアントのキーはスコープ `app:<id>` に対するメンバーのキーで、アプリスコープの認証情報の対象が解決される先、そして [`play/scope-key`](/learn/api/app/play#スコープ付きプレイヤーキー) がそのスコープについてクライアントに渡すものと完全に一致するからです。そのためアプリ自身のサービスは、プレイヤーの自己申告の記録とサーバーの数値を 1 回の `stats/player` 呼び出しで読め、ゲームを動かすサーバーもそのプレイヤーを同じ ID で認識します。
+
+<Callout type="warning" title="自己申告の値を証明するものはありません">
+ゲームは競技性のあるものはサーバー側で保持し、この機能は起動回数、メニューでの滞在時間、設定などに使ってください。**日記であって、スコアボードではありません。**
+</Callout>
+
+## なぜテーブルの列ではないのか
+
+サイト自身の名簿テーブルは 1 億行を超え、新しいインデックスは追加できず、各列のコストはスキャナーが今後書き込むすべての名簿行にかかります。その列は*私たち*があらゆるゲームのあらゆるサーバーについて計測するものです。ゲームの統計はゲームが名前を付けるもので、固定の nullable 列の組は 2 本目のゲームも 3 年目も持ちこたえられません。
+
+ゲームごとのテーブルも誤りです。ゲームごとにマイグレーションが必要で、共通の窓口がありません。そこで**宣言されたスキーマと、それをキーにした行**にしています。
+
+<Related>
+- [リーダーボード](/learn/api/integration/leaderboards)
+- [アバター](/learn/api/integration/avatars)：スコープ付きプレイヤーキーの出どころ
+- [連携 API](/learn/api/integration)
+</Related>

@@ -1,0 +1,208 @@
+---
+title: "Releases und Dateien"
+description: "Versionen und die Dateien zum Herunterladen — Uploads, Größenlimits, Scan-Status und das automatische Spiegeln von Releases aus einem Repository, dessen Besitz du nachgewiesen hast."
+order: 10
+badge: updated
+keywords:
+  - "release"
+  - "version"
+  - "mirror"
+  - "sync"
+  - "repository"
+  - "GitHub"
+  - "prerelease"
+  - "artifact"
+source:
+  - prisma/models/release.prisma
+  - prisma/models/file-upload.prisma
+  - prisma/models/content-release-sync.prisma
+  - src/worker/jobs/content/release-sync.ts
+  - src/types/content/repo_ownership.ts
+---
+
+Ein **Release** ist eine Version eines Elements: eine Versionsbezeichnung, optionale Hinweise und eine Reihe von Dateien. Mods, Assets und Server können alle Releases erstellen.
+
+## Ein Release im Browser hinzufügen
+
+1. Öffne den Editor deines Elements. Bei einem Mod ist das **Verteilung**, bei einem Asset **Veröffentlichung**. Der Tab **Releases** der Elementseite hat ebenfalls **Release hinzufügen**.
+2. Drücke **Release hinzufügen**. Auf der Seite öffnet sich ein Block namens **Release 1**.
+3. Gib die **Version** (bis zu 191 Zeichen) und eventuelle Hinweise ein.
+4. Füge deine Dateien hinzu. Ein normales Konto darf **20 MB pro Datei** hochladen; Unterstützer und höher bekommen 1 GB. Ein Release fasst bis zu 200 Dateien.
+5. Ein ganzer Ordner lässt sich mit **Ordner hochladen** hochladen, der ihn in ein Archiv packt.
+6. Warte, bis jede Datei **Hochgeladen** anzeigt.
+7. Lass den Schalter **Versteckt** aus, um das Release zu veröffentlichen. Schalte ihn ein, um es zurückzuhalten. Drücke dann **Änderungen speichern**.
+
+![Ein neuer Release-Block mit ausgeschaltetem Hidden-Schalter, Version, Title und Description](/learn/img/publish/mod-release-form.webp)
+
+Unter der Liste kannst du außerdem ein Repository verknüpfen, aus dem gebaut wird, auf deinem Repository veröffentlichte Releases spiegeln und begrenzen, wie viele alte Releases behalten werden.
+
+Das Löschen eines Releases fragt vorher nach und lässt sich nicht rückgängig machen. Ein Release kann für die Moderation zurückgehalten werden, zum Beispiel wenn es einen riskanten Dateityp enthält.
+
+## Das Release selbst
+
+<Params>
+  <Param name="version" type="string" required>
+    Die Versionsbezeichnung. Freitext — wir erzwingen kein Semver, weil viele Projekte es nicht verwenden.
+  </Param>
+  <Param name="title" type="string">
+    Eine Überschrift für das Release („Bug fixes“, „The Vehicles Update“).
+  </Param>
+  <Param name="description" type="string">
+    Eine Zeile, für Listen.
+  </Param>
+  <Param name="content" type="markdown">
+    Die vollständigen Release Notes.
+  </Param>
+  <Param name="hidden" type="boolean" default="false">
+    Ein Release im Entwurf. Verhält sich wie ein verstecktes Element: für alle ohne Zugriff unsichtbar.
+  </Param>
+  <Param name="files" type="string[]">
+    Datei-IDs, die an dieses Release angehängt sind.
+  </Param>
+</Params>
+
+Wer dem Element folgt, kann benachrichtigt werden, wenn ein Release erscheint — das ist standardmäßig für alle aktiv, die etwas folgen. Siehe [Folgen](/learn/content/relations/following).
+
+## Dateien
+
+Dateien werden separat hochgeladen und per ID angehängt. Sie gehören immer der hochladenden Person und liegen in einem eigenen Namensraum pro Nutzer.
+
+| Limit | Standardkonto | Unterstützer und höher |
+| --- | --- | --- |
+| Pro Datei | 20 MB | 1 GB |
+| Dateien pro API-Anfrage | 20 | 20 |
+
+Der Uploader im Browser und die API wenden dasselbe Kontingent an. Sie unterscheiden sich im Mechanismus: Der Browser signiert vorab einen direkten Upload in den Speicher, während die **API die Bytes selbst entgegennimmt**, sodass nie Upload-Zugangsdaten an ein Skript ausgegeben werden.
+
+### Scan-Status
+
+Jede hochgeladene Datei trägt einen **Scan-Status** — unser Scan, auf unserer Seite ausgeführt.
+
+Das ist etwas anderes als `virusScanLink` am Element, das ein **vom Autor angegebener** Link zu einem Bericht eines Dritten ist. Die Elementseite zeigt beides getrennt, damit Lesende „der Autor sagt, er habe es gescannt“ von „wir haben es gescannt“ unterscheiden können. Verwechsle die beiden nicht und gib das eine nicht als das andere aus.
+
+## Hochladen über die API
+
+Rohe Bytes — am einfachsten aus einem Shell-Skript aufzurufen:
+
+```bash
+curl -X POST "https://api.moddingcommunity.com/api/content/file?name=mod.zip" \
+  -H "Authorization: Bearer $TMC_TOKEN" \
+  -H "Content-Type: application/zip" \
+  --data-binary @dist/mod.zip
+```
+
+Oder multipart, das mehrere Dateien auf einmal annimmt:
+
+```bash
+curl -X POST https://api.moddingcommunity.com/api/content/file \
+  -H "Authorization: Bearer $TMC_TOKEN" \
+  -F "file=@dist/mod.zip" \
+  -F "file=@dist/readme.txt"
+```
+
+<Callout type="info" title="Die beiden Formen antworten unterschiedlich">
+Multipart antwortet **immer** mit einem Array, auch bei nur einer Datei. Rohe Bytes antworten mit einem einzelnen Objekt. Das ist keine Inkonsistenz, die du umgehen musst — so weiß der Aufrufer, welche Form er verwendet hat.
+</Callout>
+
+### Beim Hochladen anhängen
+
+Übergib `releaseId`, um den Upload direkt an ein Release anzuhängen:
+
+```bash
+curl -X POST "https://api.moddingcommunity.com/api/content/file?releaseId=42" \
+  -H "Authorization: Bearer $TMC_TOKEN" -F "file=@dist/mod.zip"
+```
+
+Ein Release gehört zu einem Inhaltselement, daher ist das Anhängen eine **Bearbeitung dieses Elements**: Du brauchst Schreibzugriff auf den übergeordneten Mod, das Asset oder den Server, nicht nur das Release erstellt zu haben. Der Zugriff wird geprüft, *bevor* etwas den Speicher erreicht.
+
+Die Alternative — erst hochladen, dann die IDs referenzieren — passt besser, wenn du den gesamten Dateisatz eines Releases ersetzt:
+
+```bash
+curl -X PUT https://api.moddingcommunity.com/api/content/asset/10/releases \
+  -H "Authorization: Bearer $TMC_TOKEN" -H "Content-Type: application/json" \
+  -d '[{ "id": 5, "version": "1.0.1", "files": ["<file-id>"] }]'
+```
+
+## Releases aus einem Repository spiegeln
+
+Ein Autor veröffentlicht `v1.2.0` mit Hinweisen in seinem Repository, und der Tab Releases des Elements zeigt nichts, bis er daran denkt, es ein zweites Mal zu schreiben. Eine **Release-Quelle** liest das erste und erzeugt das zweite.
+
+Verfügbar für **Mods** und **Assets**. Ein Element hat höchstens eine Release-Quelle.
+
+### Vier Schalter, und sie sind nicht gleich groß
+
+<Params>
+  <Param name="auto" default="false">
+    Releases jede Nacht importieren. Das ist der Vorteil für **Unterstützer**, und die Rolle wird bei jedem Durchlauf am konfigurierenden Konto neu gelesen, statt beim Schreiben der Zeile festgehalten zu werden — die Quelle eines Unterstützers, dessen Status abgelaufen ist, hört von selbst auf zu importieren. Der **manuelle Abruf** im Editor steht allen offen, die das Element bearbeiten dürfen.
+  </Param>
+  <Param name="prereleases" default="false">
+    Vorabversionen als **versteckte** Releases spiegeln statt sie zu überspringen, damit ein späteres Einschalten nicht stillschweigend eine Lücke in deiner Versionsgeschichte hinterlässt.
+  </Param>
+  <Param name="assets" default="false">
+    Auch die **Dateien** holen, die die CI der Forge an jedes Release angehängt hat. Dieser Schalter macht aus einem Notizen-Spiegel eine Artefakt-Pipeline: Dein eigener Workflow baut das Release, und wir speichern, was er erzeugt hat, statt es selbst zu bauen.
+  </Param>
+  <Param name="publish" default="false">
+    Sobald diese Dateien angekommen sind, das Release als **signiertes Paket** veröffentlichen. Nur für Assets — ein Paket wird als `<owner>/<repo>` adressiert und in ein laufendes Spiel eingehängt, und ein Mod hat keine Inhalts-ID, die aufgelöst werden könnte. Bei einem Mod bleibt der Schalter wirkungslos, ohne einen Fehler zu erzeugen.
+  </Param>
+</Params>
+
+Bewusst gibt es keine Einstellung für Branch oder Ref. Ein Release wird durch sein eigenes Tag benannt; „die Releases auf einem Branch“ ist keine Frage, die irgendeine Forge beantwortet, und ein Feld, das aussieht, als würde es etwas einschränken, es aber nicht tut, ist schlimmer als kein Feld.
+
+### Nachweisen, dass das Repository dir gehört
+
+Ein Repository **anzuhängen** erfordert Schreibzugriff auf das Element und sonst nichts — wie bei jeder anderen Funktion, die eine Repository-URL liest. Das Spiegeln der Release-*Hinweise* ebenso: Du kannst ein Release schon von Hand schreiben, inklusive Benachrichtigung, also gewährt das Automatisieren von etwas, das du ohnehin darfst, niemandem zusätzliche Rechte.
+
+Einen Nachweis braucht erst der Schritt danach. Die Release-**Artefakte** eines Repositorys herunterzuladen und als signiertes Paket zu veröffentlichen, bringt jemandes Dateien in die Prozesse der Spieler — unter deinem Namen, signiert mit dem Schlüssel dieser Seite. „Ich kann eine URL einfügen“ ist darauf kein Anspruch.
+
+<Callout type="info" title="Der Nachweis ist ein Identitätsabgleich, keine Token-Suche">
+Anders als beim [Beanspruchen eines Servers](/learn/servers/listing) muss kein Token platziert werden. Verknüpfe dein GitHub-Konto auf dem Tab Verbindungen — derselbe Anmeldeablauf — und wir vergleichen GitHubs eigene dauerhafte Nutzer-ID mit dem Besitzer des Repositorys. Bei einer Organisation prüfen wir stattdessen ihre öffentlichen Mitglieder.
+
+Für dich gibt es nichts zu tun, kein Ablauffenster, und es übersteht eine Umbenennung, denn eine ID ist kein Name.
+</Callout>
+
+Sechs Antworten, jede davon umsetzbar:
+
+| | |
+| --- | --- |
+| `no-link` | Mit deinem Profil ist kein GitHub-Konto verknüpft. |
+| `unsupported-host` | GitLab und Codeberg lassen sich anhängen und spiegeln Hinweise problemlos — aber diese Seite hat nur für GitHub eine OAuth-Verknüpfung, also gibt es für das Veröffentlichen nichts zum Abgleichen. |
+| `not-yours` | Der Besitzer des Repositorys bist nicht du. |
+| `org-private` | Deine Mitgliedschaft in dieser Organisation ist privat. GitHub antwortet auf „kein Mitglied“ und „nicht sichtbar“ identisch, daher melden wir den Fall, den du beheben kannst: Mach deine Mitgliedschaft öffentlich. |
+| `no-such-owner` | Der Besitzer existiert nicht. |
+| `unreachable` | Wir konnten nicht nachfragen. |
+
+<Callout type="warning" title="Nicht *fragen* zu können ist keine Antwort „Nein“">
+Nur `unreachable` ist vorübergehend, und ein vorübergehender Fehler lässt einen bestehenden Nachweis unberührt. Eine schlechte Nacht bei GitHub, die die Verifizierung jedes Repositorys auf der Seite aufhebt, wäre ein schlimmerer Ausfall als eine Nacht ohne Importe.
+</Callout>
+
+Der Nachweis wird erneut abgefragt, wenn er **veraltet** — standardmäßig nach einer Woche — statt bei jedem Durchlauf, weil er eine Anfrage an GitHub kostet. Die Host-Erlaubnisliste und die Unterstützerrolle sind lokale Lesezugriffe und werden bei jedem Takt neu geprüft.
+
+Ein **externer Mitarbeiter** lässt sich auf diese Weise überhaupt nicht verifizieren. Dieser Fall wird aufgezählt statt verschwiegen.
+
+### Was der nächtliche Durchlauf tut und was nicht
+
+<Params>
+  <Param name="Eine noch nie gelesene Quelle importiert ihren gesamten Rückstand still">
+    Ein bestehendes Projekt auf sein Repository zu richten, würde sonst auf einen Schlag für jedes historische Tag eine Benachrichtigung an alle Follower auslösen.
+  </Param>
+  <Param name="Danach höchstens zehn Releases pro Inhalt und Durchlauf">
+    Ein Release fächert sich auf — alle Follower und Abonnenten erfahren davon — daher ist die Rate auch dann begrenzt, wenn ein Repository viele auf einmal veröffentlicht.
+  </Param>
+  <Param name="Eine bereits vorhandene Version wird nie angefasst">
+    Wer immer es geschrieben hat. Gespiegelte Releases tragen das Tag, aus dem sie stammen; so kann ein späterer Durchlauf sein eigenes Werk aktualisieren und ein handgeschriebenes Release in Ruhe lassen — und so kannst du die Hinweise eines gespiegelten Releases bearbeiten, ohne dass der nächste Durchlauf dich zurücksetzt.
+  </Param>
+  <Param name="Ein Fehler entfernt nie ein Release">
+    Das Element behält seine Historie. Der Grund für den letzten Fehlschlag wird im Panel der Quelle angezeigt und bei Erfolg gelöscht.
+  </Param>
+  <Param name="Das Entfernen der Quelle löscht deine Releases nicht">
+    Sie werden zu gewöhnlichen, von Hand verfassten Releases.
+  </Param>
+</Params>
+
+Ein Repository, dessen oberstes Tag sich seit dem letzten Durchlauf nicht geändert hat, kostet gar nichts; dadurch bleibt ein nächtlicher Job über ein abgeschlossenes Projekt kostenlos.
+
+<Related>
+- [Quellen](/learn/content/relations/sources) — wo der Repo-Link selbst liegt
+- [Dateien über die API](/learn/api/content/files)
+- [Pakete veröffentlichen](/learn/api/app/publishing) — was ein signiertes Paket ist, und seine Namensraumregeln
+</Related>

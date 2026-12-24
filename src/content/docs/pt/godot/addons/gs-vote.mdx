@@ -1,0 +1,155 @@
+---
+title: gs-vote
+description: "Um motor configurável para votar no que se joga a seguir: jogos, mapas ou modos. Rock the vote, nomeações, limites de tempo por opção, quatro métodos de contagem, cinco desempates, quóruns e períodos de espera."
+navTitle: gs-vote
+badge: updated
+order: 220
+keywords:
+  - "vote"
+  - "rtv"
+  - "rock the vote"
+  - "nominate"
+  - "mapchooser"
+  - "timeleft"
+  - "nextmap"
+  - "instant runoff"
+  - "quorum"
+  - "tie break"
+source:
+  - dev02:godot/gs-vote/README.md
+  - dev02:godot/gs-vote/CLAUDE.md
+  - dev02:godot/gs-vote/docs/parity.md
+  - dev02:godot/gs-vote/docs/design.md
+  - dev02:godot/gs-vote/docs/history.md
+---
+
+A forma que todos os servidores deste género têm tido desde 2005 (`rtv`, `nominate`, `mapchooser`, `timeleft`, `extend`), reconstruída para que uma comunidade que queira que funcione de outra maneira **mude um número em vez de fazer um fork**.
+
+Requer `gs-core`. O `gs-server` e o `gs-map` são opcionais e nunca são importados.
+
+```gdscript
+var votes := GSVoteDirector.new()
+votes.rules = GSVoteRules.new()
+votes.source = GSVoteGameSource.of(server.games)   # or a map catalogue, or your own
+votes.player_count_fn = func() -> int: return players.size()
+add_child(votes)
+
+votes.begin(&"lobby")        # what is running now
+votes.advance(delta)         # once per tick
+```
+
+É esta a integração completa. Tudo o resto é configuração.
+
+## O único ponto de junção
+
+**Aquilo em que se vota é um id, e uma `GSVoteSource` diz o que um id significa.** É a única razão por que um motor move os jogos do [`gs-server`](/learn/godot/addons/gs-server) e o catálogo do [`gs-map`](/learn/godot/addons/gs-map) sem nomear nenhum deles.
+
+```gdscript
+GSVoteGameSource.of(server.games)          # gs-server's games
+GSVoteMapSource.of(catalogue, session)     # gs-map's maps
+GSVoteListSource.of(my_choices)            # anything else, with a Callable
+```
+
+Ambas as integrações são por duck typing, pelo que este addon se instala num projeto que nunca ouviu falar de nenhuma. As definições por opção vivem nos metadados da própria coisa, de modo que o limite de tempo de um jogo se escreve ao lado do jogo:
+
+```yaml
+# content/arena/game.yml
+metadata:
+  vote:
+    time_limit_sec: 2400
+    weight: 2.0
+```
+
+Uma fonte que não consegue mudar nada é legítima: o diretor conduz a votação inteira e emite `change_due` para o anfitrião agir, que é exatamente o que faz um cliente que espelha o boletim de um servidor.
+
+## O que faz
+
+| | |
+| --- | --- |
+| **Rock the vote** | Uma fração dos jogadores, um número mínimo de jogadores, um atraso no início de cada mapa, idempotente por jogador, e os votos são retirados quando o dono se desliga. |
+| **Nomeações** | Limites por jogador, um limite total, apoio a nomeações, exceção para administradores e lugares reservados no boletim para que três jogadores organizados não decidam todos os mapas. |
+| **Limites de tempo** | Em segundos, em rondas ou ambos, **por opção**, para que um mapa de surf de quarenta minutos e um de bhop de dez minutos não fiquem presos a um só número. `duration_sec` é por predefinição quarenta e cinco minutos, e `0` é sem parar: com rock the vote ligado, só um rock the vote muda alguma coisa. |
+| **O boletim** | Até N opções, preenchidas de cinco formas, com "prolongar" e "nenhuma destas" como opções que um servidor liga ou desliga. Abre com uma antecedência configurável *antes* de o mapa terminar, para a mudança acontecer a horas. |
+| **Contagem** | Pluralidade, aprovação, segunda volta instantânea ou uma segunda volta por maioria. Quóruns, boletins ponderados e cinco desempates, dos quais um jogador a assistir consegue prever quatro. |
+| **Períodos de espera** | Em partidas ou em minutos de relógio, por opção, limitados em função do conjunto para que uma espera longa numa rotação curta não elimine tudo. |
+| **Aplicação** | De imediato, no fim da ronda ou quando o relógio se esgota, com um atraso para os jogadores lerem o resultado. |
+| **Comandos** | `nominate`, `rtv`, `votefor`, `timeleft`, `nextmap`, `revote`, `extend`, `endvote`, numa consola e no chat, mais o conjunto de administração `setnextmap`, `nominate_addmap`, `forcertv` e `votereload`. Todos os nomes são configuráveis; `GSVoteCommands.resolve_fn` transforma o que o jogador escreveu num id de opção, para um jogo cujos ids têm um prefixo. |
+
+## Paridade com os seletores de mapas da comunidade
+
+Os servidores deste género correm os mesmos plugins há quinze anos: um seletor no fim do mapa, rock the vote, nomeações e uma camada de sons sobre o primeiro. **Tudo o que esses expõem está aqui como uma definição de `GSVoteRules`** em vez de um segundo plugin, e o `docs/parity.md` do addon lista, linha a linha, cada cvar, comando, consulta e evento antigos face ao que os cobre, para que um dono de servidor que conhece a cvar antiga encontre a definição nova, e uma falha é uma linha que o diz. Os nomes antigos são apenas uma chave de pesquisa; nada os lê.
+
+O que isso trouxe, em linhas gerais:
+
+- **`end_vote`, o interruptor.** Desligado, um limite continua a terminar o mapa e a rotação; um `setnextmap` de um administrador ou um rock the vote decide o que vem a seguir.
+- **Mais formas de abrir o boletim**: `vote_lead_fraction`, e um limite de pontuação que o anfitrião alimenta através de `note_score` (`score_limit`, `vote_lead_score`, `extend_score`, `trigger: score_limit`): frags, vitórias de equipa, pontos, o que o jogo contar.
+- **Um aviso em contagem decrescente** antes de um boletim e antes de uma segunda volta (`vote_warning_sec`, `runoff_warning_sec`), com `countdown_started` e um `countdown_tick` por segundo.
+- **Forma do boletim**: `on_no_votes` (manter, aleatório ou rotação), `early_vote_keep` ("não mudar" num boletim de rock the vote, retomando o relógio em vez de o reiniciar), `include_abstain`, `pseudo_options_first`, `shuffle_ballot` e opções não oficiais assinaladas como tal.
+- **Regras de rock the vote e de nomeação**: `rtv_interval_sec`, `rtv_apply`, `rtv_after_decided`, `nominations_forget_leavers` e um motivo em cada remoção de nomeação.
+- **Sons como ids de cue** para o início, o fim, os avisos e cada segundo, emitidos por um sinal, pelo que continua a não haver dependência do gs-audio.
+
+Algumas linhas são deliberadamente **diferentes**, e são essas a ler antes de migrar. `max_extends: 0` significa *ilimitado*, quando o antigo `0` significava "sem prolongamentos"; `include_extend: false` é nenhum. Apoiar uma nomeação está ligado por predefinição, porque `fill: most_nominated` precisa disso. Menus, caixas de dicas e traduções **não** estão cá de todo: o gs-vote não desenha nada, e os sinais levam o que um HUD precisa.
+
+<Callout type="warning" title="Os comandos de votação de administração eram só para root">
+`GSVoteCommands.admin_permission` era `"changelevel"`, o nome de um comando e não uma flag que alguém tenha, pelo que todos os comandos de votação de administração precisavam de root sem o dizer. Agora é a flag `changemap` do gs-server. Um servidor que contornou isso distribuindo root pode retirá-lo.
+</Callout>
+
+**Todas as camadas de configuração chegam a um boletim em curso.** As regras empilham-se como predefinições no código de um jogo < metadados do jogo em execução < um ficheiro < `GS_VOTE_*` < `--vote-*` (`GSVoteRules.layer_over_defaults`), e o conjunto é recusado quando o resultado não valida. O autoteste define opções por cada camada e verifica o *boletim*, não apenas o valor analisado, porque uma definição que é analisada e nunca chega à votação é a falha que um dono de servidor veria de facto.
+
+## Quando o tempo acaba
+
+O relógio de um mapa, um limite de rondas e a duração de uma ronda são três definições diferentes, e a última é a regra própria do jogo (a do gs-match), que este addon nunca vê. Quando o relógio do mapa se esgota, `time_up` decide o que acontece à ronda em curso: `change_now` (a predefinição) ou `finish_round`, que segura a mudança até ao próximo `note_round_end` do anfitrião, no máximo `finish_round_max_sec`. Só espera num anfitrião que defina `GSVoteDirector.round_based`, ou seja, um que comunique cada fim de ronda, porque um deathmatch não tem ronda para terminar e, de outro modo, esperaria o limite todo; e só um limite de tempo ou de pontuação espera, já que um rock the vote ou um comando de administrador é alguém a pedir agora.
+
+## Votebans
+
+`GSVoteBans` é um sim ou não sobre um jogador, e não um boletim: tem o seu próprio relógio, o seu próprio eleitorado (todos menos o alvo) e uma consequência que o jogo executa através de `ban_fn` (num gs-server, `GSBanManager`). As suas definições são `GSVoteBanRules`, uma cvar `sv_voteban*` cada, lidas antes de cada decisão, pelo que uma alteração na consola se aplica à votação seguinte: `sv_voteban` (o interruptor do servidor, que também trava o do próprio jogo), `sv_voteban_start_roles` e `sv_voteban_immune_roles` (listas de funções separadas por vírgulas; `*` é toda a gente), `sv_voteban_minutes` (0 é permanente), `sv_voteban_threshold`, `sv_voteban_cooldown`, `sv_voteban_seconds` e `sv_voteban_min_voters`.
+
+Um jogo inicia um com `start(GSVoteBans.GAME, target, reason)`; o motivo chega ao ban. O jogo como iniciador salta a função de início e o período de espera do iniciador e nada mais, pelo que um gatilho automático não pode banir uma função imune. Passa no momento em que sins suficientes são ditos e falha quando esse número já não é alcançável ou o relógio se esgota: o silêncio é um não. Comandos: `voteban <player> [reason]`, `voteban_yes`, `voteban_no`.
+
+## Um boletim que um cliente pode desenhar
+
+`GSVoteBallotView.state_of(director, people_fn)` é o boletim como um ecrã o desenha: as opções pela ordem em que um número escrito as indexa (a opção `i` é `!votefor i+1` em todos os ecrãs), as contagens, quem escolheu o quê para o avatar de cada votante se sentar na sua escolha, e como escolher (`ballot_input`: números, ponteiro ou ambos; uma regra, porque o que o boletim manda premir tem de ser verdade em todos os ecrãs ao mesmo tempo). `ballot_show_voters: false` envia contagens sem nomes, para um voto secreto. `GSVoteBallotFeed` envia esse estado por um `send_fn` apenas quando mudou, e é **consultado** em vez de movido por sinais, porque um votante que sai é retirado sem sinal. Continua a não haver aqui formato de rede nem interface: o dicionário viaja sobre o que o anfitrião tiver, e o `GSBallotPanel` do [gs-ui](/learn/godot/addons/gs-ui) desenha-o.
+
+## Onde um jogo se liga
+
+<Params>
+  <Param name="Subclasse de GSVoteSource">
+    `source_name`, `choices`, `current_id`, `supports_apply`, `apply`. Ou use `GSVoteListSource` e passe-lhe um `Callable`.
+  </Param>
+  <Param name="GSVoteRules">
+    Todas as decisões de política, como um único `GSConfig`, empilhado `defaults < file < GS_VOTE_* < --vote-*`, com as definições enum escritas pelo nome (`method: instant_runoff`). O autoteste falha se alguma delas não for lida por nada.
+
+    **`trigger: round_end` espera pelo fim da ronda.** Um limite de tempo ou de pontuação que atinge a sua antecedência é retido (`is_waiting_for_round_end`) até ao próximo `note_round_end` do anfitrião; um limite de rondas e um rock the vote não esperam.
+
+    **`drop_unfed()`** retira o que um anfitrião não consegue alimentar. Um gatilho por rondas precisa de `note_round_end` e um por pontuação de `note_score`; um jogo que não chama nenhum e recebe `trigger: round_end` valida e depois espera para sempre. `drop_unfed(feeds_rounds, feeds_score)` recorre ao limite de tempo, põe a zero os limites que nada comunica, passa a imediata a aplicação no fim de ronda e devolve o que retirou para o anfitrião registar.
+  </Param>
+  <Param name="GSVoteClockView">
+    O tempo restante tal como o vê alguém que *não* corre o relógio: o que o HUD de um cliente desenha. `state_of(director)` no servidor; `adopt` e `formatted_at` no cliente. Os jogos desenhavam antes o tempo restante a partir da sua própria sessão de mapa, que num cliente nada prolonga, pelo que um "extend" vencia e o HUD continuava a contar até ao fim antigo. `is_stale` diz a um servidor quando um prolongamento, um mapa novo ou um relógio parado tornou errada a contagem dos clientes, e um relógio em marcha é reenviado a cada trinta segundos mesmo quando concorda, porque um servidor conta em tempo simulado e um cliente em tempo real. Não há formato de rede: o jogo codifica o dicionário.
+  </Param>
+  <Param name="Callables de GSVoteDirector">
+    `player_count_fn`, `is_admin_fn`, `is_spectator_fn`, `voters_fn`, `weight_fn`, `announce_fn`. Quem conta como jogador, administrador ou espectador; quanto vale o voto de um jogador; e como o resultado chega à sala.
+  </Param>
+  <Param name="GSVoteCommands.prefix / names">
+    Como se chamam os comandos. `voter_fn` associa quem fala a um id de votante.
+  </Param>
+  <Param name="GSVoteDirector.begin_on_apply">
+    Se o diretor anuncia a mudança que acabou de fazer ou a deixa ao sinal `game_loaded` do próprio anfitrião. **Se ambos dispararem, todos os períodos de espera ficam reduzidos a metade**: duas entradas no histórico de partidas para uma só partida, pelo que uma espera "jogado nas últimas 5" é silenciosamente uma espera de 2 ou 3.
+  </Param>
+  <Param name="Sinais">
+    `vote_due`, `vote_opened`, `vote_cast`, `tally_updated`, `vote_closed`, `change_due`, `changed`, `nominated`, `rocked`, `extended`, `warning`, `expired`, `round_ended`.
+  </Param>
+</Params>
+
+<Callout type="warning" title="Uma votação que não podia abrir era a última que alguma vez seria oferecida">
+O relógio dispara uma vez e fica travado; tem de ser, ou um limite esgotado abre um boletim em cada tick. Por isso, um `vote_due` a chegar durante um período de espera, ou com poucos jogadores, era descartado com um aviso. A sequência mais banal que há chega lá: uma votação falha por falta de quórum, alguém faz rock the vote trinta segundos depois e **o servidor nunca mais muda nada.**
+</Callout>
+
+<Callout type="warning" title="Duas políticas documentadas podem ser um só comportamento">
+`extend_needs_majority` apaga "prolongar" de um empate quando está ligado. Desligado, corria o desempate normal, e todas as pseudo-opções ficam em último na ordem do boletim, pelo que `BALLOT_ORDER` também dava o empate à novidade. Duas definições, um resultado. Só testar **as duas posições** de uma definição o consegue ver, e o detetor mecânico habitual (um nome que aparece exatamente uma vez) não dispara, porque o nome aparece duas vezes e um ramo não faz nada.
+</Callout>
+
+<Related>
+- [`gs-map`](/learn/godot/addons/gs-map)
+- [`gs-server`](/learn/godot/addons/gs-server)
+- [A ferramenta de servidor da TMC](/learn/godot/tooling#a-ferramenta-de-servidor-da-tmc)
+</Related>

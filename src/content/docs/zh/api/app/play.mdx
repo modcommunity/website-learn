@@ -1,0 +1,157 @@
+---
+title: "游玩与头像"
+description: "应用目录、解析启动请求、游戏交给其服务器的限定范围玩家密钥，以及玩家自己的头像。"
+navTitle: "游玩与头像"
+order: 40
+keywords:
+  - "launch"
+  - "web player"
+  - "loader"
+  - "scope key"
+  - "catalogue"
+  - "games list"
+  - "tmc://"
+  - "join link"
+  - "server lookup"
+  - "installable"
+source:
+  - src/app/api/app/v1/apps
+  - src/app/api/app/v1/play
+  - src/app/api/app/v1/avatar
+  - src/app/api/app/v1/servers/lookup
+---
+
+## 应用目录
+
+<Endpoint method="GET" path="/api/app/v1/apps">
+本站追踪的所有游戏、引擎和 VoIP 平台。认证是**可选的**。
+</Endpoint>
+
+应用的入口。网站没有对应的页面，因为网站的界面围绕某一个选定的游戏构建；而应用打开时是一份包含所有游戏的扁平列表，所以它需要这份列表本身。
+
+这里没有任何内容与账户相关——它就是匿名访客在网站上逐页浏览的同一份公开目录。*接受* bearer 令牌，是为了让速率限制按账户而不是按地址计算，这对同一地址下的一个家庭很重要。
+
+接受 `search`（最多 120 个字符）、`ids` 和 `slugs`（各最多 100 个）、`type`（`GAME`、`GAME_SINGLEPLAYER`、`GAME_ENGINE`、`VOIP` 或 `OTHER`）、`playable`、`managed`、`installable`、`sort`（默认 `players`，或 `servers`、`content`、`name`）、`cursor` 和 `limit`（1 到 100，默认 50）。响应为 `{ apps, nextCursor, total, playEnabled }`。限制为每分钟 120 次。
+
+`installable=true` 将列表缩小到此应用实际能够安装到磁盘上的游戏，这样启动器就不会画出之后不得不撤回的安装按钮。该版本*位于何处*由第二次请求获得——参见 [`/apps/:id/build`](/learn/api/app/releases#这款游戏的构建在哪里)。
+
+<Callout type="info" title="即使 `playEnabled` 为 false 也会返回">
+游玩中心是运营者可以关闭的设置。如果应用无法区分“已关闭”和“这里没有可玩的游戏”，就会画出一份悄无声息地丢失了所有 Play 按钮的目录，且不给用户任何说明。
+</Callout>
+
+## 解析启动请求
+
+<Endpoint method="POST" path="/api/app/v1/play/launch">
+解析一次启动。认证是**可选的**——这里不会披露任何未登录访客本来读不到的内容。
+</Endpoint>
+
+与网站自带播放器执行的交接相同，只是走应用的传输通道。所有决定都在服务器端做出，客户端只被告知结果。请求体为 `appId`、`mode`（`web` 或 `app`），以及可选的 `serverId`、`locale`（默认 `en`）、`options` 和 `build`（版本名称，由字母、数字和 `._-` 组成）。当从此处无法启动时，响应为 `data: null`；否则对于 `web` 是 `{ mode, loaderUrl, boot }`，其中 `boot` 是游戏加载器读取的描述符（成员已登录时还包含一次性交接码），对于 `app` 则是 `{ mode, uri, solo }`，即交给已安装应用的 `tmc://` 链接。与此处其他所有情况不同，游戏未提供的 `build` 会被拒绝，返回 `400 build_unsupported` 或另一个说明原因的 `400 build_…` 代码，因为悄悄替换会得到与错误报告所针对的不同版本。限制为每 5 分钟 120 次。
+
+<Params>
+  <Param name="null 表示“不能从这里进行”">
+    应用被隐藏、功能已关闭、该模式不可用、指定的服务器属于另一个游戏，或直接游玩已关闭且未选择服务器。**所有情况使用同一套措辞**——指明是哪一种会告诉调用方该探查哪一列，而任何一种都不会改变应用对响应的处理。
+  </Param>
+  <Param name="选项值会按应用自身的声明进行转换">
+    它们来自设备，因此未知的键会被丢弃，类型错误则回退到应用默认值，整数会被限制在声明的区间内。否则，选项就是一个未经验证、直接拼进交给原生客户端的 URI 的字符串。
+  </Param>
+  <Param name="直接游玩的限制会强制执行，而不只是隐藏">
+    没有它应用不会画出 Play 按钮——但深度链接和不匹配的服务器都会不经按钮直接到达这段代码，后者否则会悄悄退化成该标志所禁止的无服务器启动。
+  </Param>
+</Params>
+
+服务器的地址受其自身 `showNetInfo` 控制，使用与服务器页面相同的辅助函数。
+
+## 游玩中心列表
+
+<Endpoint method="GET" path="/api/app/v1/play/page">
+游玩中心页面：游戏、服务器、大厅或邀请。认证是**可选的**；携带令牌会附加查看者的队伍。限制为每 5 分钟 240 次。
+</Endpoint>
+
+查询参数：`tab`（`games`、`servers`、`lobbies` 或 `invites`）、`q`（最多 120 个字符）、`appId`、`mode`、`sort`（`players`、`recent`、`name`、`servers`、`popular`、`trending` 或 `newest`）、`populated`、`joinable` 和 `cursor`（偏移量，而非不透明字符串）。响应为 `{ tab, apps, servers, lobbies, nextCursor, anyPlayable, party, totals }`，当游玩中心关闭时为 `null`。每行只携带卡片需要绘制的内容；服务器行包含 `curUsers`、`maxUsers`、`map`，以及在所有者公开时的 `host` 和 `port`。
+
+<Endpoint method="GET" path="/api/app/v1/play/playable">
+哪些游戏可以玩，这样按钮只画在能用的地方。认证是**可选的**。限制为每 5 分钟 240 次。
+</Endpoint>
+
+响应为 `{ enabled, appIds, directIds, soloIds }`：所有可玩的游戏、无需选择服务器即可加入的游戏，以及可单人运行的游戏。
+
+<Endpoint method="POST" path="/api/app/v1/play/quick-match">
+为某个游戏的服务器排名并挑选一个。认证是**可选的**，因为排名中没有任何内容与查看者相关。限制为每 5 分钟 60 次。
+</Endpoint>
+
+请求体为 `{ "appId": 12, "rotation": false }`。游玩关闭时响应为 `null`，否则为 `{ appName, country, rotation, scanned, full, stale, rotationHits, top, best, tookMs }`，其中 `best` 是一个服务器行，`top` 是带有 `score` 及其理由（`why`）的排名候选。
+
+## 通过链接查找服务器
+
+<Endpoint method="GET" path="/api/app/v1/servers/lookup?host=&port=">
+查询该地址上有哪个已收录的服务器。认证是**可选的**。响应为 `{ servers }`，最多 10 个浏览器行。
+</Endpoint>
+
+当应用收到 `tmc://play/<host>:<port>` 链接时调用的接口。返回的行是公开目录——与浏览器已经发布的相同——所以回答不会披露任何新内容，而且**已下架的服务器仍能被找到**，因为点击指向它的链接的玩家应当被告知它是什么，而不是什么都看不到。
+
+<Params>
+  <Param name="host" type="string" required>
+    主机名或不带方括号的 IP 字面量，最多 255 个字符。应用在请求前会去掉 IPv6 地址的方括号。
+  </Param>
+  <Param name="port" type="number">
+    可选（1 到 65535），因为 `tmc://play/example.com` 是合法链接。省略时匹配该主机上的任意端口，运行两个服务器的主机会返回两个——应用会将其呈现为选项，而不是猜测。
+  </Param>
+</Params>
+
+<Callout type="info" title="这里的速率限制比 `/browse` 严格得多">
+每分钟三十次。一个人一次点一个链接，这么低的上限只会影响重试逻辑有问题的客户端——同时也阻止该接口被当作地址探测器遍历。
+</Callout>
+
+## 限定范围的玩家密钥
+
+<Endpoint method="POST" path="/api/app/v1/play/scope-key" auth="Token">
+调用者在某一服务器上的标识符。
+</Endpoint>
+
+```json
+{ "scope": "server:412" }
+```
+
+响应为 `{ "scope": "server:412", "key": "…" }`。游戏会话可以调用它，限制为每分钟 30 次，因为每个密钥都会写入一行数据。玩家的客户端在进入游戏时请求它，并将结果交给服务器，服务器随后即可读写该玩家的头像——并提交其统计数据——**而始终不会得知其账户 ID**。参见[派生方式](/learn/api/integration/avatars#玩家密钥)。
+
+<Callout type="warning" title="密钥是标识符，而不是证明">
+任何持有密钥的人都可以出示它，客户端也可能把别的玩家给它的密钥交给服务器。这样能得到的只是**穿上别人的装扮**，因为密钥背后的接口限定于服务器自己的凭据——偷来的密钥只能读取窃取者站在所有者身边本来就能看到的头像。
+
+当服务器需要玩家*证明*自己的身份时，这正是 `gs-auth` 连接票据的用途，密钥会装在票据里，而不是在这里请求。
+</Callout>
+
+**范围由调用方指定**，而且必须如此：客户端要加入一个只有它知道名称的服务器，派生机制的保证是*不同*范围之间无法关联——而不是某个特定范围不可使用。请求 `global` 的玩家是在选择让自己在任何地方都能被认出，这由玩家自己决定。
+
+范围由字母、数字和 `_ . : -` 组成，最多 64 个字符；其他任何内容都返回 `400 bad_request`。
+
+## 玩家自己的头像
+
+<Endpoint method="GET" path="/api/app/v1/avatar" auth="Token">
+调用者自己的头像文档。游戏会话可以读取它（每分钟 60 次）。
+</Endpoint>
+
+<Endpoint method="PUT" path="/api/app/v1/avatar" auth="Token">
+保存头像。游戏会话会被拒绝：头像在网站上创作，能发布头像的加载器可能会悄悄替换成员在所有展示位置的外观。限制为每分钟 20 次。
+</Endpoint>
+
+当网站关闭头像功能时，两者都返回 `404 not_found`。被头像代码拒绝的文档返回 `409`，其 `code` 即原因。
+
+与[集成接口](/learn/api/integration/avatars)传输的是同样的文档，只是以“me”寻址，并用玩家自己的令牌而非服务器凭据认证。带有游戏内头像编辑器的游戏会调用它，桌面应用也用它在个人资料界面绘制角色。
+
+**这个地址中刻意不含限定范围密钥。** 限定范围是为了让*服务器*无法跨平台关联玩家；查询自己的玩家没有什么需要防范的，要求他们先派生自己的密钥只会是毫无实质作用的形式。
+
+在这里发布与在网站自带编辑器发布具有完全同等的权威——这是成员为自己操作——因此走同一套代码，指定其他架构的文档会因同样的原因被拒绝。
+
+## 跨域部分
+
+**在浏览器中**运行的游戏是位于自己源上的第三方代码——这道 iframe 边界是刻意设计的，而非托管上的偶然——因此它所需的少数路由会响应预检请求，可从中调用：`auth/handoff`、`auth/refresh`、`auth/revoke`、`me`、`play/scope-key`、`avatar`、四个[统计](/learn/api/integration/stats#玩家自报数值)路由和两个创意工坊路由。它们都接受游戏会话，但有两点限制：`me` 和 `avatar` 仅可读取，令牌路由仅限其自身会话。其他路由一律以 `403 wrong_credential` 拒绝。
+
+应用 API 的其余部分都不支持跨域。它们是一个已安装的客户端与我们通信，没有理由让网页访问。
+
+网页玩家的凭据也**不是设备令牌**——参见[交接流程](/learn/api/app/auth#网页播放器交接)。
+
+<Related>
+- [头像](/learn/api/integration/avatars)——服务器部分
+- [统计](/learn/api/integration/stats#玩家自报数值)
+- [应用 API](/learn/api/app)
+</Related>

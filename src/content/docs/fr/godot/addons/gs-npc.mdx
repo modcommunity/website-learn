@@ -1,0 +1,115 @@
+---
+title: "gs-npc"
+description: "Ce qu’est un PNJ : un catalogue vérifiable sans charger de scène, un budget de population, une perception qui s’engage sur une cible, et une navigation générée à partir des constantes d’une carte construite en code."
+navTitle: "gs-npc"
+order: 320
+badge: new
+keywords:
+  - "npc"
+  - "ai"
+  - "bots"
+  - "navigation"
+  - "navmesh"
+  - "pathfinding"
+  - "perception"
+  - "cover"
+  - "population"
+source:
+  - dev02:godot/gs-npc/README.md
+---
+
+`gs-npc` est la couche PNJ : un catalogue de définitions, un générateur avec budget de population et plafond par type, la perception, la santé confiée à gs-combat s’il est présent, et un graphe de navigation. Un monde 2D est son plan XZ, ce qui permet aux sens, au steering et à la navigation d’y tourner sans changement.
+
+Nécessite `gs-core`.
+
+## Utilisation
+
+```gdscript
+var npcs := GSNpcSpawner.new()
+npcs.authoritative = true                       # on the server only
+npcs.catalogue = catalogue
+npcs.limits = GSNpcLimits.new()
+npcs.world_ref = GSNodeRef.of_path(^"../World")
+add_child(npcs)
+
+npcs.set_nav_data(load("res://maps/pg_lobby.nav.tres"))   # once per map change
+
+# Every simulated tick:
+npcs.set_candidates(players_as_candidates())
+npcs.tick(delta)
+```
+
+<Details title="Exemple : une définition et un cerveau">
+
+```gdscript
+var zombie := GSNpcDef.make(&"zombie", "res://npcs/zombie.tscn")
+zombie.brain_script_path = "res://npcs/zombie_brain.gd"   # a PATH, never a class name
+zombie.faction = &"hostile"
+zombie.max_health = 100.0
+zombie.sight_range = 30.0
+zombie.hearing_range = 12.0
+zombie.meta = {"speed": 3.4}
+catalogue.add(zombie)
+```
+
+```gdscript
+extends "res://addons/gs_npc/runtime/gs_npc_brain.gd"
+
+func _npc_think(delta: float) -> void:
+    if not npc.has_target():
+        return
+    steer_along_path(target_position(), tune(&"speed", 3.0), delta)
+```
+
+</Details>
+
+<Callout type="warning" title="Autorité du serveur, sans prédiction">
+La position d’un PNJ est la sortie d’un pathfinder, d’une passe de steering et, pour un PNJ rigide, d’un solveur physique, rien n’étant reproductible d’une machine à l’autre. Le serveur possède chaque PNJ ; un client dessine ce qu’on lui dit, interpolé avec quelques dizaines de millisecondes de retard.
+</Callout>
+
+## La perception s’engage sur une cible
+
+Hystérésis et délai de grâce, plutôt que de rechoisir le candidat le plus proche à chaque tick. Un PNJ qui réévalue sans cesse hésite entre deux joueurs proches et ne termine jamais une attaque.
+
+## Navigation
+
+Les cartes pour lesquelles ceci a été écrit (celles des jeux avec PNJ) sont construites en code à partir de constantes : il n’y a pas de géométrie modélisée d’où cuire un `NavigationMesh`. `GSNpcNavBuilder` génère un graphe de points à partir des mêmes constantes que la géométrie, et `GSNpcNavData.source_digest` est ce qu’une suite compare pour attraper une carte déplacée et un graphe resté.
+
+Un jeu à géométrie modélisée devrait utiliser le `NavigationRegion3D` de Godot, et rien ici ne l’empêche : un générateur sans données de navigation génère n’importe où et un cerveau possédant un `NavigationAgent3D` s’en sert.
+
+Ce que fait le graphe au-delà d’A*, lu dans Recast & Detour et vingt ans de pratique des maillages de navigation :
+
+| | |
+| --- | --- |
+| Lissage | Une grille de deux mètres ne tourne que de huit façons : un chemin dans une pièce ouverte fait un escalier visible. `find_smooth_path` retire les coins que le monde n’a pas. Activé par défaut. |
+| Zones | Un point peut être de l’eau, un danger, une porte. `GSNpcNavFilter` donne un coût à une zone : un PNJ contourne la mare et patauge quand contourner est pire. |
+| Drapeaux | S’accroupir, sauter, éviter, porte. `nav_exclude_flags` dit ce qu’un type de PNJ ne peut pas utiliser : un boyau est un fait de la carte, savoir s’il passe est un fait du PNJ. |
+| Chemins partiels | Un but inaccessible donne le meilleur chemin vers lui et `GSNpcPath.partial` le dit. Le suivre est correct ; croire qu’il arrive ne l’est pas. |
+| Couverture | Positions et orientations des murs sont enregistrées à la génération, pour qu’un cerveau demande « où me cacher de ça » ; un runtime à qui l’on donne un graphe ne peut pas lancer de rayons sur la carte d’origine. |
+
+```gdscript
+var filter := GSNpcNavFilter.new()
+filter.set_area_cost(GSNpcNavData.AREA_WATER, 6.0)
+graph.filter = filter
+
+var path := graph.find_smooth_path(from, to, 2.0, true)   # smoothed, may be partial
+var spot := nav.cover_position_from(npc.position(), enemy_position)
+```
+
+La recherche native est la norme : `find_path` utilise `AStar3D` (un par signature de filtre, créé au premier usage), ce qui a ramené les recherches d’une vague chargée de la majeure partie d’un tick à une fraction de milliseconde. `use_native_search = false` garde la recherche en script, référence de la suite. `can_walk_straight` ne sonde pas plus large que les trois quarts d’un pas de grille : le lissage ne coupe plus le coin d’un obstacle, et `GSNpcSpawner.smooth_horizon` ne lisse que les premiers points (0, par défaut, tout), car un poursuivant recalcule bien avant la fin. À un poursuivant plaqué contre un montant de porte que son chemin lissé a frôlé, on peut dire `GSNpcPath.go_rough(now, seconds)` : coins non lissés et rayon d’arrivée d’un demi-mètre pendant quelques secondes.
+
+## Les graines sont par apparition, pas par objet
+
+Chaque PNJ a une `GSNpcInstance.seed` (API 2), posée par le générateur avant que le cerveau se lie, pour que le premier choix la voie déjà. Elle vient de `GSNpcSpawner.seed_base` (à tirer de la graine de la session pour qu’un replay reçoive celle de la partie enregistrée ; à zéro, chaque serveur fait les mêmes choix pour la même suite d’apparitions) et du compte d’apparitions, ou du nombre du jeu quand `seed_source` en répond un, en général l’id d’entité du PNJ. **Ne renvoyez jamais `get_instance_id()` :** l’id d’objet du moteur dépend du nombre d’objets créés auparavant par le processus, ce qui faisait diverger deux serveurs jouant la même manche. `instance_id` reste l’identité qui indexe tout ; la graine ne sert qu’aux choix.
+
+Le générateur conserve chaque scène et cerveau qu’il charge, et `warm()` charge ceux de tous les types au chargement de carte, car la première apparition d’un type coûtait une compilation de script en pleine partie.
+
+## Trois addons, exprès
+
+**gs-npc** est ce qu’est un PNJ. [**gs-npc-ai**](/learn/godot/addons/gs-npc-ai) est comment il décide. [**gs-npc-ai-director**](/learn/godot/addons/gs-npc-ai-director) est la population et le rythme. Un jeu qui veut un catalogue et un budget n’installe pas un moteur de décision inutilisé.
+
+<Related>
+- [gs-npc-ai](/learn/godot/addons/gs-npc-ai) · [gs-npc-ai-director](/learn/godot/addons/gs-npc-ai-director)
+- [gs-combat](/learn/godot/addons/gs-combat) : où vont les dégâts d’un PNJ s’il est présent
+- [gs-spawn](/learn/godot/addons/gs-spawn) : l’autre chose qui décide où quelque chose apparaît
+</Related>

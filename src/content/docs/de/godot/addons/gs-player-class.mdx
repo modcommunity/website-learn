@@ -1,0 +1,99 @@
+---
+title: "gs-player-class"
+description: "Klassen als begrenztes Dokument, das ein Server prüfen kann, ohne Inhalte zu laden: Leben, Rüstung, Bewegungsmultiplikatoren, Limits pro Team und Berechtigungen, mit Ablehnungen, die sagen warum. Ein Klassenwechsel greift beim nächsten Spawn."
+navTitle: "gs-player-class"
+order: 50
+badge: new
+keywords:
+  - "class"
+  - "classes"
+  - "loadout"
+  - "armour"
+  - "armor"
+  - "limits"
+  - "entitlement"
+  - "team shooter"
+  - "respawn"
+source:
+  - dev02:godot/gs-player-class/README.md
+---
+
+`gs-player-class` beschreibt, was ein Spieler *ist* (Leben, Rüstung, Bewegungsmultiplikatoren, Fähigkeits- und Loadout-IDs, Teambeschränkungen und Limits), als Dokument, das ein dedizierter Server prüfen kann, ohne ein Mesh, ein Animationsset oder eine Waffe zu laden.
+
+Benötigt `gs-core` und `gs-player`.
+
+## Verwendung
+
+```gdscript
+var classes := GSPlayerClassManager.new()
+classes.catalogue = GSPlayerClassCatalogue.team_shooter()
+classes.rules     = GSPlayerClassRules.standard()
+classes.team_fn   = func(key): return teams.team_of(key)
+classes.alive_fn  = func(key): return roster.get_record(key).alive
+add_child(classes)
+classes.setup()
+
+var res := classes.request("ada", &"sniper")
+if not res.ok:
+    hud.say(res.error.message)   # "Your side already has 2 Sniper."
+```
+
+## Ein Wechsel greift beim nächsten Spawn
+
+Die Klasse zu wechseln, während jemand auf dich schießt, ändert Leben, Tempo und Waffen mitten im Kampf. Stattdessen wird eine Anfrage vermerkt, und der nächste Spawn erfüllt sie:
+
+```gdscript
+classes.request("ada", &"medic")     # accepted, but not yet
+classes.pending_of("ada")            # &"medic"
+classes.class_of("ada")              # still &"assault"
+
+var spawning_as := classes.apply_pending("ada")   # on spawn: &"medic"
+```
+
+Ein bereits toter Spieler bekommt den Wechsel sofort: Es gibt nichts auszunutzen, und ihn auf einen zweiten Tod warten zu lassen, ist verwirrend.
+
+## Was darin steckt
+
+| | |
+| --- | --- |
+| `GSPlayerClassDef` | Eine Klasse: Leben, Rüstung und deren Absorption, Bewegungsmultiplikatoren, Masse, Inhalts-IDs, Fähigkeiten, Teambeschränkungen, Limits, Berechtigung. |
+| `GSPlayerClassCatalogue` | Die Menge. Drei Voreinstellungen: `single`, `team_shooter` (sechs relativ zueinander abgestimmte Klassen) und `asymmetric`. |
+| `GSPlayerClassRules` | Wann eine Wahl getroffen werden darf und wann sie greift. Vier Voreinstellungen und eine `GSConfig`. |
+| `GSPlayerClassManager` | Aktuelle Klasse, ausstehende Klasse, Limits, Berechtigungen und ein Spiegel für Clients. |
+| `GSPlayerClassApply` | Schreibt die Zahlen einer Klasse auf das, was sie nutzt (`to_health(def, health)`, `to_movement(def, tunables)`, `knockback_scale(def)`), per Duck Typing, sodass weder gs-combat noch gs-player-controller genannt wird. Davor entschied der Manager, wer was ist, und die Zahlen im Dokument erreichten nichts. |
+
+`single()` gibt es, damit auch ein Spiel ohne Klassen eine hat: Es als *keinen Katalog* zu modellieren, lässt jeden Nutzer danach verzweigen, ob Klassen existieren.
+
+## Alles ist eine Zahl oder eine ID
+
+Eine Klasse **benennt** ihr Loadout, Modell, Animationsset und ihre Fähigkeiten; sie enthält sie nicht. Die Auflösung geschieht auf einem Client, über einen Katalog, über [gs-cloud](/learn/godot/addons/gs-cloud). Der Selbsttest des Addons lädt keine Inhalte und prüft damit dieses Versprechen.
+
+## Ablehnungen sagen warum
+
+Jeder Einstiegspunkt gibt ein `GSResult` zurück, weil jede Ablehnung einen Satz hat, den ein Spieler lesen muss.
+
+| | |
+| --- | --- |
+| `limit_per_team` | "Deine Seite hat bereits 2 Sniper." |
+| `teams` | "Breacher ist für deine Seite nicht verfügbar." |
+| `requires_entitlement` | "Du hast Heavy nicht." Die Prüfung selbst gehört dem Spiel: Ein Addon, das über Berechtigungen entschiede, könnte ein Client patchen. |
+| `allow_midround_change` | "Klassen sind gesperrt, sobald die Runde begonnen hat." |
+
+`options_for(key)` gibt jede Klasse mit `available`, `why`, `taken` und `limit` zurück: der Unterschied zwischen einem ausgegrauten Button und einem ausgegrauten Button mit Tooltip.
+
+## Die Rüstungsrechnung
+
+```gdscript
+var hit := def.absorb(50.0, current_armour)
+health -= hit["health_damage"]
+armour  = hit["armour_left"]
+```
+
+Sie steht hier und nicht in [gs-combat](/learn/godot/addons/gs-combat), weil die Zahlen, die sie bestimmen, hier sind, und ein Spiel, das die Rechnung selbst anstellt, ist ein Spiel, in dem Klassenbildschirm und Schadensmodell uneins sind, was 150 Rüstung bedeutet.
+
+<Related>
+- [gs-player](/learn/godot/addons/gs-player) · [gs-player-char](/learn/godot/addons/gs-player-char)
+- [gs-loadout](/learn/godot/addons/gs-loadout): was du mitnimmst
+- [gs-team](/learn/godot/addons/gs-team): die Seiten, gegen die ein Limit zählt
+- [gs-combat](/learn/godot/addons/gs-combat): wofür die Rüstung verbraucht wird
+</Related>

@@ -1,0 +1,182 @@
+---
+title: "统计数据"
+description: "游戏按玩家保存的数值——如何声明、提交读数，以及读数如何与已保存的值合并。"
+navTitle: "统计数据"
+order: 40
+keywords:
+  - "counter"
+  - "gauge"
+  - "kills"
+  - "playtime"
+  - "metrics"
+  - "telemetry"
+  - "player stats"
+source:
+  - docs/api/integration-api.md
+  - src/app/api/integration/v1/stats
+  - src/app/api/app/v1/stats
+---
+
+统计数据是游戏**按玩家**保存的数字：击杀数、跳跃次数、奔跑米数、游戏秒数、等级、最高速度。
+
+<Callout type="info" title="统计数据不是排行榜">
+[排行榜](/learn/api/integration/leaderboards)是每个玩家一个数字并排序。统计数据是每个玩家的多个累积数字，这里写入时不做任何排序。
+
+“击杀最多”可以是游戏基于 `kills` 统计声明的榜单，也可以是下面的 `top` 读取。**统计数据是事实，榜单是它的一种视图。**
+</Callout>
+
+与排行榜一样，请求体中不指明应用或服务器：令牌决定这些统计属于谁。应用作用域的凭据持有游戏的统计；服务器作用域的凭据持有该服务器自己的统计。
+
+## 声明统计项
+
+<Endpoint method="POST" path="/api/integration/v1/stats/define" auth="Integration" scope="STATS_WRITE">
+声明游戏保存的统计项。幂等——启动时发送整张表，只有发生变化的项会更新。
+</Endpoint>
+
+```json
+{
+  "stats": [
+    { "key": "kills",     "name": "Kills",     "kind": "COUNTER" },
+    { "key": "level",     "name": "Level",     "kind": "GAUGE" },
+    { "key": "top_speed", "name": "Top speed", "kind": "BEST", "unit": "m/s", "decimals": 1 },
+    { "key": "best_lap",  "name": "Best lap",  "kind": "LOWEST", "decimals": 3 }
+  ],
+  "ts": 1735689600,
+  "nonce": "…"
+}
+```
+
+```json
+{ "ok": true, "created": 4, "updated": 0 }
+```
+
+上限：**每次请求 25 项，每个所有者 200 项。** 每项中，`key` 是最多 64 个字符的标识符（字母、数字、点、下划线、冒号、连字符，以字母或数字开头），`name` 为 1 到 120 个字符，`description` 最多 500，`kind` 默认 `COUNTER`，`decimals` 为 0 到 6（默认 0），`unit` 最多 16 个字符，`visible` 默认 `true`。`define` 和 `submit` 接受 `POST` 和 `PUT`；两个读取只支持 `GET`，其他方法返回带 `Allow` 头的 `405`。既未绑定应用也未绑定其服务器的凭据返回 `400`。
+
+### 类型就是全部约定
+
+它规定新读数如何与已保存的值合并，也是计数的服务器、批量上报方和本网站三方唯一必须一致的东西：
+
+| 类型 | 收到新读数时 |
+| --- | --- |
+| `COUNTER` | **累加**。击杀、跳跃、米数、游戏秒数 |
+| `GAUGE` | **替换**已存值。等级、段位、评分 |
+| `BEST` | 保留**较大**者。最高速度、最长连胜 |
+| `LOWEST` | 保留**较小**者。数值越低越好的个人最佳 |
+
+无论哪种类型，首个读数都原样保存——计数器的第一个增量就是它的首个总数，而与隐含的零比较的 `LOWEST` 将永远无法被刷新。
+
+<Callout type="danger" title="类型永远不变">
+`define` 用另一种类型指定已有统计项时，该项会在 `refused[]` 中被拒绝，其余照常生效。
+
+把计数器重新定义为 gauge，会使每个已存总数被当作读数重新解释，此后所有数值都是错的，**而且什么都不会报错**。请改为声明一个新的键。
+</Callout>
+
+## 提交读数
+
+<Endpoint method="POST" path="/api/integration/v1/stats/submit" auth="Integration" scope="STATS_WRITE">
+每次请求最多 50 名玩家，每人每个统计项一个读数。
+</Endpoint>
+
+```json
+{
+  "players": [
+    {
+      "player": "srv-scoped-pseudonym",
+      "name": "Christian",
+      "stats": { "kills": 3, "level": 5, "top_speed": 41.2, "best_lap": 40.117 }
+    }
+  ],
+  "ts": 1735689600,
+  "nonce": "…"
+}
+```
+
+```json
+{ "ok": true, "players": 1, "readings": 4 }
+```
+
+`players` 包含 1 到 50 项。每个 `player` 是服务器的键（最多 64 个字符：字母、数字、点、下划线、冒号、连字符），`name` 为 1 到 64 个字符，`stats` 是 1 到 200 个读数的映射，每个都是 ±1e12 范围内的有限数。被拒绝的读数在 `refused` 中列出，为空时省略。
+
+**收到的是增量，而非总数。** 上报方按相同的类型规则，把玩家自上次上报以来发生的一切合并成一行——因此 `kills: 3` 表示“加三”，`top_speed: 41.2` 表示“上次以来的最好成绩是 41.2”。随后每个读数按其统计项的类型合并到已存值中。
+
+正因如此，两台服务器可以上报同一玩家而不互相覆盖，批次到达的顺序也无关紧要。
+
+**统计项必须已经存在。** 未声明项的读数会在 `refused[]` 中按名称拒绝——它没有类型，无法合并第二个读数——批次其余部分照常生效。
+
+合并后超过 ±1e12 的值会被**截断而非拒绝**，因为推过界的那个增量本身没有问题。每个统计项保存 **50,000 名玩家**的值，超出后按其类型淘汰最差的。
+
+`player` 绝不是网站用户 id，也永远不会解析成用户 id——与[排行榜条目](/learn/api/integration/leaderboards#player-绝不是网站账户)是同一规则、同一理由。由于键以*凭据*为作用域，同一游戏两台服务器上的玩家是两个无法关联的键。**这正是隐私特性，而非缺口。**
+
+## 读回数据
+
+<Endpoint method="GET" path="/api/integration/v1/stats/player" auth="Integration" scope="STATS_READ">
+某玩家在凭据所有者名下的全部数值。
+</Endpoint>
+
+```
+GET /api/integration/v1/stats/player?player=srv-scoped-pseudonym
+```
+
+```json
+{
+  "ok": true,
+  "player": "…",
+  "name": "Christian",
+  "stats": [
+    { "key": "kills", "name": "Kills", "kind": "COUNTER", "unit": "", "decimals": 0, "value": 412 }
+  ]
+}
+```
+
+`player` 必填。用于在本局数据旁显示生涯数据的计分板。没有任何记录的玩家返回空的 `stats` 列表和 `null` 的 `name`。
+
+<Endpoint method="GET" path="/api/integration/v1/stats/top" auth="Integration" scope="STATS_READ">
+将一个统计项作为排名读取。
+</Endpoint>
+
+```
+GET /api/integration/v1/stats/top?stat=kills&offset=0&limit=25&player=srv-scoped-pseudonym
+```
+
+```json
+{
+  "ok": true,
+  "stat": { "key": "kills", "name": "Kills", "kind": "COUNTER", "unit": "", "decimals": 0, "players": 1204 },
+  "rows": [ { "rank": 1, "player": "…", "name": "…", "value": 9130 } ],
+  "self": { "rank": 37, "player": "…", "name": "…", "value": 412 }
+}
+```
+
+`stat` 必填，`offset` 为 0 到 100,000（默认 0），`limit` 为 1 到 100（默认 25），`player` 可选，用于填充 `self`（否则为 `null`）。从未声明的统计项返回 `404`，信息为 `No such stat.`
+
+`LOWEST` 按升序排名，其他按降序。名次是推算出来的，`self` 是严格优于自己的数值个数加一，与[排行榜读取](/learn/api/integration/leaderboards#读回榜单)完全一致。
+
+## 玩家自报数值
+
+玩家**自己的客户端**可以用玩家本人的凭据（而非集成凭据）提交关于自己的读数：
+
+<Endpoint method="POST" path="/api/app/v1/stats/submit" auth="App token">
+`{ "app": 12, "stats": { "launches": 1 } }`
+</Endpoint>
+
+`GET /api/app/v1/stats/me?app=<id>` 和 `GET /api/app/v1/stats/top?app=<id>&stat=<key>` 用于读回。`app` 在有游戏会话令牌时从令牌中取得，使用设备令牌时必填；指定了其他应用的游戏会话会被拒绝而非照做。
+
+统计项必须是应用通过 `define` 声明过的——**客户端不能声明。**
+
+这些数据落在应用作用域集成提交和读取的**同一批行**上，因为客户端的键就是该成员在作用域 `app:<id>` 下的键——正是应用作用域凭据的目标所解析出的值，也正是 [`play/scope-key`](/learn/api/app/play#限定范围的玩家密钥) 为该作用域发给客户端的值。因此应用自己的服务只需一次 `stats/player` 调用即可读到玩家的自报记录及其服务器数据，运行游戏的服务器也以同一 id 识别该玩家。
+
+<Callout type="warning" title="自报数值无法被证实">
+游戏把所有竞技性数据保存在自己的服务器上，本功能仅用于启动次数、菜单停留时间、偏好设置——**是日记，不是计分板。**
+</Callout>
+
+## 为什么这不是表中的一列
+
+网站自己的 roster 表已超过一亿行，不再接受新索引，而且每一列都会永久计入扫描器写入的每一行。它的列是*我们*对任意游戏任意服务器所做的测量；一款游戏的统计项应由游戏自己命名，固定的一组可空列撑不过第二款游戏或第三年。
+
+每款游戏一张表是另一个错误答案——每款游戏一次迁移，且没有共享接口。因此：**声明式的模式，以及以它为键的行。**
+
+<Related>
+- [排行榜](/learn/api/integration/leaderboards)
+- [头像](/learn/api/integration/avatars)——限定范围的玩家键的来源
+- [集成 API](/learn/api/integration)
+</Related>

@@ -1,0 +1,166 @@
+---
+title: "Items"
+description: "Content-items aanmaken, lezen, bijwerken en verwijderen — de endpoints, de velden die elk type accepteert, filters en de werking van bulkbewerkingen."
+order: 20
+source:
+  - docs/api/public-content-api.md
+---
+
+## Endpoints
+
+```
+GET    /api/content/{type}          list          ?page=1&limit=1000&mine=1&…
+POST   /api/content/{type}          create        one object, or an array (≤ 25)
+PUT    /api/content/{type}          bulk update   array of { id, … } (≤ 25)
+DELETE /api/content/{type}          bulk delete   [1,2,3] or { "ids": [1,2,3] } (≤ 100)
+
+GET    /api/content/{type}/{id}     read one
+PUT    /api/content/{type}/{id}     update one (partial)
+DELETE /api/content/{type}/{id}     delete one
+```
+
+## Lijsten
+
+<Endpoint method="GET" path="/api/content/{type}" auth="API key" scope="canRead">
+Items van een type weergeven.
+</Endpoint>
+
+`page` is standaard `1`. `limit` is standaard `api.list.limitDefault` (500) en wordt begrensd — naar boven tot minimaal 1, en **naar beneden** tot `api.list.limitMax` (1000) in plaats van geweigerd. Beide zijn instellingen van de beheerder, en het plafond geldt **per rol**, zodat een beheerder één rol zonder codewijziging een grotere pagina kan geven. Vraag wat je wilt en lees wat terugkomt; `pagination.total` is in beide gevallen het totale aantal treffers.
+
+`?mine=1` beperkt een lijst tot rijen die van jou zijn — en is **de enige manier om je eigen verborgen items op te vragen**. Anders laten lijsten verborgen rijen weg voor wie geen medewerker is.
+
+### Filters
+
+Lijsten van content-items accepteren deze optionele queryparameters, en alleen die het type ondersteunt worden toegepast:
+
+| Parameter | Voorbeeld | Betekenis |
+| --- | --- | --- |
+| `search` | `?search=rust` | Naam of titel bevat de tekst, ongeacht hoofdletters |
+| `tags` | `?tags=pvp,vanilla` | Heeft **een** van deze tagnamen |
+| `categoryIds` | `?categoryIds=3,7` | In een van deze categorieën |
+| `communityId` | `?communityId=12` | Hoort bij deze community |
+| `nsfw` | `?nsfw=0` | NSFW-vlag |
+
+Lijstreacties worden `api.list.cacheSec` lang gecachet (standaard 30 seconden).
+
+## Aanmaken
+
+<Endpoint method="POST" path="/api/content/{type}" auth="API key" scope="canWrite">
+Eén object, of een array van maximaal 25.
+</Endpoint>
+
+```bash
+curl -X POST https://api.moddingcommunity.com/api/content/asset \
+  -H "Authorization: Bearer $TMC_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+        "name": "My Tool",
+        "description": "Does a thing",
+        "hidden": true,
+        "tags": ["tooling", "gamedev"],
+        "media": [{ "externalUrl": "https://example.com/shot.png", "title": "Screenshot" }]
+      }'
+```
+
+## Velden
+
+`id` en `ownerId` / `userId` worden **geweigerd** — de eigenaarskolom wordt ingevuld vanuit de gebruiker van de sleutel, en de id komt uit de URL. Schema's zijn strikt, dus een verkeerd gespeld veld geeft een `400` in plaats van stilletjes niets te doen.
+
+Enkele velden worden door het schema geaccepteerd en daarna **op basis van je rol** opgelost: `isOfficial`, `officialPack` bij assets, het antidateringspaar `createdAt` / `lastEdit`, `primary` bij groepen en de status `flagged` van een community. Een sleutel die niet van een medewerker is, kan ze niet instellen.
+
+### Overal
+
+Elk content-item accepteert deze set, dus de tabellen per type hieronder noemen alleen wat bij dat type hoort:
+
+| Veld | |
+| --- | --- |
+| `url` | De slug. Wijzigen laat een redirect achter |
+| `description`, `content` | De kaarttekst en de hoofdtekst |
+| `hidden` | Een concept. Gedraagt zich voor anderen alsof het niet bestaat |
+| `delist` | **Niet vermeld, maar niet verborgen** — niet in de browsers, carrousels, zoekfunctie en sitemap, met behoud van de pagina en alles wat eraan hangt |
+| `nsfw` | |
+| `usesAi` | Eigen verklaring ‘bevat of is gemaakt met AI’. Alleen openheid — het filtert niets en blokkeert niets |
+| `archived` | Niet bij artikelen of collecties |
+| `apiPublic` | Anonieme leestoegang via deze API. Standaard aan — zie [Lezen zonder sleutel](/learn/api/content/reading) |
+| `allowRatings`, `allowReviews`, `allowComments`, `allowMedia` | De interactieschakelaars. Collecties hebben geen `allowRatings`: er valt niets aan te liken |
+| `bannerId`, `iconId`, `cardId` | Bestands-id's. **Servers spellen deze als `banner` / `icon` / `card`** |
+| `categoryIds` | De taxonomieset. **Vervangt de hele set** als die aanwezig is |
+| `tags` | Tagnamen, maximaal 100. `undefined` laat ze staan; `[]` wist ze |
+
+<Callout type="warning" title="`categoryId` en `categoryIds` zijn verschillende velden">
+`categoryId` is de ene, vaak automatisch gedetecteerde categorie die een type kan hebben; `categoryIds` is de meervoudige keuze van de eigenaar en vervangt de hele set. Beide bestaan omdat het bewerkformulier beide verstuurt. **Groepen hebben alleen `categoryIds`** — een `categoryId` op een groep werd vroeger geaccepteerd en deed stilletjes niets.
+</Callout>
+
+### Per type
+
+| Type | Verplicht bij aanmaken | Accepteert ook |
+| --- | --- | --- |
+| `asset` | `name` | `appId`, `communityId`, `categoryId`, `environment`, `license`, `virusScanLink`, `repoName`, `subDisabled`, `media`, `releases`, `sourceItems` |
+| `mod` | `name`, `content`, `appId` | `install`, `communityId`, `categoryId`, `environment`, `license`, `virusScanLink`, `subDisabled`, `media`, `releases`, `links`, `sourceItems`, `team`, `redirect` |
+| `server` | `appId` | Zie [servers](#servers-zijn-een-toegestane-lijst-in-drie-lagen) hieronder |
+| `community` | `name` | `ageRequirement`, `appIds`, `categoryId`, `media`, `links` |
+| `article` | `title`, `content` | `appId`, `communityId`, `categoryId`, `modId`, `serverId`, `assetId`, `userTargetId`, `media` |
+| `collection` | `name` | `appId`, `items`, `media`, `includeItemMedia`, `subDisabled` |
+| `group` | `name` | `inviteOnly`, `appIds`, `appId`, `articleId`, `collectionId`, `communityId`, `modId`, `serverId`, `assetId`, `serverMapId` |
+
+<Callout type="warning" title="Drie spelvallen">
+**Artikelen** gebruiken `title` waar elk ander type `name` gebruikt.
+
+**Servers** spellen hun afbeeldingsrelaties `icon` / `banner` / `card`; elk ander type gebruikt `iconId` / `bannerId` / `cardId`.
+
+**De inline array met bronnen heet `sourceItems`**, niet `sources` — [de relatie-subresource](/learn/api/content/relations) is degene die `sources` heet.
+</Callout>
+
+De `appId`, `modId`, `serverId` en de rest van een groep zeggen **waar de groep over gaat**; `appIds` is de aparte veel-op-veel-relatie met de games die ze bestrijkt. Het zijn niet dezelfde velden en het ene instellen stelt het andere niet in.
+
+### Servers zijn een toegestane lijst in drie lagen
+
+Een server is het enige type waarvan de API velden **uitkiest** in plaats van weglaat. De invoer wordt gedeeld met de queryscanner en bevat alle telemetrie van die scanner, zodat een nieuw scannerveld nooit op het publieke oppervlak kan uitlekken doordat het bovenstrooms is toegevoegd.
+
+<Params>
+  <Param name="Gewone velden van de eigenaar">
+    `name`, `description`, `content`, `rules`, `srcUrl`, `url`, the address (`ip4`, `ip6`, `port`, `portQuery`, `hostName`, `useHostName`), `countryId`, `appId`, `communityId`, `showNetInfo`, `showUsers`, `showVars`, `showSlideshow`, `icon`, `banner`, `card`, `tags`, `media`, `links`, `releases`.
+  </Param>
+  <Param name="Beschrijvende feiten die de eigenaar mag opgeven">
+    `gameMode`, `version`, `password`, `secure`, `os`, `dedicated`. Het bewerkformulier heeft deze altijd getoond, en geen ervan stuwt een server omhoog in een ranglijst: een verkeerd gedetecteerd besturingssysteem corrigeren is legitiem.
+  </Param>
+  <Param name="Afgeschermde telemetrie">
+    `online`, `curUsers`, `maxUsers`, `bots`, `avgUsers`, `vars`, `map` en `users`. Door het schema geaccepteerd en daarna **op het moment van de aanvraag** gecontroleerd tegen de eigen ontgrendelingen van deze server — omdat het antwoord van de rij afhangt, niet van de payload.
+  </Param>
+</Params>
+
+<Callout type="warning" title="Telemetrie wordt geweigerd tenzij de server het heeft ontgrendeld">
+Spelersaantallen, de online-vlag, de huidige map, de spelerslijst en de ruwe regeldump worden **gemeten, niet beweerd** — de API weigert ze van iedereen, ook van de eigenaar en medewerkers. Een server die zijn eigen `curUsers` kon invullen, zou elke eerlijke server gratis voorbijstreven.
+
+Er zijn precies twee manieren om hiermee vertrouwd te worden: een **integratie** op de server met `SERVER_STATS` / `SERVER_USERS`, of de eigenaar die de bijbehorende **query-override** aanzet, die het veld van de scanner overneemt. De weigering noemt de geweigerde velden en beide routes. Zie [Je eigen statistieken rapporteren](/learn/servers/reporting).
+</Callout>
+
+Nooit schrijfbaar, door niemand: `lastScanned`, `retryCnt`, `locLat` / `locLon`, `isOfficial` en de detectiecursors van de scanner. Het is interne boekhouding zonder betekenis voor de eigenaar, en geen ontgrendeling maakt ze schrijfbaar.
+
+Het **lezen** van een server is bewust het tegenovergestelde van het schrijven: alles wat we over een server weten, staat openbaar op zijn pagina, dus `GET /api/content/server/{id}` lost de map, het land, de categorieën, de regelset en de spelerslijst (tot 512 rijen) op in plaats van je de pagina te laten scrapen voor de huidige map. De schakelaars `showUsers` en `showVars` van de eigenaar gelden nog steeds voor de laatste twee; de eigenaar en medewerkers zien altijd beide.
+
+## Bijwerken
+
+<Endpoint method="PUT" path="/api/content/{type}/{id}" auth="API key" scope="canWrite">
+Een **gedeeltelijke** update — weggelaten enkelvoudige waarden behouden hun opgeslagen waarde.
+</Endpoint>
+
+**Relatie-arrays zijn de uitzondering.** Een inline relatie-array is altijd de *volledige* set: een `PUT` zonder `media`-sleutel laat de media met rust, maar een met `"media": [ … ]` vervangt de galerij in zijn geheel. Je kunt inline niet ‘voeg er één toe’ zeggen — gebruik [de relatie-subresource](/learn/api/content/relations).
+
+## Werking van bulkbewerkingen
+
+Bulk aanmaken en bijwerken **valideren en autoriseren elk element voordat er ook maar één wordt geschreven**, zodat een tikfout in het laatste item de eerste negen niet half aangemaakt kan achterlaten.
+
+De schrijfacties zelf lopen na elkaar en zijn *niet* in een transactie verpakt: de canonieke schrijvers waaieren uit naar hun eigen relatiesynchronisatie en cache-invalidatie. Als een schrijfactie halverwege mislukt, meldt de reactie de fout en geeft terug wat wel is opgeslagen:
+
+```json
+{ "error": "…", "index": 3, "data": [ /* the items created before the failure */ ] }
+```
+
+**Bulk verwijderen autoriseert eerst de hele batch** en verwijdert niets als een id niet is toegestaan.
+
+<Related>
+- [Relaties](/learn/api/content/relations)
+- [Bestanden](/learn/api/content/files)
+- [Fouten](/learn/api/errors)
+</Related>

@@ -1,0 +1,132 @@
+---
+title: "Chatrelay"
+description: "In-game chat doorgeven aan de site, de chat van de site terug in de game injecteren en de site vertellen welke consolecommando's jouw server accepteert."
+order: 20
+badge: updated
+keywords:
+  - "relay"
+  - "chat"
+  - "commands"
+  - "slash commands"
+  - "composer"
+source:
+  - docs/api/integration-api.md
+  - src/app/api/integration/v1/chat/commands
+  - src/types/integration/ingest.ts
+---
+
+Zonder relay staat het gesprek van een party in een ruimte die geen van de spelers in de match kan zien. Deze twee endpoints sluiten die lus.
+
+## In-game chat → de site
+
+<Endpoint method="POST" path="/api/integration/v1/chat" auth="Integration" scope="CHAT_WRITE">
+Geef een regel in-game chat door.
+</Endpoint>
+
+```json
+{
+  "partyId": "4471",
+  "player": { "name": "Ashley", "steamId": "76561198000000000" },
+  "body": "nice shot",
+  "ts": 1753822850
+}
+```
+
+`player.name` is verplicht (1 tot 128 tekens), `steamId` en `gameId` zijn optioneel, en `body` is minstens één teken en hoogstens de berichtlimiet van de sitechat (standaard 4.000). Het antwoord is `{ "ok": true, "id": "8815" }`, het id van de geplaatste regel.
+
+Laat `partyId` weg om in plaats daarvan in de **eigen** in-game relayruimte van de server te plaatsen. Die vorm vereist inloggegevens met serverscope; elke andere soort wordt geweigerd met `403`. Een `serverId` is niet nodig en moet, als je er een stuurt, de server van je eigen inloggegevens zijn. Met een `partyId` gelden de gewone partycontroles (`403` buiten je server of app, `404`, `409` zodra de party voorbij is).
+
+<Callout type="warning" title="De body is platte tekst en wordt bij binnenkomst geëscaped">
+Hij wordt gerenderd door dezelfde Markdown-pipeline als de rest van de site, en iedereen op je server kan in je chatvak typen; een speler mag hier dus geen afbeelding, embed of kop kunnen plaatsen door die in-game te typen.
+</Callout>
+
+Een auteur die we niet kunnen koppelen, houdt zijn in-game naam en linkt nergens heen. **Een bericht wordt nooit getoond alsof een sitelid het zei, tenzij we er echt een hebben gevonden.**
+
+## De site → in-game
+
+<Endpoint method="GET" path="/api/integration/v1/chat/outbound" auth="Integration" scope="CHAT_READ">
+Op de site getypte regels die in de game moeten worden geïnjecteerd.
+</Endpoint>
+
+```
+GET /api/integration/v1/chat/outbound?since=8813&limit=50
+```
+
+`since` is een bericht-id en `limit` is 1 tot 100 (standaard 50). Berichten komen oudste eerst terug, en `newest` is het id dat je de volgende keer als `since` stuurt, of `null` als er geen zijn (ook als de server nog geen relayruimte heeft).
+
+```json
+{
+  "ok": true,
+  "messages": [
+    {
+      "id": "8814",
+      "at": "2026-07-29T20:41:02.000Z",
+      "author": "Ashley",
+      "authorId": "clx…",
+      "body": "rotating to B",
+      "muted": false
+    }
+  ],
+  "newest": "8814"
+}
+```
+
+**Alleen inloggegevens met serverscope**; elke andere soort krijgt `403`. Het levert de eigen relayruimte van de server **plus** de ruimte van elke lopende party op die server.
+
+### De cursor is een id, geen tijdstempel
+
+Poll met de hoogste `id` die je al hebt geïnjecteerd. Twee berichten kunnen dezelfde milliseconde delen, en een tijdstempelcursor zou een regel overslaan of opnieuw afleveren.
+
+Een pagina bevat de **nieuwste** `limit` regels na `since`, niet de oudste. Als er sinds je laatste poll meer dan `limit` regels zijn binnengekomen, worden de oudere overgeslagen; poll dus vaak genoeg dat één pagina het gat dekt, of verhoog `limit` naar 100.
+
+Aanroepen **zonder** `since` geeft de meest recente pagina terug, zodat een net herstarte mod niet de hele geschiedenis in de game afspeelt.
+
+### Wat je terugkrijgt
+
+Alleen op de site geschreven berichten. Regels die *uit* de game kwamen worden uitgesloten (terugkaatsen zou een lus geven), net als systeemregels, die onze eigen boekhouding zijn en in-game niets betekenen. Verwijderde en verborgen berichten worden ook uitgesloten.
+
+`author` is de **site**naam van de schrijver, zodat je de regel in-game kunt labelen als afkomstig van de website in plaats van van een speler naast hem.
+
+`muted: true` betekent dat de auteur niet in de party zat toen hij het schreef. De site toont die gedimd, en je wilt ze misschien ook overslaan of minder benadrukken.
+
+## De site vertellen welke commando's je accepteert
+
+<Endpoint method="POST" path="/api/integration/v1/chat/commands" auth="Integration" scope="CHAT_WRITE">
+Wat deze server als consolecommando's accepteert, zodat de chatinvoer van de site ze kan aanbieden wanneer een lid `/` typt. **Alleen inloggegevens met serverscope.**
+</Endpoint>
+
+De lijst komt van de server omdat alleen de server hem heeft. Een lid dat `/` typt in een doorgegeven gamechat, typt op een machine die wij niet beheren, waarvan de commandotabel afhangt van de geladen game en de modules die een beheerder heeft geïnstalleerd; een hardgecodeerde lijst hier zou bij de eerste wijziging verouderd zijn.
+
+<Params>
+  <Param name="commands" type="array" required>
+    Tot 256, en het veld moet aanwezig zijn. Elk heeft een `name` (één woord van letters, cijfers en `_ . + -`, hoogstens 64 tekens, zonder voorvoegsel) en optioneel `usage` (`<map_id>`, `[reason]`, hoogstens 128), een `description` van één regel (hoogstens 256), `chatAllowed` (een boolean, `false` indien weggelaten) en `permission` (hoogstens 64).
+  </Param>
+  <Param name="prefix" type="string">
+    Het voorvoegsel dat leden ervoor typen, hoogstens 4 tekens, **alleen voor het menulabel**. De eigen trigger van de site is `/` en blijft `/` wat hier ook staat: het gaat om wat het toetsenbord van een lid doet, niet om wat jouw server parset. Een server met voorvoegsel `!` krijgt hier toch een `/`-menu en ontvangt de verwachte regel, omdat de relay het voorvoegsel bij binnenkomst schrijft.
+  </Param>
+</Params>
+
+<Callout type="warning" title="Niets wat je hier stuurt is een recht">
+Je server beslist elke keer aan de hand van zijn eigen adminbestand wat een lid mag uitvoeren. `permission` en `chatAllowed` zijn **tekst voor het menu**. Een rapport dat beweert dat een commando niets vereist, verleent dus niets, en juist die eigenschap maakt het veilig om deze lijst van een extern programma aan te nemen.
+</Callout>
+
+De payload is **absoluut, niet incrementeel**: hij vervangt wat we bewaren. Een commando dat een beheerder heeft verwijderd moet uit het menu verdwijnen, en samenvoegen kan dat niet uitdrukken. Met een lege lijst zet een server het menu uit.
+
+Aan onze kant gebeuren twee dingen die goed zijn om te weten. Namen worden vóór het schrijven hoofdletterongevoelig ontdubbeld, zodat een payload met `map` en `Map` niet de hele batch laat mislukken; anders zou een beheerder lezen "de site weigert mijn commandolijst" in plaats van "je hebt er een twee keer genoemd". En het vervangen is één transactie, zodat een server die rapporteert terwijl een lid het menu open heeft, nooit eerst een lege en daarna een volle lijst kan tonen.
+
+Inloggegevens met appscope worden geweigerd met `403`: ze dekken elke server van de app, en een commandolijst die ermee wordt geplaatst zou bij geen server horen. Het antwoord is `{ "ok": true, "count": 12 }`, het aantal bewaarde commando's na het verwijderen van dubbele.
+
+## Bewaring
+
+Doorgegeven chat heeft **geen limiet per rapport**, en dat is geen vergissing: doorgeven is waar het endpoint *voor* is, dus de enige eerlijke grens is je aanvraagsnelheid.
+
+De grens ligt aan de andere kant: een opschoontaak kort doorgegeven regels in volgens een bewaarperiode, standaard 30 dagen.
+
+<Callout type="warning" title="Behandel de chatrelay niet als duurzame opslag">
+Als een regel ertoe doet buiten de ruimte waarin hij werd gezegd, bewaar dan je eigen kopie.
+</Callout>
+
+<Related>
+- [Parties](/learn/api/integration/parties)
+- [Een game integreren](/learn/parties/integration)
+</Related>

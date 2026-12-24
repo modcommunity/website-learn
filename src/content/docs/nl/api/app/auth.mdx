@@ -1,0 +1,203 @@
+---
+title: App-authenticatie
+description: De device flow (hoe een client zonder inloggegevens een token krijgt door het aan een mens te vragen), plus PKCE, rotatie en intrekking.
+order: 10
+source:
+  - src/app/api/app/v1/auth
+  - src/types/app-api/contract.ts
+---
+
+De app meldt zich aan met een **device flow**: ze opent een login, toont de
+gebruiker een code en vraagt steeds opnieuw totdat die hem in een browser
+goedkeurt.
+
+## 1. Een login openen
+
+<Endpoint method="POST" path="/api/app/v1/auth/device">
+Noodgedwongen zonder authenticatie: de app heeft op dit moment nog geen inloggegevens.
+</Endpoint>
+
+```json
+{
+  "client": { "name": "GameSpice", "platform": "windows", "version": "1.4.0" },
+  "codeChallenge": "<PKCE S256 challenge, base64url>"
+}
+```
+
+```json
+{
+  "deviceCode": "…",
+  "userCode": "…",
+  "verificationUri": "https://moddingcommunity.com/login/device",
+  "verificationUriComplete": "https://moddingcommunity.com/login/device?code=…",
+  "expiresIn": 600,
+  "interval": 5
+}
+```
+
+De clientgegevens zijn **zelf opgegeven en niet te vertrouwen**: het is een label voor het goedkeuringsscherm, niet meer. `codeChallenge` is 43 tot 128 tekens. `expiresIn` is in seconden en `interval` is de tussenpoos tussen aanvragen die de app moet aanhouden.
+
+`verificationUriComplete` is wat de app daadwerkelijk opent; `verificationUri` is
+waar de gebruiker heen gaat als de code moet worden ingetypt.
+
+Wat dit endpoint begrenst, is de rate limit (10 per minuut, **duurzaam** geteld
+omdat dit de voordeur is) en de eigen levensduur van 10 minuten van de grant: een
+vloed aan starts levert een vloed aan rijen op die vanzelf verlopen en die niemand
+kan goedkeuren.
+
+## 2. Opvragen
+
+<Endpoint method="POST" path="/api/app/v1/auth/token">
+Geeft het paar inloggegevens precies één keer terug, bij de eerste aanroep na goedkeuring.
+</Endpoint>
+
+```json
+{ "deviceCode": "…", "codeVerifier": "<PKCE verifier>" }
+```
+
+Elke andere uitkomst is een foutenvelop, op de `code` waarvan de app vertakt:
+
+| `code` | Status | Betekenis |
+| --- | :-: | --- |
+| `authorization_pending` | **202** | Wachten op de mens. Geen mislukking |
+| `slow_down` | **202** | Er wordt te snel opgevraagd |
+| `access_denied` | 400 | Het apparaat is niet goedgekeurd |
+| `expired_token` | 400 | De poging is verlopen. Begin opnieuw |
+
+`expired_token` is met opzet het antwoord op **verschillende** dingen: een onbekende of verlopen apparaatcode, een al geclaimde grant, te veel aanvragen op één grant en een verkeerde PKCE-verifier. Een verkeerde verifier is nooit een gebruikersfout (de verifier verlaat de app die hem maakte nooit), dus het betekent dat iemand anders de apparaatcode heeft, en de grant wordt verwijderd in plaats van te blijven staan om naar te raden. `deviceCode` is 8 tot 128 tekens en `codeVerifier` 43 tot 128. Een aanvraag die de race om een grant te claimen verliest, krijgt `slow_down`.
+
+<Callout type="info" title="Pending en slow-down zijn 202, geen 4xx">
+Wachten op een mens is geen clientfout. Door ze als codes te benoemen hoeft de
+app niet te gokken op basis van een statuscode.
+</Callout>
+
+Bij succes:
+
+```json
+{
+  "accessToken": "…",
+  "refreshToken": "…",
+  "expiresIn": 3600,
+  "user": { "id": "…", "name": "…", "username": "…", "avatar": "…", "role": "…" }
+}
+```
+
+### Twee regels die het opvragen veilig maken
+
+<Params>
+  <Param name="De grant wordt atomair verbruikt">
+    Inwisselen is een voorwaardelijke update van *approved* naar *claimed*; alleen
+    de update die daadwerkelijk een rij wijzigde, geeft een token uit. Twee
+    gelijktijdige aanvragen kunnen dus niet allebei slagen. Dat is geen
+    theoretische race, want de app vraagt op een timer **en** bij het ontwaken
+    door een deeplink.
+  </Param>
+  <Param name="PKCE wordt gecontroleerd voordat er iets wordt uitgegeven">
+    Een apparaatcode alleen doet niets, dus een code die van een scherm is
+    afgelezen of uit een log is gevist, levert niets op.
+  </Param>
+</Params>
+
+## 3. Vernieuwen
+
+<Endpoint method="POST" path="/api/app/v1/auth/refresh">
+Het paar inloggegevens roteren.
+</Endpoint>
+
+Zonder authenticatie in de bearer-zin: **het refreshtoken is de inloggegeven**, en daarnaast een geldig accesstoken eisen zou vernieuwen onmogelijk maken in de ene situatie waarvoor het bestaat. De limiet is 30 per minuut, duurzaam.
+
+```json
+{ "refreshToken": "…" }
+```
+
+Het antwoord heeft dezelfde vorm als een geslaagde aanvraag: `accessToken`, `refreshToken`, `expiresIn` en `user`. Het oude refreshtoken wordt door de rotatie buiten gebruik gesteld. Mislukkingen zijn `401`: `invalid_grant` voor een onbekend, verlopen of ingetrokken token (en voor een account dat niet meer bestaat), en `token_reuse` voor een buiten gebruik gesteld token dat terugkomt. De route accepteert cross-origin aanroepen, omdat een spelsessie haar eigen paar vanaf haar eigen origin roteert.
+
+<Callout type="warning" title="Hergebruik meldt elk apparaat af">
+Een buiten gebruik gesteld refreshtoken dat terugkomt, wordt met een eigen code
+gemeld, omdat het iets specifieks betekent: de hele afstammingslijn wordt
+ingetrokken en elk apparaat wordt afgemeld. De app toont dat als een
+veiligheidsmelding in plaats van een algemeen "meld je aan".
+</Callout>
+
+## 4. Intrekken
+
+<Endpoint method="POST" path="/api/app/v1/auth/revoke" auth="Token">
+Dit apparaat afmelden.
+</Endpoint>
+
+Trekt de **hele afstammingslijn** in en niet alleen het aangeboden paar, zodat afmelden definitief is: een refreshtoken dat de app nog in haar sleutelhanger heeft, kan de sessie niet weer tot leven wekken nadat de gebruiker heeft gevraagd die te beëindigen. De body wordt genegeerd (stuur `{}`), het antwoord is `{ "revoked": true }` en de limiet is 20 per minuut.
+
+Een spelsessie mag dit ook aanroepen: de afstammingslijn is die welke de aanroeper aanbood, dus een loader die achter zich opruimt, beëindigt zijn eigen sessie en meldt het lid nooit op zijn apparaten af.
+
+## De overdracht naar de webspeler
+
+<Endpoint method="POST" path="/api/app/v1/auth/handoff">
+Een overdrachtscode van de webspeler omzetten in een spelsessie. Zonder
+authenticatie in de bearer-zin: **de code is de inloggegeven.**
+</Endpoint>
+
+Dit is het endpoint dat een einde maakt aan "meld je opnieuw aan, binnen het
+canvas". Een lid dat al op de site is aangemeld, drukt op Play, de bootdescriptor
+draagt een eenmalige code en de loader van het spel stuurt die hierheen om
+inloggegevens te krijgen voor de speler die hij gaat plaatsen.
+
+```json
+{ "code": "…", "client": { "name": "…", "platform": "web", "version": "1" } }
+```
+
+`client` is optioneel en niet te vertrouwen, een label voor de apparatenlijst van het lid; standaard is dat "Web game player" op het platform `web`. Het antwoord heeft de succesvorm van de aanvraag plus `appId` en `serverId`, teruggestuurd zodat een loader die meerdere spellen uit één bundel bedient, kan controleren dat hij kreeg wat hij vroeg. Een code die onbekend, verlopen of al gebruikt is, of waarvan het account weg is, geeft telkens dezelfde `400 invalid_grant`, zodat de route niet kan worden gebruikt om te testen of een code ooit echt was. De route accepteert cross-origin aanroepen, omdat het spel op zijn eigen origin draait.
+
+Wat haar begrenst, is wat de code *is*: één gebruik, zestig seconden, één lid, één
+app. Daarbij komt een duurzame rate limit, omdat ze inloggegevens uitgeeft en een
+cachestoring haar niet onbegrensd mag maken.
+
+<Callout type="warning" title="Wat ze uitgeeft, is met opzet geen apparaattoken">
+De inwisselaar is een loader die de beheerder van de app heeft geüpload en die op
+onze origin draait: code die we niet hebben nagekeken. Het paar dat hier wordt
+teruggegeven, is daarom een **spel**-inloggegeven, gebonden aan de app waarvoor de
+code is uitgegeven, en **elke route weigert het tenzij ze er uitdrukkelijk voor
+heeft gekozen**.
+
+De installaties, abonnementen, recensies en het profiel van een lid liggen
+allemaal aan de andere kant van die lijn. Wat een speltoken wel kan, is te weten
+komen wie er speelt, de eigen avatar van die speler lezen (publiceren kan niet) en
+diens [statistieken](/learn/api/integration/stats#zelfgerapporteerde-cijfers) indienen.
+</Callout>
+
+Een spelsessie is aan één app gebonden, dus een `app` in een body waarmee ze het
+niet eens is, wordt **geweigerd in plaats van opgevolgd**.
+
+## Identiteit
+
+<Endpoint method="GET" path="/api/app/v1/me" auth="Token">
+Identiteit plus de instellingen die worden gesynchroniseerd. Een spelsessie mag deze aanroepen; zo komt een loader te weten wie er speelt.
+</Endpoint>
+
+```json
+{ "user": { "id": "…", "name": "…", "username": "…", "avatar": "…", "role": "…" }, "settings": { }, "serverTime": 1790000000 }
+```
+
+`serverTime` is de klok van de server in hele seconden, zodat de app een sterk afwijkend apparaat kan opmerken. De limiet is 120 per minuut.
+
+<Endpoint method="PATCH" path="/api/app/v1/me" auth="Token">
+De gesynchroniseerde instellingen schrijven.
+</Endpoint>
+
+De body is een deelobject van `settings`, zodat twee apparaten die verschillende schakelaars wijzigen elkaar niet overschrijven, en het antwoord is het volledige instellingenobject. Een spelsessie wordt geweigerd. De limiet is 30 per minuut, duurzaam.
+
+`settings` bevat `timezone` en `locale` (korte strings), `emailNotifications` en `pushNotifications`, en één boolean per meldingsonderwerp: `notifySystem`, `notifyComments`, `notifyReviews`, `notifyReleases`, `notifyMentions`, `notifyModeration`, `notifyCredits`, `notifyFriends`, `notifyFollowers`, `notifyMessages`, `notifyStatus`, `notifyParties` en `notifyGroups`.
+
+De app roept dit bij elke start aan. Zo wordt ook een **verouderd accesstoken
+ontdekt**: een `token_expired` hier leidt tot één keer vernieuwen en opnieuw
+proberen, voordat de gebruiker een afgemelde toestand te zien krijgt.
+
+De instellingen die erin zitten, zijn met opzet een deelverzameling van je
+accountinstellingen: instellingen die alleen in een browser iets betekenen, of
+waarvoor de app geen interface heeft, zouden dode velden worden die de app toch
+correct heen en weer moet sturen. Alles erin is een eenvoudige boolean of een
+korte string, dus een update is een deelobject van precies die vorm.
+
+<Related>
+- [Sleutels en integraties](/learn/account/credentials)
+- [Beveiliging en sessies](/learn/account/security)
+</Related>

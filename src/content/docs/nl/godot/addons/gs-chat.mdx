@@ -1,0 +1,128 @@
+---
+title: "gs-chat"
+description: "Server-autoritatieve tekstchat: kanalen met een publieksregel, opschoning die markup en onzichtbare tekens overleeft, limieten op tempo en herhaling, commandoprefixen, scrollback en een achterstand voor wie binnenkomt."
+navTitle: "gs-chat"
+order: 190
+badge: new
+keywords:
+  - "chat"
+  - "text chat"
+  - "channels"
+  - "team chat"
+  - "whisper"
+  - "proximity"
+  - "sanitisation"
+  - "rate limit"
+  - "scrollback"
+  - "commands"
+source:
+  - dev02:godot/gs-chat/README.md
+---
+
+`gs-chat` beslist wie een regel hoort, wat die mag bevatten en welke naam ernaast staat. Het levert geen venster en geen transport: een `send_fn` krijgt een dictionary en een lijst peers, en je game tekent het resultaat.
+
+Vereist `gs-core`. [gs-moderation](/learn/godot/addons/gs-moderation) is optioneel: is het er, dan gelden zijn gags hier zonder bedrading, omdat de router vraagt wat als `gs_mute_source` geregistreerd is en geen van beide addons de andere noemt.
+
+## Waarom de server alle vier beslist
+
+Chat is het enige subsysteem waar één speler willekeurige tekst voor alle anderen zet, en dezelfde vier dingen gaan mis:
+
+- **Markup.** Een client die chat in een `RichTextLabel` met BBCode tekent, laat iedereen een kleur, afbeelding of link in ieders venster zetten.
+- **Onzichtbare tekst.** Tekens van breedte nul en richtingsoverrides geven een bericht dat leeg is of anders leest dan het is.
+- **Toeschrijving.** Een client die een vooropgemaakte regel stuurt heeft naam en prefix bepaald op de ene machine die dat niet mag, en kan de server nadoen door zijn prefix te typen.
+- **Het publiek.** Teamchat die het andere team bereikt is een bug die je één keer uitbrengt.
+
+## Gebruik
+
+```gdscript
+# Server: accept a line and let the router decide who gets it.
+var res := router.submit(peer, &"all", text_they_typed)
+if not res.ok:
+    link.rpc_id(peer, "chat_notice", res.error.message)
+```
+
+<Details title="Voorbeeld: beide uiteinden aansluiten">
+
+Op de server:
+
+```gdscript
+var router := GSChatRouter.new()
+
+router.peers_fn = func() -> PackedInt32Array: return server.peer_ids()
+router.name_fn  = func(peer: int) -> String: return server.session_of(peer).name
+router.key_fn   = func(peer: int) -> String: return server.session_of(peer).uid
+router.team_fn  = func(peer: int) -> StringName: return game.team_of(peer)
+router.send_fn  = func(wire: Dictionary, to: PackedInt32Array) -> void:
+    for peer in to:
+        link.rpc_id(peer, "chat_line", wire)
+
+add_child(router)
+```
+
+Op de client:
+
+```gdscript
+var chat := GSChatClient.new()
+chat.channels = [GSChatChannel.everyone(), GSChatChannel.team()]
+chat.send_fn = func(text: String, channel: StringName) -> void:
+    link.rpc_id(1, "chat_say", String(channel), text)
+chat.message_received.connect(func(m: GSChatMessage, _c: StringName) -> void:
+    log_label.append_text(GSChatFormat.line(m, chat.channel(m.channel)) + "\n"))
+add_child(chat)
+```
+
+Dat is een werkende chat: iedereen, team, fluisteren, `/me`, tempolimieten, herhalingslimieten, escaping, scrollback en een achterstand voor wie hierna komt.
+
+</Details>
+
+## Kanalen zijn een publieksregel
+
+`EVERYONE`, `TEAM`, `RADIUS` (nabijheid), `DIRECT` (fluisteren) en `MEMBERS` (clan, doden, admins; de host antwoordt via `membership_fn`).
+
+```gdscript
+var proximity := GSChatChannel.make(&"near", "Nearby", GSChatChannel.Scope.RADIUS)
+proximity.radius = 20.0
+router.add_channel(proximity)
+```
+
+Een radiuskanaal kan de host ook vragen of een luisteraar binnen de radius echt kan horen: `router.can_hear_fn(listener, speaker, listener_at, speaker_at)` wordt na de afstandstest geraadpleegd, zodat de router niets van muren weet en het level beslist. Niet ingesteld is de radius het hele antwoord.
+
+**Partychat is een gegroepeerd ledenkanaal**, geen gewoon kanaal. `membership_fn` hoort nooit wie spreekt, dus een partykanaal erop bereikt elk partylid op de server. Een gegroepeerd kanaal is één kanaal-id met één gesprek per party, en een regel bereikt alleen de party van de *afzender*:
+
+```gdscript
+router.add_channel(GSChatChannel.group(&"party", "Party"))
+router.group_fn = func(peer: int, _channel: StringName) -> StringName:
+    return StringName(parties.party_of(uid_of(peer)))   # "" for nobody's party
+```
+
+Wie in geen party zit bereikt alleen zichzelf, en een gegroepeerd kanaal zonder `group_fn` bereikt niemand.
+
+Lidmaatschap wordt gevraagd, nooit opgeslagen: in welk team een peer zit is een feit van je game dat elke ronde verandert, en een tweede kopie is de kopie die veroudert.
+
+## Commando's
+
+Een regel die met `!` of `/` begint wordt niet uitgezonden. Hij komt als signaal aan, en een die niemand claimt wordt weggegooid tenzij `GSChatRules.broadcast_unknown_commands` aan staat:
+
+```gdscript
+router.command_entered.connect(func(peer, command, args, raw):
+    if command == "rtv":
+        router.claim_command()
+        vote.rock_the_vote(peer))
+```
+
+Zo geeft een game `!rtv` aan [gs-vote](/learn/godot/addons/gs-vote) zonder dat een van beide addons de ander kent. De eigen commando's van [gs-server](/learn/godot/addons/gs-server) komen niet hierlangs: zijn chatmanager maakt van een geprefixte regel zelf een consolecommando voordat die de router bereikt, dus een game met beide haakt ook op het event `player_command` van gs-server.
+
+## Iemand voor jezelf dempen
+
+`GSChatSelfMute` is de eigen blokkeerlijst van een speler, getypt als `sm` in de console of `!sm` / `/sm` in chat: `sm` toont genummerd wie er is; `sm 2`, `sm ada` of `sm #14` (een userid) wisselt er een. Het is een voorkeur en gaat nooit over de lijn: de chatbox slikt de regel voor verzending, de gedempte speler merkt niets en de server heeft geen lijst om te lekken. Dat is het verschil met de gag van een moderator, die van de server is en voor iedereen geldt.
+
+`GSChatClient` laat say-, action- en whisperregels van een gedempte speler vallen voordat ze de geschiedenis halen, achterstand inbegrepen; join- en leavemeldingen blijven. Ook voice wordt gedempt: de lijst bindt de manager die [gs-voice](/learn/godot/addons/gs-voice) als `gs_voice_client` publiceert (of alles wat aan `attach_voice()` wordt gegeven met `set_local_mute(peer, muted)`), zodat geen van beide de ander laadt.
+
+Er is één lijst per proces, in het register als `gs_self_mute` (`GSChatSelfMute.shared()`), bewaard in `user://gs_self_mute.json` zodat een game waar de shell naar wisselt dezelfde vindt. De sleutel is de `key` van de speler op het serverscorebord, die anders dan de userid van de sessie een herverbinding overleeft, en anders de naam. Een afzendersleutel vindt alleen een rosterrij als de naam klopt, zodat een game met eigen spelernummer als chatsleutel niet door andermans rij wordt beslist.
+
+<Related>
+- [gs-moderation](/learn/godot/addons/gs-moderation): gags en voor wie ze gelden
+- [gs-voice](/learn/godot/addons/gs-voice): dezelfde publieksvraag, gesproken
+- [gs-server](/learn/godot/addons/gs-server) · [gs-vote](/learn/godot/addons/gs-vote)
+- [gs-team](/learn/godot/addons/gs-team): waar het antwoord van een teamkanaal vandaan komt
+</Related>

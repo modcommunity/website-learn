@@ -1,0 +1,123 @@
+---
+title: "Avatars"
+description: "De avatar van een speler lezen en publiceren via zijn sleutel met scope, het documentformaat en waarom een server nooit een account-id te weten komt."
+order: 50
+keywords:
+  - "cosmetics"
+  - "skins"
+  - "character"
+  - "backbone"
+  - "gs-user-avatar"
+  - "godot"
+  - "scoped key"
+source:
+  - docs/api/avatar-protocol.md
+  - src/app/api/integration/v1/user/[key]/avatar
+  - src/app/api/avatar/v1
+---
+
+De avatar van een speler volgt hem van server naar server. Met deze endpoints leest een game hoe een speler eruitziet en publiceert hij, met een tweede scope, namens hem een wijziging.
+
+Dit zijn de endpoints die de opensource Godot-addon [`user-avatar`](https://github.com/gamespice-platform/user-avatar) aanroept, en die addon is de referentie-implementatie van het hele protocol: als hij en deze pagina elkaar tegenspreken, heeft de code gelijk en is dit een bug. Hieronder staat wat een integrator op deze site nodig heeft.
+
+## De endpoints
+
+<Endpoint method="GET" path="/api/integration/v1/user/{key}/avatar" auth="Integration" scope="AVATAR_READ">
+Hoe deze speler eruitziet.
+</Endpoint>
+
+```json
+{
+  "avatar": {
+    "version": 1,
+    "schema_id": "builtin",
+    "parts": { "top": "top.jacket" },
+    "colours": { "top": ["2b4c7e"] }
+  },
+  "digest": "81ac5b2e0a82a697",
+  "schema": { "id": "builtin", "version": 1 },
+  "saved": true,
+  "twoD": { "url": "https://…/avatar-2d.png", "digest": "3f1c…", "width": 128, "height": 128 },
+  "updatedAt": "2026-08-27T10:04:00.000Z"
+}
+```
+
+`saved` is nuttig. Het document ontbreekt nooit (een speler die nooit een editor heeft geopend, krijgt de standaardwaarden van het schema: een aangekleed figuur in plaats van een gat), dus dit is de **enige** manier om "dit is hij" te onderscheiden van "zo ziet iedereen eruit".
+
+De `digest` telt zestien tekens en zorgt ervoor dat een scorebord met dertig spelers dertig digests kan meedragen en alleen de documenten ophaalt die het nog niet heeft.
+
+<Endpoint method="PUT" path="/api/integration/v1/user/{key}/avatar" auth="Integration" scope="AVATAR_WRITE">
+Publiceer een document namens de speler.
+</Endpoint>
+
+<Endpoint method="DELETE" path="/api/integration/v1/user/{key}/avatar" auth="Integration" scope="AVATAR_WRITE">
+Vergeet het. De volgende leesactie valt terug op de standaardwaarden van de assetset.
+</Endpoint>
+
+De body van `PUT` is het avatardocument zelf: `version` (een geheel getal), `schema_id` (hoogstens 64 tekens), `parts` (slot naar onderdeel-id, beide hoogstens 64 tekens) en `colours` (slot naar hoogstens drie kleurstrings van hoogstens 16 tekens). Elk veld is optioneel. Het antwoord is het opgeslagen document in dezelfde vorm als bij lezen. `DELETE` antwoordt `{ "ok": true }`.
+
+Een `{key}` die niet uit 8 tot 64 tekens van letters, cijfers, `_` of `-` bestaat, kan van niemand zijn en antwoordt `404` met `No such player.`, net als een sleutel uit een andere scope. Als de site avatars heeft uitgeschakeld, antwoordt elke methode in plaats daarvan `404` met `Avatars are not available on this site.`.
+
+Schrijven is een **aparte scope van lezen**, omdat het verandert hoe dat lid er op de site en in elke andere game uitziet. Bijna elke server moet zijn spelers tekenen; bijna geen enkele hoeft ze aan te kleden.
+
+Twee openbare leesacties vereisen helemaal geen inloggegevens, omdat ze content beschrijven in plaats van een persoon:
+
+| | |
+| --- | --- |
+| `GET /api/avatar/v1/schema` | De assetset, als `GSAvatarSchema` |
+| `GET /api/avatar/v1/manifest` | Dezelfde assetset in de eigen vorm van de website |
+
+Cache het schema. Het verandert wanneer een beheerder nieuwe assets uitrolt (weken, geen seconden) en het antwoord zegt dat in `Cache-Control`.
+
+## De spelerssleutel
+
+<Callout type="danger" title="`{key}` is geen lid-id">
+Het is een afleiding per scope, dus **hetzelfde lid is op elke server een andere sleutel**. Twee beheerders kunnen geen logs vergelijken en iemands bewegingen over het platform reconstrueren.
+</Callout>
+
+```
+key = base64url(HMAC-SHA256(secret, scope + U+001F + account_id))[:22]
+```
+
+- **`scope`** identificeert de server of de community. Hier is het het eigen doel van de inloggegevens: `server:412`, `app:7`.
+- **`secret`** verlaat ons nooit. Daar rust alles op: een server die de afleiding zelf kon berekenen, kon spelers op eigen houtje correleren en de scoping zou toneel zijn.
+- Het is een **MAC met sleutel, geen hash.** Een hash zonder sleutel van een account-id is om te keren door de populatie op te sommen, wat ongeveer een seconde duurt.
+- **22 base64url-tekens** (132 bits), omdat een sleutel in logs, banbestanden en URL's wordt geplakt en 43 tekens onbruikbaar is.
+
+Een sleutel is stabiel voor die speler op die server (dus bans, profielen en avatars werken) en anders in elke andere scope.
+
+Je inloggegevens lossen sleutels **alleen in hun eigen scope** op. Een sleutel uit de scope van een andere server antwoordt `404`, net als een onbekende speler.
+
+### Hoe je server er een krijgt
+
+**Uit een verbindingsticket (aanbevolen).** De ticketflow van `gs-auth` geeft een kortlevend, aan een audience gebonden, eenmalig ondertekend token uit dat een server offline verifieert. De sleutel met scope zit erin, dus de server krijgt de sleutel **en** weet dat de speler echt is wie de sleutel zegt.
+
+**Van de client**, via [`POST /api/app/v1/play/scope-key`](/learn/api/app/play#de-spelersleutel-met-scope). Eenvoudiger en genoeg voor een vriendelijke opstelling, maar een sleutel is een **identificatie, geen bewijs**: een client kan een sleutel tonen die iemand anders hem heeft gegeven. Wat dat oplevert, is de outfit van een andere speler dragen, want alles achter de sleutel is beperkt tot je eigen inloggegevens. Gebruik een ticket waar het ertoe doet.
+
+## `404` is een normaal antwoord
+
+Een speler die voor het eerst komt is het gewone geval, en een client moet `404` behandelen als "deze speler heeft nog geen avatar", niet als een fout. Een server die het als fout behandelde, zou elke nieuwe speler weigeren.
+
+## Wat wordt hersteld, en het ene wat niet
+
+Bij schrijven is een document met een **andere `schema_id` een `409`** (`{ "error": "…", "reason": "…" }`): niets erin betekent hier iets, dus er valt niets te herstellen, en de speler stilletjes terugzetten naar de standaardwaarden terwijl je succes meldt, is hoe iemand een avatar kwijtraakt waar hij tien minuten aan heeft gewerkt.
+
+Al het andere degradeert in plaats van te weigeren: een onbekend onderdeel valt terug op de standaard van het slot, een onderdeel in het verkeerde slot wordt weggegooid, een kleur buiten het palet blijft behouden. Een onderdeel intrekken of een verplicht slot toevoegen maakt elk bestaand document ongeldig, en die weigeren zou betekenen dat een speler die een maand niet is ingelogd in een fout laadt in plaats van met een iets andere hoed.
+
+<Callout type="info" title="De eigen client van de speler gebruikt een ander adres">
+`GET` en `PUT /api/app/v1/avatar` zijn dezelfde documenten geadresseerd als "ik", geauthenticeerd met het eigen app-token van de speler. In dat adres zit bewust geen sleutel met scope: de scoping bestaat zodat een *server* een speler niet kan correleren, en wie naar zichzelf vraagt, hoeft nergens tegen beschermd te worden.
+</Callout>
+
+## Bescherming tegen replay
+
+Een schrijfactie mag `ts` (Unix-**seconden**) en `nonce` meesturen, precies zoals [elke andere integratie-schrijfactie](/learn/api/authentication#bescherming-tegen-replay-bij-schrijven).
+
+Ze zijn hier minder waard dan bij een statistiekendpoint: een herhaalde `PUT` herschrijft dezelfde avatar en een herhaalde `DELETE` wist een al gewiste, dus beide zijn idempotent. Wat ze begrenzen is hoe lang een *onderschepte* publicatie bruikbaar blijft.
+
+Ze maken **geen deel uit van het document** en mogen nooit als slots worden behandeld.
+
+<Related>
+- [Spelen en avatars](/learn/api/app/play): de helft van de speler zelf
+- [Statistieken](/learn/api/integration/stats): dezelfde sleutel met scope, voor cijfers
+- [Je profiel](/learn/account/profile)
+</Related>

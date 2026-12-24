@@ -1,0 +1,127 @@
+---
+title: "gs-entity"
+description: "所有世界对象共享的 id 空间 — 一个分配器、一张支持双向查找的表，以及放在节点旁边而不是节点上的记录。"
+navTitle: "gs-entity"
+order: 15
+badge: new
+keywords:
+  - "entity"
+  - "entity id"
+  - "id"
+  - "handle"
+  - "lookup"
+  - "registry"
+  - "despawn"
+  - "sweep"
+source:
+  - dev02:godot/gs-entity/README.md
+  - dev02:godot/gs-entity/CLAUDE.md
+  - dev02:godot/gs-entity/docs/history.md
+  - dev02:godot/gs-entity/docs/design.md
+---
+
+它分发其他所有插件用来索引记录的 id，并取代各游戏之前自行发明的互不兼容的方案 — 其中一个会悄悄冲突。
+
+只需要 `gs-core`，别无其他。
+
+## 它要让其不可能发生的 bug
+
+[gs-combat](/learn/godot/addons/gs-combat) 用 `entity_id: int` 索引 hitbox、生命值、权威原点和它的 `entity_killed` 信号。这个系列缺少的是这个数字的来源，所以每个游戏都自己发明一个：
+
+| | 玩家 | 其他一切 |
+| --- | --- | --- |
+| 一个 3D 死亡竞赛 | peer id | `1_000_000 + (instance_id % 1_000_000)` |
+| 一个非对称回合游戏 | 出生时发放的计数器 | — |
+| 一个移动计时服务器 | 从 `"u123"` userid 中解析出的数字 | — |
+
+三个 id 空间，三种手写的“这是不是玩家”判断，其中一种还会冲突：引擎实例 id 相差一百万整数倍的两个节点会得到**同一个**实体 id，于是第二个的生命值覆盖注册到第一个上，输的一方干脆不再受到伤害。
+
+<Callout type="warning" title="不报任何错，也无法报错">
+整类 bug 都是这个样子。id 冲突不是崩溃 — 而是一只杀不死的怪物，以及一条指向二十分钟前已释放节点的生命记录。
+</Callout>
+
+## id 是什么
+
+```
+id = kind * 1_000_000_000_000 + serial
+```
+
+```gdscript
+var id := GSEntity.make_id(GSEntity.KIND_NPC, 41)
+
+GSEntity.kind_of(id)                          # GSEntity.KIND_NPC
+GSEntity.is_kind(id, GSEntity.KIND_PLAYER)   # false
+GSEntity.describe_id(id)                      # "npc#41"
+```
+
+**id 自带种类**，因为对它最常问的问题不是“哪个实体”，而是“什么东西” — 击杀信息决定是否写名字，伤害规则决定友军伤害是否适用，观战者决定这值不值得跟随。每个游戏都用魔法常数加范围检查来回答；这里只需一次除法。
+
+**用十进制步长而不是位布局**，因为人读这些数字的次数远多于机器解码。它们出现在击杀信息、`describe()` 输出、服务器日志和 bug 报告里，`2000000000041` 一眼就能看出是第四十一个 NPC。
+
+## 表
+
+```gdscript
+var table := GSEntityTable.new()
+
+var opened := table.open(GSEntity.KIND_PLAYER, body, &"", player.userid)
+if opened.ok:
+    var handle: GSEntityHandle = opened.value
+    combat.register_health(handle.id, health)
+
+# ... on despawn, in this order:
+table.close(handle.id, GSEntityTable.REASON_KILLED)
+combat.forget(handle.id)
+```
+
+`open()` 会拒绝已经是实体的节点、已经指向某个实体的键、本构建没有的种类以及 null 节点 — 每种都返回调用方可据以分支的 `GSResult`。拒绝不消耗序号，也不留下写了一半的索引项。
+
+`close()` **不会**释放节点。谁把节点放进世界，谁把它拿出来；这里只是忘掉账目。上面的顺序很重要：先关闭句柄，让 `closed` 的监听者仍能读到实体在哪里。
+
+### 双向查找，因为两个方向都不断被问到
+
+| | |
+| --- | --- |
+| `id_for_node(node)` | 追踪返回 `Node`，而伤害按 id 索引，所以每颗弹丸执行一次 |
+| `id_for_key(&"u123")` | 游戏用自己的名称索引玩家，gs-combat 用 int |
+| `key_for_id(id)` | 反向查找，**只查不重新构造** |
+
+最后一行正是 `key` 是存储字段而不是公式的原因。一次序列化的两端和一条线路的两端一样可能永远对不上，而改为对名称做哈希的调用方会得到一个稳定、看似合理、却不是生命值和 hitbox 所用的数字。
+
+### 清扫
+
+`sweep()` 关闭所有节点已被释放却没人调用 `close()` 的句柄 — 场景重载、父节点 `queue_free`、回合重置。它返回数量，**不为零时发出警告**，因为孤儿可以回收，但说明某条消失路径没有调用 `close()`。
+
+在表上设置 `auto_sweep`，每次列举都会先清扫（包括 `count_of_kind`、`ids_of_kind`、`handles_of_kind` 和 `handles_of_owner`；直到不久前这四个还不会，可能返回已释放节点的句柄）。
+
+## 记录放在节点旁边，绝不放在节点上
+
+节点上的元数据对没放它的任何东西都不可见，会残留在保存的场景里，节点一释放就无法访问 — 而实体记录最重要的那个 tick 是它死亡的 tick，也正是节点消失的 tick。gs-props、gs-npc 和 gs-vehicle 各自独立地得出了这一点。
+
+`GSEntityHandle` **只是公共的那一半**。道具被持有，NPC 会思考，载具有座位：这些记录应保留自己的字段并增加一个句柄，但 gs-props、gs-npc 和 gs-vehicle 目前还没有使用 `GSEntityHandle`。
+
+一切与维度无关 — 2D 游戏的句柄里是 `Node2D`，其余照常工作。
+
+## 刻意不包含的内容
+
+**没有供实体继承的 `Node` 基类。** 这个系列把状态放在节点旁的记录里，正是为了无需继承；强制基类是一个 fork 点，而引擎的 `Node` 不归我们所有。
+
+**尚无共享的生成器、目录或预算。** 那个基础已设计但未实现；它会一次性落到 gs-props、gs-npc、gs-vehicle 以及链接它们的十几个游戏上。没人继承的抽象基类比没有基类更糟。
+
+## 谁在使用
+
+| | 替换了什么 | 原方案的代价 |
+| --- | --- | --- |
+| game-fatal-contact | 怪物使用 `1_000_000 + (instance_id % 1_000_000)` | 实例 id 相差一百万的两只怪物共用一个 id，输的一方杀不死 |
+| mg-buses-from-hell | 一个 `_next_entity_id` 计数器，任何地方都没有 `forget()` | 每个加入过的玩家都有一条指向已释放节点的 `GSHealth` |
+| game-airdrift | `"u123"` → `123`，一个函数干两件事 | 尚无；loadout 文件名和会话查找都搭在运行时句柄上 |
+| game-playlot | 一层用计数器，另一层用**名称哈希** | 一个玩家会根据开启的模式拥有两个 id |
+| mg-smash-copter | 无 — 从一开始就基于这张表编写 | — |
+| game-hide-n-seek, game-zombie-zone, mg-deathrun, mg-prop-hunt, mg-wipeout | 无 — 从一开始就通过这张表开启 | — |
+
+不使用它的三个游戏（game-hungario、mg-dangerous-delivery、mg-look-at-me）正是完全没有战斗实体 id 的三个。
+
+<Related>
+- [gs-combat](/learn/godot/addons/gs-combat) — 这些键所属的插件
+- [gs-props](/learn/godot/addons/gs-props) · [gs-npc](/learn/godot/addons/gs-npc) · [gs-vehicle](/learn/godot/addons/gs-vehicle)
+- [约定](/learn/godot/conventions)
+</Related>

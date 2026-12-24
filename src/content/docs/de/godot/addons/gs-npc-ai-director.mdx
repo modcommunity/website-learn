@@ -1,0 +1,71 @@
+---
+title: "gs-npc-ai-director"
+description: "Population und Tempo: Aufbauen, Halten, Abklingen, Entspannen, gesteuert durch eine Schätzung dessen, was die Spieler erleben, statt durch einen Timer, mit Spawns vor ihnen entlang des kritischen Pfads der Map."
+navTitle: "gs-npc-ai-director"
+order: 340
+badge: new
+keywords:
+  - "director"
+  - "pacing"
+  - "spawning"
+  - "population"
+  - "intensity"
+  - "difficulty"
+  - "critical path"
+source:
+  - dev02:godot/gs-npc-ai-director/README.md
+---
+
+`gs-npc-ai-director` entscheidet, wie viele NPCs es gibt und wo sie ankommen, in einem Zyklus aus Aufbauen / Halten / Abklingen / Entspannen.
+
+Benötigt `gs-core` und [gs-npc](/learn/godot/addons/gs-npc), bewusst nicht [gs-npc-ai](/learn/godot/addons/gs-npc-ai): Dieses entscheidet wie viele und wo, was jeder dort tut, ist Sache eines Brains.
+
+## Verwendung
+
+```gdscript
+var director := GSNpcDirector.new()
+director.spawner = npcs                               # a GSNpcSpawner
+director.rules = GSNpcDirectorRules.new()
+director.population = [&"zombie", &"zombie", &"zombie", &"brute"]   # 1 brute in 4
+director.spawn_points = nav.points                    # or the map's own list
+director.flow = GSNpcDirectorFlow.new(map.critical_path)
+add_child(director)
+
+# Every simulated tick:
+for player in players:
+    director.report_player(player.id, player.position, player.health / player.max_health)
+
+director.tick(delta)
+```
+
+Gesundheit kommt als **Anteil**, nicht als Schadenszahl: Ein Spiel, das Schaden melden müsste, müsste an jedem Schadenspfad daran denken, und der vergessene ist der, der zählt.
+
+## Warum es kein Spawn-Timer ist
+
+Ein Timer gibt jedem Spieler dasselbe Spiel, ob er gewinnt oder verliert. Dies wird davon getrieben, was die Spieler erleben (erlittener Schaden, nahe Gegner, Zeit ohne Pause), sodass ein kämpfendes Team Erholung bekommt und ein dahingleitendes etwas zu tun. Dafür braucht das Tempo keine Schwierigkeitseinstellung.
+
+Darauf liegen drei optionale Schichten (API 3, in `GSNpcDirectorRules` standardmäßig aus): eine Können-Schätzung pro Spieler (`skill_enabled`, abgelesen mit `skill_multiplier(id)`, gespeist durch `report_death`, `report_revive` und `report_kill`), ein Schwierigkeitsregler oder Preset (`difficulty_enabled`; `easy`, `normal`, `hard`, `nightmare`), dessen `enemy_accuracy_multiplier()` und `enemy_damage_multiplier()` das Spiel auf seine Gegner anwendet, und ein Cooldown-Budget für Spezialtypen (`specials_enabled`). Der Director kennt kein Kampf-Addon; er veröffentlicht nur die Zahlen.
+
+<Callout type="warning" title="Die Entspannung braucht Uhr und Distanz">
+Zeit allein lässt ein Team, das an einer Tür streitet, nach Plan angreifen. Distanz allein lässt ein sprintendes Team alle paar Sekunden angreifen. Und die Distanz ist die des Spielers mit dem **geringsten** Weg, denn wer voraus späht, hat die Gruppe nirgendwohin bewegt.
+</Callout>
+
+## Ein Zeitplan für eine Verteidigung
+
+Der Stresszyklus taktet ein Team, das sich *bewegt*; seine Entspannung wartet auf Distanz, die ein Team, das einen Ort hält, nie zurücklegt. `GSNpcDirectorWaves` (API 2) ist die andere Hälfte, ein fester Plan in einem von drei Stilen, den der Serverbetreiber wählt:
+
+| Stil | Form |
+| --- | --- |
+| `ROUNDS` | Ruhe, Welle 1, Ruhe, Welle 2 und so weiter. Jede Welle ist eine Gegnerzahl, durch Töten geräumt, und größer als die vorige. |
+| `CYCLE` | Tag, Nacht 1, Tag, Nacht 2. Eine Nacht ist eine Zeitspanne, die überlebt statt geräumt wird; `daylight()` liefert eine Rampe für den Himmel. |
+| `CLOCK` | Eine Strecke, die schwerer wird; 0 Sekunden dauert so lange wie jemand durchhält. |
+
+Es spawnt nichts und besitzt nichts. Das Spiel ruft `begin(players)` und `tick(delta, alive, players)`, fragt mit `take(room)`, wie viele der Welle jetzt gespawnt werden, gibt abgelehnte Spawns mit `give_back(n)` zurück und liest `strength()`, wie hart dieser Abschnitt ist. Eine Welle wird mit `release_rate()`, das mit der Welle steigt, stückweise freigegeben, sodass Welle 1 eintröpfelt und Welle 10 als Flut kommt statt als hundert Körper in einem Frame an einer Tür. `stage_changed(stage, index)`, `finished()` und, wenn ein Wellensatz (API 4, ein `waves`-Profil) jede Welle auflöst, `wave_started(spec)` sind die Signale.
+
+Eine ROUNDS-Welle endet, wenn alles freigegeben ist und niemand lebt. Zwei Sicherungen verhindern, dass ein hinter einer Kiste hängender Körper die Atempause ewig blockiert: Sie endet `overtime_seconds` nach der letzten Freigabe, und früher, `straggler_seconds` (30) danach, sobald höchstens `straggler_count` (3) übrig sind. Der Stage-Wechsel sagt das über `overtime`; was mit den Nachzüglern geschieht, entscheidet das Spiel.
+
+<Related>
+- [gs-npc](/learn/godot/addons/gs-npc) — der Spawner, den es steuert
+- [gs-npc-ai](/learn/godot/addons/gs-npc-ai) — was jeder nach der Ankunft tut
+- [gs-map](/learn/godot/addons/gs-map) — woher ein kritischer Pfad kommt
+</Related>

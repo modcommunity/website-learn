@@ -1,0 +1,206 @@
+---
+title: Authentification de l'application
+description: Le flux d'appareil (comment un client sans identifiants obtient un jeton en le demandant à un humain), ainsi que PKCE, la rotation et la révocation.
+order: 10
+source:
+  - src/app/api/app/v1/auth
+  - src/types/app-api/contract.ts
+---
+
+L'application se connecte avec un **flux d'appareil** : elle ouvre une connexion,
+montre un code à l'utilisateur et interroge le serveur jusqu'à ce qu'il
+l'approuve dans un navigateur.
+
+## 1. Ouvrir une connexion
+
+<Endpoint method="POST" path="/api/app/v1/auth/device">
+Non authentifié par nécessité : à ce stade, l'application n'a aucun identifiant.
+</Endpoint>
+
+```json
+{
+  "client": { "name": "GameSpice", "platform": "windows", "version": "1.4.0" },
+  "codeChallenge": "<PKCE S256 challenge, base64url>"
+}
+```
+
+```json
+{
+  "deviceCode": "…",
+  "userCode": "…",
+  "verificationUri": "https://moddingcommunity.com/login/device",
+  "verificationUriComplete": "https://moddingcommunity.com/login/device?code=…",
+  "expiresIn": 600,
+  "interval": 5
+}
+```
+
+Les informations sur le client sont **auto-déclarées et non fiables** : c'est un libellé pour l'écran d'approbation, rien de plus. `codeChallenge` compte de 43 à 128 caractères. `expiresIn` est en secondes et `interval` est l'écart entre deux interrogations que l'application doit respecter.
+
+`verificationUriComplete` est ce que l'application ouvre réellement ;
+`verificationUri` est l'endroit où va l'utilisateur quand le code doit être saisi
+à la main.
+
+Ce qui borne ce point de terminaison, c'est sa limite de débit (10 par minute,
+comptée de façon **durable** parce que c'est la porte d'entrée) et la durée de vie
+de 10 minutes de l'autorisation elle-même : un flot d'ouvertures crée un flot de
+lignes qui expirent toutes seules et que personne ne peut approuver.
+
+## 2. Interroger
+
+<Endpoint method="POST" path="/api/app/v1/auth/token">
+Renvoie la paire d'identifiants exactement une fois, au premier appel après l'approbation.
+</Endpoint>
+
+```json
+{ "deviceCode": "…", "codeVerifier": "<PKCE verifier>" }
+```
+
+Tout autre résultat est une enveloppe d'erreur, dont l'application exploite le `code` :
+
+| `code` | Statut | Signification |
+| --- | :-: | --- |
+| `authorization_pending` | **202** | En attente de l'humain. Ce n'est pas un échec |
+| `slow_down` | **202** | Interrogation trop rapide |
+| `access_denied` | 400 | L'appareil n'a pas été approuvé |
+| `expired_token` | 400 | La tentative a expiré. Recommencez |
+
+`expired_token` est délibérément la réponse à **plusieurs** choses différentes : un code d'appareil inconnu ou expiré, une autorisation déjà réclamée, trop d'interrogations sur une même autorisation et un vérificateur PKCE erroné. Un vérificateur erroné n'est jamais une erreur de l'utilisateur (le vérificateur ne quitte jamais l'application qui l'a créé) : cela signifie donc que quelqu'un d'autre détient le code d'appareil, et l'autorisation est supprimée plutôt que laissée à la merci de devinettes. `deviceCode` compte de 8 à 128 caractères et `codeVerifier` de 43 à 128. Une interrogation qui perd la course à la réclamation d'une autorisation reçoit `slow_down`.
+
+<Callout type="info" title="Pending et slow-down sont des 202, pas des 4xx">
+Attendre un humain n'est pas une erreur du client. Les nommer comme des codes
+évite à l'application de devoir deviner à partir d'un code de statut.
+</Callout>
+
+En cas de succès :
+
+```json
+{
+  "accessToken": "…",
+  "refreshToken": "…",
+  "expiresIn": 3600,
+  "user": { "id": "…", "name": "…", "username": "…", "avatar": "…", "role": "…" }
+}
+```
+
+### Deux règles qui rendent l'interrogation sûre
+
+<Params>
+  <Param name="L'autorisation est consommée de façon atomique">
+    L'échange est une mise à jour conditionnelle de *approved* vers *claimed* ;
+    seule la mise à jour qui a réellement modifié une ligne émet un jeton. Deux
+    interrogations simultanées ne peuvent donc pas réussir toutes les deux. Ce
+    n'est pas une course théorique, puisque l'application interroge sur une
+    minuterie **et** au réveil par un lien profond.
+  </Param>
+  <Param name="PKCE est vérifié avant toute émission">
+    Un code d'appareil seul est inerte : en lire un sur un écran ou le repêcher
+    dans un journal ne rapporte rien.
+  </Param>
+</Params>
+
+## 3. Renouveler
+
+<Endpoint method="POST" path="/api/app/v1/auth/refresh">
+Faire tourner la paire d'identifiants.
+</Endpoint>
+
+Non authentifié au sens bearer : **le jeton de renouvellement est l'identifiant**, et exiger en plus un jeton d'accès valide rendrait le renouvellement impossible dans la seule situation pour laquelle il existe. La limite est de 30 par minute, durable.
+
+```json
+{ "refreshToken": "…" }
+```
+
+La réponse a la même forme qu'une interrogation réussie : `accessToken`, `refreshToken`, `expiresIn` et `user`. La rotation retire l'ancien jeton de renouvellement. Les échecs sont des `401` : `invalid_grant` pour un jeton inconnu, expiré ou révoqué (et pour un compte qui n'existe plus), et `token_reuse` pour un jeton retiré qui revient. La route accepte les appels d'origine croisée, car une session de jeu fait tourner sa propre paire depuis sa propre origine.
+
+<Callout type="warning" title="La réutilisation déconnecte tous les appareils">
+Un jeton de renouvellement retiré qui revient est signalé par son propre code,
+parce qu'il a un sens précis : toute la lignée est révoquée et tous les appareils
+sont déconnectés. L'application l'affiche comme une alerte de sécurité et non
+comme un banal « veuillez vous connecter ».
+</Callout>
+
+## 4. Révoquer
+
+<Endpoint method="POST" path="/api/app/v1/auth/revoke" auth="Token">
+Déconnecter cet appareil.
+</Endpoint>
+
+Révoque **toute la lignée** et pas seulement la paire présentée, de sorte qu'une déconnexion est définitive : un jeton de renouvellement que l'application conserve encore dans son trousseau ne peut pas ressusciter la session après que l'utilisateur a demandé à y mettre fin. Le corps est ignoré (envoyez `{}`), la réponse est `{ "revoked": true }` et la limite est de 20 par minute.
+
+Une session de jeu peut aussi l'appeler : la lignée est celle que l'appelant a présentée, donc un chargeur qui fait le ménage derrière lui termine sa propre session et ne déconnecte jamais le membre de ses appareils.
+
+## Le relais vers le lecteur web
+
+<Endpoint method="POST" path="/api/app/v1/auth/handoff">
+Transformer un code de relais du lecteur web en session de jeu. Non authentifié
+au sens bearer : **le code est l'identifiant.**
+</Endpoint>
+
+C'est le point de terminaison qui met fin au « reconnectez-vous, à l'intérieur du
+canvas ». Un membre déjà connecté au site appuie sur Play, le descripteur de
+démarrage porte un code à usage unique, et le chargeur du jeu l'envoie ici pour
+obtenir un identifiant pour le joueur qu'il s'apprête à installer.
+
+```json
+{ "code": "…", "client": { "name": "…", "platform": "web", "version": "1" } }
+```
+
+`client` est facultatif et non fiable, un libellé pour la liste des appareils du membre ; il vaut par défaut "Web game player" sur la plateforme `web`. La réponse reprend la forme de succès de l'interrogation, plus `appId` et `serverId`, renvoyés pour qu'un chargeur qui sert plusieurs jeux à partir d'un même bundle puisse vérifier qu'il a reçu ce qu'il demandait. Un code inconnu, expiré, déjà utilisé ou dont le compte a disparu donne un seul et même `400 invalid_grant`, si bien que la route ne permet pas de tester si un code a un jour été valable. La route accepte les appels d'origine croisée, puisque le jeu s'exécute sur sa propre origine.
+
+Ce qui la borne, c'est ce que le code *est* : un seul usage, soixante secondes,
+un membre, une application. S'y ajoute une limite de débit durable, parce qu'elle
+émet des identifiants et qu'une panne de cache ne doit pas la rendre illimitée.
+
+<Callout type="warning" title="Ce qu'elle émet n'est délibérément pas un jeton d'appareil">
+Celui qui échange le code est un chargeur téléversé par l'opérateur de
+l'application et exécuté sur notre origine : du code que nous n'avons pas relu.
+La paire renvoyée ici est donc un identifiant de **jeu**, lié à l'application pour
+laquelle le code a été émis, et **toutes les routes le refusent sauf si elles
+l'ont explicitement accepté**.
+
+Les installations, abonnements, avis et profil d'un membre sont tous de l'autre
+côté de cette ligne. Ce qu'un jeton de jeu peut faire, c'est savoir qui joue,
+lire l'avatar de ce joueur (il ne peut pas en publier) et transmettre ses
+[statistiques](/learn/api/integration/stats#chiffres-auto-déclarés).
+</Callout>
+
+Une session de jeu est liée à une seule application : une `app` dans le corps avec
+laquelle elle n'est pas d'accord est donc **refusée plutôt que suivie**.
+
+## Identité
+
+<Endpoint method="GET" path="/api/app/v1/me" auth="Token">
+L'identité et les réglages synchronisés. Une session de jeu peut appeler celui-ci ; c'est ainsi qu'un chargeur apprend qui joue.
+</Endpoint>
+
+```json
+{ "user": { "id": "…", "name": "…", "username": "…", "avatar": "…", "role": "…" }, "settings": { }, "serverTime": 1790000000 }
+```
+
+`serverTime` est l'horloge du serveur en secondes entières, pour que l'application puisse repérer un appareil très déréglé. La limite est de 120 par minute.
+
+<Endpoint method="PATCH" path="/api/app/v1/me" auth="Token">
+Écrire les réglages synchronisés.
+</Endpoint>
+
+Le corps est un objet partiel de `settings`, de sorte que deux appareils qui modifient des options différentes ne s'écrasent pas, et la réponse est l'objet de réglages complet. Une session de jeu est refusée. La limite est de 30 par minute, durable.
+
+`settings` contient `timezone` et `locale` (chaînes courtes), `emailNotifications` et `pushNotifications`, et un booléen par sujet de notification : `notifySystem`, `notifyComments`, `notifyReviews`, `notifyReleases`, `notifyMentions`, `notifyModeration`, `notifyCredits`, `notifyFriends`, `notifyFollowers`, `notifyMessages`, `notifyStatus`, `notifyParties` et `notifyGroups`.
+
+L'application l'appelle à chaque lancement. C'est aussi ainsi qu'un **jeton
+d'accès périmé est découvert** : un `token_expired` ici déclenche un unique
+renouvellement suivi d'une nouvelle tentative avant que l'utilisateur ne voie un
+état déconnecté.
+
+Les réglages transportés sont délibérément un sous-ensemble de ceux de votre
+compte : ceux qui n'ont de sens que dans un navigateur, ou pour lesquels
+l'application n'a pas d'interface, deviendraient des champs morts que
+l'application serait néanmoins chargée de renvoyer correctement. Tout ce qu'ils
+contiennent est un simple booléen ou une courte chaîne, si bien qu'une mise à
+jour est un objet partiel exactement de cette forme.
+
+<Related>
+- [Clés et intégrations](/learn/account/credentials)
+- [Sécurité et sessions](/learn/account/security)
+</Related>

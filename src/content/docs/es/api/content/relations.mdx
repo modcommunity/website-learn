@@ -1,0 +1,112 @@
+---
+title: "Relaciones"
+description: "Gestionar etiquetas, multimedia, lanzamientos, enlaces, fuentes y elementos de colección como subrecursos, y qué comprueba exactamente el servidor antes de escribir uno."
+order: 30
+source:
+  - docs/api/public-content-api.md
+---
+
+Las relaciones pueden fijarse en línea en el cuerpo del elemento **o** gestionarse en su propio subrecurso. Normalmente quieres el subrecurso, porque un array en línea es siempre el conjunto *completo*: en línea no hay forma de decir «añade uno».
+
+## Endpoints
+
+```
+GET    /api/content/{type}/{id}/{relation}    read the current set
+PUT    /api/content/{type}/{id}/{relation}    replace the set with the body
+POST   /api/content/{type}/{id}/{relation}    add or merge a batch, keep the rest
+DELETE /api/content/{type}/{id}/{relation}    remove listed members (or all)
+```
+
+Los cuerpos son un array JSON o `{ "data": [ … ] }`. Hasta **200 miembros** por petición. La respuesta es siempre el nuevo estado de la relación, así que nunca tienes que volver a leerla.
+
+## Disponibilidad
+
+| Relación | asset | mod | server | community | article | collection | group |
+| --- | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
+| `tags` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `media` | ✓ | ✓ | ✓ | ✓ | ✓ | | |
+| `releases` | ✓ | ✓ | ✓ | | | | |
+| `links` | | ✓ | ✓ | ✓ | | | |
+| `sources` | ✓ | ✓ | | | | | |
+| `items` | | | | | | ✓ | |
+
+Pedir una relación que un tipo no tiene devuelve `404` **y enumera las que sí tiene**.
+
+## Formas de los miembros
+
+| Relación | Miembro |
+| --- | --- |
+| `tags` | Una cadena simple. Los nombres son únicos sin distinguir mayúsculas y se normalizan; los no válidos se descartan |
+| `media` | `{ id?, type?: "IMAGE" \| "VIDEO", fileId?, externalUrl?, title?, description? }` |
+| `releases` | `{ id?, version, title?, description?, content?, hidden?, files?: string[] }`; `files` son ids de archivo (hasta 200) |
+| `links` | `{ id?, type?, url }` |
+| `sources` | `{ id?, sourceId, path, externalId?, externalFileId?, externalAdditional? }` |
+| `items` | `{ id?, title?, description?, externalUrl?, bannerId?, assetId?, articleId?, modId?, serverId? }` |
+
+Para `sources`, `path` es la ruta del elemento en el sitio de esa fuente; una URL absoluta se reduce a su ruta en el servidor. Los valores externos rellenan la plantilla de instalación de la fuente (`[id]`, `[file_id]`, `[additional]`) y solo importan cuando la fuente define una.
+
+## `id` es lo que distingue una actualización de una creación
+
+Un miembro **con** `id` actualiza esa fila existente; uno **sin** él crea una fila nueva.
+
+| Verbo | Comportamiento |
+| --- | --- |
+| `PUT` | Cualquier fila existente que no listes se **elimina** |
+| `POST` | Los miembros se combinan por identidad (`id`, o `sourceId` en las fuentes, o el nombre normalizado en las etiquetas) y el resto no se toca |
+| `DELETE` | El cuerpo indica qué miembros quitar. **Sin cuerpo, la relación se vacía** |
+
+```
+DELETE /api/content/asset/10/media    { "ids": [11, 12] }
+DELETE /api/content/asset/10/tags     ["tooling"]
+DELETE /api/content/asset/10/tags     (no body → clears the relation)
+```
+
+## Ejemplos
+
+```bash
+# Add two screenshots without disturbing the existing gallery.
+curl -X POST https://api.moddingcommunity.com/api/content/mod/5/media \
+  -H "Authorization: Bearer $TMC_TOKEN" -H "Content-Type: application/json" \
+  -d '[{ "externalUrl": "https://example.com/a.png", "title": "A" },
+       { "externalUrl": "https://example.com/b.png", "title": "B" }]'
+
+# Declare the gallery to be exactly these two, deleting anything else.
+curl -X PUT https://api.moddingcommunity.com/api/content/mod/5/media \
+  -H "Authorization: Bearer $TMC_TOKEN" -H "Content-Type: application/json" \
+  -d '[{ "id": 8, "title": "Renamed" }, { "externalUrl": "https://example.com/c.png" }]'
+
+# Cut a release with two uploaded files attached.
+curl -X PUT https://api.moddingcommunity.com/api/content/mod/5/releases \
+  -H "Authorization: Bearer $TMC_TOKEN" -H "Content-Type: application/json" \
+  -d '[{ "version": "1.2.0", "title": "Bug fixes", "files": ["<file-id>", "<file-id>"] }]'
+```
+
+## Qué comprueba el servidor
+
+Los datos de relaciones se validan antes de escribir nada:
+
+<Params>
+  <Param name="El id de un miembro ya debe pertenecer a ESTE elemento">
+    No puedes adoptar (ni, mediante la pasada de reemplazo, borrar en silencio) las filas de otro elemento adivinando un entero.
+  </Param>
+  <Param name="Un id en una creación se rechaza de plano">
+    Todavía no hay elemento padre, así que solo podría referirse a la fila de otra persona.
+  </Param>
+  <Param name="Cada id de archivo debe ser de un archivo tuyo">
+    Se aplica a `fileId`, `files[]` y a todos los ids de imagen.
+  </Param>
+  <Param name="Los elementos de una colección deben existir y ser visibles para ti">
+    No puedes crear una colección con los borradores de otras personas para descubrir qué son.
+  </Param>
+  <Param name="Una fuente debe admitir el tipo de este elemento">
+    `sources[].sourceId` debe ser una fuente visible que declare que contiene mods (o assets, respectivamente). Un sitio solo de mods rechaza un asset.
+  </Param>
+</Params>
+
+Los endpoints independientes `/api/content/media` y `/api/content/release` aplican la misma regla desde el otro lado: ser dueño de la fila no basta; también debes tener permiso de escritura sobre el elemento de contenido que nombra.
+
+<Related>
+- [Elementos](/learn/api/content/items)
+- [Archivos](/learn/api/content/files)
+- [Relaciones, en concepto](/learn/content/relations)
+</Related>

@@ -1,0 +1,176 @@
+---
+title: gs-matchmaking
+description: "Wer gegen wen spielt — Glicko-2-Bewertungen je Warteschlange, Playlists, deren Toleranzen streng beginnen und sich mit der Wartezeit weiten, Partys, die als Ganzes platziert werden, ausgeglichene Seiten, ein Annahmeschritt, der allen ihren Platz erhält, und Bewertungen, die die Website berechnet."
+navTitle: gs-matchmaking
+order: 196
+badge: new
+keywords:
+  - "matchmaking"
+  - "matchmaker"
+  - "queue"
+  - "playlist"
+  - "skill rating"
+  - "mmr"
+  - "elo"
+  - "glicko"
+  - "glicko-2"
+  - "ranked"
+  - "team balance"
+source:
+  - dev02:godot/gs-matchmaking/README.md
+  - dev02:godot/gs-matchmaking/CLAUDE.md
+  - dev02:godot/gs-matchmaking/docs/design.md
+  - dev02:godot/gs-matchmaking/docs/backbone-contract.md
+  - ../website-city/docs/api/integration-api.md
+---
+
+Das [Matchmaking](/learn/parties/matchmaking) der Website findet für eine Party
+einen **Server**. Eine Spielerwarteschlange gibt es darin nicht, und eine
+Skill-Bewertung hatte es gar nicht, bis seine Bewertungsrouten für dieses Addon
+hinzukamen. `gs-matchmaking` ist also die gesamte Hälfte mit der
+Spielerwarteschlange: wer gegen wen spielt, auf welchem Server, und wie das
+Ergebnis die Bewertung aller verschiebt.
+
+Benötigt `gs-core`. [gs-party](/learn/godot/addons/gs-party) ist keine
+Abhängigkeit — eine Party ist einfach ein Ticket mit mehreren IDs darauf — und
+der Backbone-Client von gs-auth wird per Duck Typing erreicht.
+
+```gdscript
+var fives := GSMmPlaylist.of(&"ranked5", 2, 5)     # two sides of five
+fives.max_party_size = 3                             # no full five-stacks against strangers
+
+var mm := GSMatchmaker.new()
+mm.playlists = [GSMmPlaylist.of(&"duel", 2, 1), fives]
+mm.allocator = my_servers                            # anything with allocate(match)
+add_child(mm)
+
+mm.enqueue("t-81", &"ranked5", PackedStringArray(["ada", "bo"]),
+        [{"eu": 31, "na": 110}, {"eu": 44}], party_id)
+mm.match_found.connect(func(m, deadline): show_accept_prompt(m, deadline))
+mm.match_ready.connect(func(m): send_everyone_to(m.allocation["address"]))
+```
+
+`GSMatchmaker` hält keinen Socket, kann also in einem Lobby-Server, einem
+Hub-Prozess oder allem anderen laufen, das Clients hören kann.
+
+## Bewertungen: Glicko-2, je Warteschlange
+
+Eine einzige Zahl behauptet, ein Neuling und ein Veteran mit tausend Spielen auf
+dieser Zahl seien derselbe Spieler. Glicko-2 führt drei — eine **Bewertung**, eine
+**Abweichung** (wie sicher wir sind) und eine **Volatilität** — und die
+Abweichung schrumpft mit jedem Spiel und wächst bei Abwesenheit wieder an, sodass
+sich Neulinge und Rückkehrer schnell bewegen und Stammspieler langsam.
+
+- **Der veröffentlichte Algorithmus, Schritt für Schritt**, geprüft am
+  durchgerechneten Beispiel aus Glickmans Paper, auf 0,001 genau an den exakten
+  Werten (das Paper druckt sie aus gerundeten Zwischenergebnissen).
+- **Eine Bewertung gehört zu einer Warteschlange.** Können im Zwei-gegen-Zwei und
+  in einem Jeder-gegen-jeden mit zwölf Spielern sind verschiedene Tatsachen.
+- **Eine Rangliste zeigt die Bewertung minus zwei Abweichungen**
+  (`GSMmRating.conservative()`), damit zwei Glückssiege sie nicht anführen.
+- **Teamspiele verschieben den Gegner, nicht den Spieler.** Jeder Spieler wird
+  gegen `other_mean - (own_mean - player)` bewertet: Alle auf einer Seite sehen
+  die Erwartung, die die beiden Mittelwerte vorhersagen, und bewegen sich um ihre
+  eigene Abweichung. Ein 2000er in einem Team aus 1000ern verliert bei einer
+  erwarteten Niederlage etwa 6 Punkte, nicht die naiven 20.
+- **Wer das Match verlässt, wird voll als Verlierer gewertet.** Sonst wäre es
+  kostenlos, ein verlorenes Match zu verlassen. Ein Spieler, der weniger als ein
+  Viertel des Matches dabei war, wird gar nicht bewertet.
+
+## Die Warteschlange weitet sich mit der Wartezeit
+
+<Params>
+  <Param name="Ältestes Ticket zuerst">
+    Jeder Durchlauf baut ein Match um den, der am längsten gewartet hat — die
+    einzige Reihenfolge, bei der niemand verhungern kann. Sein Skill-Fenster
+    (`skill_window`, `skill_window_growth`, `skill_window_max`) und seine
+    Qualitätsuntergrenze (`min_quality`, `min_quality_decay`) sind die
+    gelockerten.
+  </Param>
+  <Param name="Die eigene Latenz jedes Tickets">
+    Ein Kandidat wird an **seiner eigenen** Latenzobergrenze gemessen
+    (`max_latency_ms`, wachsend bis `max_latency_cap_ms`). Langes Warten lässt
+    den Wartenden ein schlechteres Match akzeptieren; es drückt keinem Neuling
+    achtzig zusätzliche Millisekunden auf.
+  </Param>
+  <Param name="Partys werden nie getrennt">
+    Eine Party ist ein Ticket. Ihre Latenz zu einer Region ist die ihres
+    schlechtesten Mitglieds, und ihre Matching-Bewertung neigt sich vom
+    Mittelwert zum besten Spieler (`party_skill_blend`, `premade_bonus`), weil
+    ein starker Spieler mitzieht.
+  </Param>
+  <Param name="Ausgeglichene Seiten">
+    `GSMmBalance` probiert bei zwei Seiten bis zu sechzehn Tickets jede
+    Aufteilung, darüber Greedy plus Tauschen, und verschiebt immer ganze Partys.
+    Deterministisch.
+  </Param>
+  <Param name="Der Annahmeschritt">
+    Eine Ablehnung oder ein Zeitablauf sperrt nur die verantwortliche Person
+    kurz (`decline_cooldown_sec`) und verwirft ihr Ticket — die ganze Party, denn
+    die anderen neu einzureihen würde sie trennen. **Alle anderen kommen mit dem
+    Zeitpunkt zurück in die Warteschlange, zu dem sie sich erstmals eingereiht
+    haben.** Ein Match ohne freien Server fällt durch, ohne dass jemand gesperrt
+    wird.
+  </Param>
+</Params>
+
+## Die Website bewertet
+
+Bewertungen entscheiden, gegen wen andere spielen müssen. Deshalb **berechnet sie
+bei TMC die Website, nicht der Spielserver**. `GSMmBackbone` sendet den
+[Routen für Skill-Bewertungen](/learn/api/integration/ratings) das *Ergebnis* —
+Seiten, Platzierungen, Teilnahme, Verlasser — und speichert die Bewertungen, die
+zurückkommen:
+
+```gdscript
+var bb := GSMmBackbone.new()
+bb.client = backbone     # gs-auth's GSBackboneClient: get_integration / post_integration
+bb.store = mm.store
+await bb.define(mm.playlists, mm.config)               # POST rating/define, once at boot
+await bb.submit(&"ranked5", match_id, sides, placements)  # POST rating/submit, per match
+```
+
+Der Algorithmus ist absichtlich in der Website dupliziert, wie die Merge-Regel
+von gs-stats, und beide Hälften testen dieselben zwei Zahlen. Ohne die Routen —
+und bei einem selbst gehosteten Server dauerhaft — bewertet der Matchmaker lokal
+nach `user://matchmaking/ratings.json`.
+
+<Callout type="warning" title="Bewertungen kommen aus dem Speicher, nie von einem Client">
+`enqueue` nimmt Spieler-IDs entgegen, keine Bewertungen. Ein Client, der seine
+eigene Bewertung senden dürfte, könnte jede beliebige senden. Aus demselben Grund
+ist eine an die Website gesendete Spieler-ID ein Pseudonym je Scope: Eine ID der
+Form `backbone:…` wird abgewiesen, bevor sie den Server verlässt.
+</Callout>
+
+<Callout type="warning" title="Ein Ergebnis, das die Website ablehnen würde, wäre verloren, also wird es hier abgelehnt">
+Ein Body, den die Website ablehnt, kommt als `400` zurück, und eine `400` wird
+nicht erneut versucht — das Match ist einfach weg. Deshalb wendet
+`GSMmPlaylist.validate()` die ID-Regel der Website an (1-64 Zeichen aus
+`A-Za-z0-9._:-`, beginnend alphanumerisch), bevor je ein Match in dieser
+Warteschlange gespielt wird, und `submit` prüft die Grenzen der Website (2-64
+Seiten, eine Platzierung je Seite, kein Spieler doppelt, höchstens 128 Spieler)
+und scheitert mit Begründung. `define` sendet Warteschlangen zu je 25, und
+`refresh` liest 100 Spieler auf einmal, weil schon einer zu viel die ganze
+Anfrage ablehnt.
+</Callout>
+
+<Callout type="info" title="Die Website bewertet nach denselben Regeln, die du setzt">
+`define(playlists, config)` sendet für jede Warteschlange τ, Inaktivitätszeitraum, Teilnahmeuntergrenze und Verlasser-verliert (`tau`, `ratingPeriodDays`, `minParticipation`, `leaverTakesLoss`) und weist eine `GSMatchmakingConfig` außerhalb der Grenzen der Website vor dem Senden ab — eine Ranked-Warteschlange wird also offline und online nach derselben Regel bewertet. Eine Website von vor dieser Änderung ignoriert die vier Schlüssel.
+</Callout>
+
+Ein Ergebnis für eine Warteschlange, von der die Website nichts weiß — ihr `404` „No playlist“ —, deklariert diese eine Warteschlange neu und reicht das Ergebnis noch einmal ein. Ein Ergebnis, das die Website wegen seiner Form ablehnt, wird **nicht behalten**: `flush` lässt es mit einer Warnung fallen, zählt es in `refused` und macht weiter, damit ein schlechtes Ergebnis nicht am Kopf der Warteschlange sitzt und alle dahinter aufhält. Eine fehlende Anmeldeinformation oder Route stoppt das Flushen weiterhin und behält alles.
+
+<Callout type="info" title="Noch nicht dabei">
+Nachbesetzen eines laufenden Matches, unterbesetzte Matches nach langer
+Wartezeit, Rollen-Warteschlangen und ein Orchestrator, der Server bei Bedarf
+startet. `allocator` ist eine einzige Methode; `GSMmAllocatorList` ist die feste
+Serverliste, die eine kleine Installation hat.
+</Callout>
+
+<Related>
+- [Matchmaking auf der Website](/learn/parties/matchmaking)
+- [Integrations-API: Bewertungen](/learn/api/integration/ratings)
+- [`gs-party`](/learn/godot/addons/gs-party)
+- [`gs-stats`](/learn/godot/addons/gs-stats)
+- [`gs-leaderboard`](/learn/godot/addons/gs-leaderboard)
+</Related>

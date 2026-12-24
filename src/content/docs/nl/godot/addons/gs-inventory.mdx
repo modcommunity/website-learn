@@ -1,0 +1,87 @@
+---
+title: "gs-inventory"
+description: "Een volledige inventaris als document dat een server valideert: raster- en slotcontainers, stapels, gewicht, uitrusting en geneste containers. Elke wijziging is een op, dus het draadformaat, de undo-stack en het weigeren van één zet volgen uit één ding."
+navTitle: "gs-inventory"
+order: 270
+badge: new
+keywords:
+  - "inventory"
+  - "bag"
+  - "grid"
+  - "stacks"
+  - "weight"
+  - "equipment"
+  - "containers"
+  - "drag and drop"
+source:
+  - dev02:godot/gs-inventory/README.md
+---
+
+`gs-inventory` is wat er nu in de tas van een speler zit: raster- en slotcontainers, stapels, gewicht, uitrustingsslots en geneste containers, alleen gewijzigd door operaties die een server afzonderlijk kan weigeren.
+
+Vereist `gs-core`. [gs-loadout](/learn/godot/addons/gs-loadout) en [gs-ui](/learn/godot/addons/gs-ui) zijn optioneel en geen van beide wordt genoemd.
+
+## Elke wijziging is een op
+
+```gdscript
+inv.apply(GSInvOp.move(&"backpack", uid, &"belt", Vector2i(0, 0)))
+```
+
+Daaruit volgen vier dingen:
+
+- **De netwerkvorm.** Een client stuurt een op; een server zegt ja of nee. *Toestand* sturen dwingt de server twee documenten te diffen om te raden wat de speler beweert gedaan te hebben, en ‘dit geweer is verplaatst’ en ‘dit geweer is vernietigd en er verscheen een identiek’ geven dezelfde diff.
+- **Undo.** Een op benoemt wat hij deed, niet hoe het resultaat eruitzag.
+- **Gedeeltelijke weigering.** Eén zet van tien kan geweigerd worden zonder dat de andere negen terugspringen.
+- **Voorspelling.** Een client past lokaal toe, stuurt en draait terug bij een nee.
+
+Een voorspellende manager (`authoritative = false`) bewaart wat hij heeft toegepast zonder antwoord, en drie aanroepen stemmen hem af met de server:
+
+```gdscript
+inv.confirm(op_dict)                 # the server said yes
+var lost := inv.rollback(op_dict)    # the server said no: undo that op, and only that op
+inv.apply_authoritative(server_op)   # a change the server made: a purchase, a reward
+```
+
+Een rollback spoelt terug tot vóór de geweigerde op en past alles wat daarna voorspeld is opnieuw toe, zodat een weigering geen latere zet meesleept die de server gaat accepteren; wat niet meer past wordt teruggegeven en via `dropped` gemeld. De eigen op van de server komt **onder** de voorspellingen, want wat nog onderweg is heeft de server niet verwerkt. Een zet behoudt zijn uid, dus een client kan zijn tweede op koppelen aan de uid die de eerste voorspelde. `validate` vraagt alles wat `apply` zal ontdekken, ruimte inbegrepen: een ADD in een volle container is `CODE_QUOTA` voordat een winkel ervoor rekent, en `unlimited_actors` stelt de actor waarmee een server geeft vrij van `ops_per_second`.
+
+<Callout type="warning" title="De bezettingskaart wordt afgeleid, nooit opgeslagen">
+Een raster met een cellenkaart en een itemlijst kan ze laten tegenspreken. `cells_of()` en `occupied_cells()` worden bij elke aanroep uit de entries berekend.
+</Callout>
+
+## Twee problemen die lastiger zijn dan ze lijken
+
+**Iets één cel naar links schuiven.** Een item dat binnen zijn container beweegt botst met zichzelf, en de voor de hand liggende omweg (verwijderen, dan plaatsen) verliest het item als het plaatsen faalt. `fits(..., ignore_uid)` stelt de bedoelde vraag.
+
+**Nesten.** Een tas in zichzelf is een oneindige lus in elke doorloop (gewicht, opslaan, tekenen, zoeken), dus het symptoom is een hang in plaats van een fout getal. `can_nest()` loopt vóór de zet **omhoog** vanaf de bestemming, omdat een bestaande cyclus door niets gevonden wordt dat de structuur moet doorlopen om hem te zoeken.
+
+## Gedrag om te kennen
+
+| De klacht | Wat de addon doet |
+| --- | --- |
+| ‘Hij maakte een tweede stapel van vijf naast mijn stapel van vijf’ | Oprapen vult eerst bestaande stapels aan. |
+| ‘Ik sleepte twintig op een stapel met ruimte voor vijf en er gebeurde niets’ | Een gedeeltelijke samenvoeging verplaatst vijf en laat vijftien. |
+| ‘Mijn geweer past niet terwijl er duidelijk ruimte is’ | Rotatie wordt bij elke cel geprobeerd, niet na een hele mislukte ronde. |
+| ‘De sorteervolgorde verandert elke keer dat ik open’ | `sort_custom` is in Godot niet stabiel, dus elke vergelijking breekt gelijkspel op de id. |
+
+## Het paneel stelt dezelfde vraag als de server
+
+`GSInvPanel` is een in code gebouwd raster zonder art of `Theme`, dat Godots eigen drag-and-drop gebruikt in plaats van die van gs-ui, en dus in beide soorten projecten werkt.
+
+`_can_drop_data` roept `manager.validate(op)` aan. Een paneel met een eigen idee van wat past zal het ooit oneens zijn met de server, en de speler ziet dan een zet op het scherm geaccepteerd en een rondreis later teruggedraaid.
+
+Filteren en sorteren zijn van de client: de server bezit wat in de inventaris zit, en een filter naar de server kost een rondreis per toetsaanslag.
+
+## Het ontmoet gs-loadout in één bestand
+
+`GSInvLoadoutLink`, via duck typing. De verdeling is echt:
+
+- **gs-loadout**: wat je bezit en hebt meegebracht. Permanent, begrensd, vóór een match gevalideerd tegen rechten.
+- **gs-inventory**: wat er nu in je tas zit. Het verandert om de paar seconden, heeft een vorm, en een server moet een zet kunnen weigeren.
+
+Geen van beide richtingen is automatisch: of de inventaris van een ronde bewaard moet worden is een ontwerpkeuze, niets wat een addon mag aannemen.
+
+<Related>
+- [gs-loadout](/learn/godot/addons/gs-loadout) · [gs-weapon](/learn/godot/addons/gs-weapon)
+- [gs-economy](/learn/godot/addons/gs-economy): de vraag per ronde
+- [gs-ui](/learn/godot/addons/gs-ui): optioneel en nooit genoemd
+</Related>

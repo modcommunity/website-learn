@@ -1,0 +1,347 @@
+---
+title: gs-server
+description: "Een via de console bestuurde dedicated server voor Godot — consolevariabelen en -commando's, RCON, beheerdersrechten met immuniteit, bans, stemmingen, tijdens het draaien te laden modules, een hook die de query-asset invult en het wisselen van game terwijl spelers verbonden zijn."
+navTitle: gs-server
+badge: updated
+order: 150
+keywords:
+  - "dedicated server"
+  - "srcds"
+  - "console"
+  - "cvar"
+  - "rcon"
+  - "A2S"
+  - "server query"
+  - "admin"
+  - "permissions"
+  - "immunity"
+  - "module"
+  - "plugin"
+  - "changelevel"
+  - "server.cfg"
+source:
+  - dev02:godot/gs-server/README.md
+  - dev02:godot/gs-server/CLAUDE.md
+  - dev02:godot/gs-server/docs/console.md
+  - dev02:godot/gs-server/docs/game-switching.md
+  - dev02:godot/gs-server/docs/game-facing.md
+  - dev02:godot/gs-server/docs/signon.md
+---
+
+**Wat het is.** Het framework voor dedicated servers: een headless Godot-proces waarmee spelers verbinden, met alles wat degene die het draait ervan verwacht. Dat wil zeggen een console (commando's en instellingen die cvars heten), RCON (beheer op afstand), rechten, moderatie, stemmingen, modules die functies toevoegen en wisselen tussen games terwijl hij draait.
+
+**Wanneer je het gebruikt.** Je game is multiplayer en heeft een server nodig die mensen kunnen hosten. Om er een te *draaien* zonder code te schrijven, gebruik je [`gsserve`](/learn/godot/tooling) of de servertool van TMC ([Een server hosten](/learn/godot/hosting)); deze pagina is bedoeld om de server van een game bovenop het framework te bouwen. De serverkant die elke game herhaalt, is al verpakt in [gs-game](/learn/godot/addons/gs-game).
+
+Vereist `gs-core`. [`gs-auth`](/learn/godot/addons/gs-auth),
+[`gs-cloud`](/learn/godot/addons/gs-cloud),
+[`gs-moderation`](/learn/godot/addons/gs-moderation),
+[`gs-server-query`](/learn/godot/addons/gs-server-query) en
+[`gs-server-security`](/learn/godot/addons/gs-server-security) zijn optioneel,
+worden tijdens het draaien ontdekt en door niets geïmporteerd.
+
+```gdscript
+var server := GSServer.new()
+server.config = GSServerConfig.new()
+server.config.hostname = "My Server"
+server.config.port = 27015
+server.config.rcon_password = "something-long"
+add_child(server)
+```
+
+```bash
+godot --headless --path . res://server.tscn -- \
+    --sv-port 27015 --sv-hostname "My Server" +sv_maxplayers 24 +changelevel dm_arena
+```
+
+`--sv-*` stelt de configuratie in; `+command` voert een consolecommando uit; de
+omgevingsvariabelen `GS_SERVER_*` werken ook, wat een systemd-unit of een
+container wil. Of sla dat allemaal over en gebruik [`gsserve`](/learn/godot/tooling).
+
+## Wat het je geeft
+
+**Een echte console.** `GSConVar`s met de flagsemantiek die beheerders kennen —
+`FLAG_CHEAT` afgeschermd achter `sv_cheats`, `FLAG_PROTECTED` nergens afgedrukt,
+ook niet in het log, `FLAG_STARTUP_ONLY` vergrendeld zodra er geluisterd wordt,
+`FLAG_ARCHIVE` bewaard door `writeconfig`. Uitvoeren van configs met zoekpaden,
+een commandobuffer die `wait` ondersteunt, aliassen, tab-aanvulling en "bedoelde
+je" bij typefouten.
+
+**RCON waarmee bestaande tools werken.** Het klassieke RCON-protocol, zodat
+beheerders hun clients en panelen houden. Wachtwoordvergelijking in constante
+tijd, vergrendeling per adres, een optionele toelatingslijst en een
+WebSocket-variant zodat een beheerpaneel in de browser erbij kan.
+
+**Een hook voor serverqueries.** Ze beantwoorden is nu het werk van
+[`gs-server-query`](/learn/godot/addons/gs-server-query) — het volledige A2S voor
+de twintig jaar aan trackers, chatbots en uptimemonitors die niets anders
+spreken, en daarnaast het GS-queryprotocol. Deze server heeft één hook,
+`attach_query_host`, en **noemt niets uit die addon**: installeer hem en voeg een
+`GSQueryHost` toe, of laat hem weg en de server antwoordt simpelweg niets op de
+querypoort.
+
+**Rechten die bij echte community's passen.** Tekstflags in plaats van vaste
+rollen, omdat niemand het eens is over wat een "moderator" is. Numerieke
+immuniteit zodat beheerders elkaar niet eindeloos kunnen kicken. Beheerders uit
+een JSON-bestand, uit de sitegroepen van gs-auth of uit je eigen bron — allemaal
+samengevoegd. `slay` en `teleport` zijn standaardflags naast `cheats`, omdat de
+live-tools van [gs-moderation](/learn/godot/addons/gs-moderation) ze in elke game
+gebruiken, en een flag die elke game deelt moet een groepsbestand kunnen noemen
+zonder bij het opstarten een waarschuwing "unknown flag" te geven.
+
+**Moderatie met een papieren spoor.** Bans per account en per adres, met
+looptijden (`30m`, `2h`, `7d`), mutes en gags, en een alleen-toevoegen
+JSONL-auditlog dat per regel wordt weggeschreven, zodat een crash de actie
+waarnaar iemand vraagt niet kan verliezen.
+
+**Moderatie vanuit de game.** `/ban`, `/kick`, `/banip`, `/unban`, `/mute`,
+`/gag`, `/banlist` en `/whois` draaien allemaal vanuit de chat met de eigen
+rechten van de spreker — dezelfde commando's, dezelfde flags, hetzelfde
+auditspoor — want een moderator die met alt-tab naar een terminal moet, modereert
+minder. Noem een speler zoals je hem hebt: `#12`, zijn naam, een deel van zijn
+naam, zijn gebruikersnaam, zijn account-id, `ip:203.0.113.9` voor iedereen op een
+adres, of `@me`.
+
+**Een console in de eigen terminal van de server.** `GSStdinConsole` leest
+commando's die worden getypt waar de server is gestart — maar alleen als stdin een
+terminal of een bestand is. Een pipe wordt alleen gelezen als
+`stdin_console_pipes` is ingesteld (`--sv-stdin-console-pipes`,
+`GS_SERVER_STDIN_CONSOLE_PIPES`; standaard uit).
+
+<Callout type="warning" title="Een pipe die niemand sluit laat de server hangen bij het afsluiten">
+Een leesactie die op stdin blokkeert, kan niet worden geannuleerd, en bij een
+pipe waarvan de schrijver nooit sluit, hangt Godot binnen zijn eigen afsluiting.
+Elke testsuite die een server onder de pipe van een CI-runner startte, hing zo
+totdat de console een pipe van een terminal leerde onderscheiden — zet dus
+`stdin_console_pipes` alleen aan als er echt iets naar de pipe schrijft en hem zal
+sluiten.
+</Callout>
+
+**Een limiet op hoeveel clients één adres mag bezetten.**
+`sv_max_connections_per_ip`, standaard uit. Noch een ban, noch een begrenzer op
+verbindingssnelheid dekt dit: verbindingen die langzaam binnenkomen, van niemand
+die gebanned is, laten één machine toch elke plek op een kleine server innemen.
+Loopback wordt nooit begrensd, dus je kunt jezelf niet van je eigen server
+buitensluiten.
+
+**Games die wisselen terwijl spelers verbonden zijn.** Aankondigen, wachten tot
+iedereen de nieuwe content heeft gedownload, wisselen, opnieuw spawnen. Een
+mislukte wissel herstelt de vorige game in plaats van de server leeg te laten.
+
+Het id van een game mag de eigenaar noemen — `gamemann/game-fatal-contact` —, zodat een fork en het origineel, of games van twee mensen met dezelfde naam, naast elkaar bestaan; een kale naam werkt nog steeds overal waar hij ondubbelzinnig is. Een game kan ook andere packs opsommen waarvan hij afhankelijk is (een gedeelde assetset), en de server haalt ze vóór de wissel op en stuurt elke client de hele set in dezelfde sync. `server_dependencies` worden alleen op de server gemount en nooit naar een client gestuurd (botdata, regelsets), en `maps` zijn de geleverde maps van de game als vastgepinde `<owner>/<map>@<version>`-sleutels, opgehaald wanneer de server naar er een wisselt in plaats van bij het laden. `GSGameManager.current_server_dependencies()` en `current_maps()` lezen ze terug; [`gs-map`](/learn/godot/addons/gs-map) maakt van de tweede een catalogus.
+
+**De game zegt op welke map hij zit.** Een game roept `GSGameManager.set_current_map("surf_mesa")` aan telkens wanneer zijn map verandert, en `reported_map()` is wat A2S, het GS-queryprotocol en het backbone-rapport als map vermelden: de eigen map van de game als die er een heeft genoemd, anders de weergavenaam van de game in plaats van zijn content-id. Hij wordt gewist wanneer de game wordt ontladen, en er een melden leegt de querycache zodat een serverlijst niet de vorige map blijft tonen. Een game die op [`gs-game`](/learn/godot/addons/gs-game) is gebouwd, doet dit met `report_map`.
+
+**Cross-play, met een opt-out voor de eigenaar.** Elke client spreekt hetzelfde WebSocket-protocol, dus browser-, desktop- en mobiele spelers delen standaard een server. `sv_allow_web`, `sv_allow_desktop` en `sv_allow_mobile` sluiten een platform: de client wordt geweigerd vóór het wachtwoord en de authenticatie, met een zin die zegt waarvandaan je dan wel kunt deelnemen. De drie worden in de A2S-regels gerepliceerd, waardoor de site weet dat een gesloten speelmodus verborgen moet worden.
+
+## De signon-toestandsmachine
+
+```
+CONNECTING → AUTHENTICATING → PROFILE → DOWNLOADING → LOADING → SPAWNED
+```
+
+Elke fase heeft bewust een eigen time-out: een speler die vastzit bij het
+downloaden heeft een *ander* probleem dan een die vastzit bij authenticatie, en
+een beheerder moet zonder gokken kunnen zien welk.
+
+`PROFILE` is een fase waarin een module een sessie kan vasthouden, en van waaruit ze kan weigeren, voordat er iets spawnt: een profielopslag of een avatar die de speler eerst moet hebben. Een module roept `GSServer.hold_profile(session, holder)` aan, daarna `release_profile(session, holder)` wanneer het klaar is of `refuse_profile(session, reason)` om de speler met een reden af te wijzen; `GSServerConfig.profile_timeout_sec` verwijdert een sessie die een vasthouder nooit heeft vrijgegeven. Op de lijn wordt niets toegevoegd: een client wacht dit af binnen zijn eigen authenticatiefase, dus elke uitgeleverde client kan nog steeds deelnemen.
+
+## Wat een client kan opvragen
+
+- **Gerepliceerde cvars.** Een cvar die als gerepliceerd is geregistreerd, bereikt elke client (`GSEnvelope.CVARS`). `GSClientLink.replicated_cvar(name, fallback)` leest er een, `replicated_cvars` is de hele tabel en `replicated_cvar_changed` gaat af bij een wijziging. Op de lijn is het optioneel: een oudere client krijgt niets en houdt zijn standaardwaarden.
+- **Eén scorebord.** `GSClientLink.request_scoreboard()` vraagt om één bord zonder je erop te abonneren. Rijen bevatten `key` (`GSServer.player_key()`, een per server gezouten digest van het account, zodat een client een blokkeerlijst kan bijhouden zonder accounts te leren kennen) en `peer`.
+- **Deelnemen aan een publieke host en poort.** Een native WebSocket-deelname aan een kale publieke `host:port` probeert eerst `wss://`, omdat de gamepoort van een vermelde server een TLS-poort is; `GSClientLink.tls_connect_timeout_sec` begrenst die poging voordat er wordt teruggevallen.
+- **Een WebSocket-speler en een ENet-speler in één match** is het voorbeeld `mixed_transports`.
+
+Het API-niveau van de addon is 10 (`LEVEL` in `gs_server_api.gd`).
+
+## De lijn: zes RPC's en al het andere een soort
+
+`GSServer` en `GSClientLink` declareren precies zes `@rpc`-methoden — één per
+lane in elke richting (betrouwbare besturing, onbetrouwbare besturing,
+betrouwbaar event) — en niets anders in de addon declareert er een. Elk draagt een
+benoemde **soort** (kind) en een Dictionary. De handshake, contentsync, het laden,
+heartbeats, zichtbaarheid, meldingen en chat zijn allemaal soorten:
+`signon.challenge`, `content.sync`, `heartbeat`, `notice`, `chat.line` enzovoort.
+
+**Waarom bevroren.** Godot berekent een checksum over de RPC-methode*namen* van een node en weigert elke RPC tussen twee nodes die het oneens zijn — en zegt dat als "The rpc node checksum failed", waarna de client in `AUTHENTICATING` blijft zitten tot de time-out. Niemand leest dat als "versieverschil". Daarom sloot elke functie die als nieuw RPC-paar binnenkwam elke uitgeleverde client buiten bij elke server die daarna werd gebouwd. Met een bevroren oppervlak kan een server voorlopen op zijn clients: het doel is dat niet-bijpassende versies van de GameSpice-addons samen spelen zolang de API overeenkomt.
+
+**Elke kant adverteert wat hij kent, en de server beslist.** De challenge bevat de
+soorten van de server en welke daarvan vereist zijn; de inloggegevens antwoorden
+met die van de client. Een soort die de andere kant niet kent, wordt simpelweg niet
+verzonden; een die zonder handler aankomt, wordt met een DEBUG-regel weggegooid.
+Alleen de kernsoorten die een deelname nodig heeft zijn vereist — meldingen, chat,
+ping, zichtbaarheid en voortgang zijn allemaal optioneel, dus een oudere kant
+verliest de functie en houdt de game. Ontbreekt een vereiste soort aan één kant,
+dan wordt de deelname bij de inloggegevens geweigerd, voordat het wachtwoord wordt
+bekeken, **met een zin**: *"This server needs a newer game client."* of
+*"This server is older than this game client and cannot host it."* — als
+`CODE_VERSION`, zodat een shell het van een kick kan onderscheiden.
+
+Een functie toevoegen is `server.envelope.register(&"mything", handler, required)`
+plus `server.send_kind(peer, &"mything", {...}, lane)`, en hetzelfde op
+`link.envelope`. Payloads veranderen alleen door een veld toe te voegen, en
+handlers lezen via `GSEnvelope.number` / `text` / `flag`, die een standaardwaarde
+geven aan wat een oudere kant niet heeft gestuurd. Een wijziging die geen
+toevoeging kan zijn, is een nieuwe soort.
+
+**`signon_revision` maakt de bevriezing controleerbaar.** `GSSignon.revision`
+hasht de gesorteerde `@rpc`-namen — dezelfde declaratie die de engine
+checksumt — en de zelftest `signon_revision` faalt op de commit die een zevende
+RPC toevoegt, noemt die en zegt "voeg een soort toe", in plaats van pas bij de
+deployment.
+
+<Callout type="warning" title="Shells die vóór de bevriezing zijn geëxporteerd moeten één keer opnieuw worden gebouwd">
+Dit was de laatste gecoördineerde protocolbreuk (`GSSignon.PROTOCOL` is 2). Een
+eerder geëxporteerde web- of native shell krijgt soorten op RPC's die hij nooit
+heeft gedeclareerd en eindigt op zijn eigen signon-watchdog. Exporteer elke shell
+één keer opnieuw samen met de servers; daarna zou een nieuwe gs-server-functie dat
+niet meer nodig moeten hebben.
+</Callout>
+
+Een verwante fix: een verbrekingsreden die van buiten een RPC-handler werd verzonden — de kick van een module, de netcode van een game die een client weigert — ging vroeger verloren, omdat de client de data en het sluiten in één poll las. Het sluiten wacht nu een kwart seconde na een flush, en `kick` draagt de `GSError` waarvoor hij is, zodat een client die om een mismatch wordt verwijderd `CODE_VERSION` leest en niet de kick van een moderator.
+
+## De HUD iets vertellen dat geen chat is: `GSNotice`
+
+`GSServer.broadcast_notice(notice)` en `send_notice(session, notice)` zetten een
+regel, een aftelling en een geluid op de HUD van een spelende client;
+`GSClientLink.notice_received` is waar de client het hoort. Een `GSNotice` is een
+cue-id (meestal een id uit [gs-audio](/learn/godot/addons/gs-audio)), een
+optionele tekstregel, een optionele aftelling die de client zelf uitvoert en een
+optioneel **topic** dat de HUD-regel benoemt die het vervangt — zodat "10… 9… 8…"
+één veranderende regel is, niet tien, en een melding met alleen een topic die
+regel weghaalt.
+
+**Waarom het bestaat.** Iets dat de *server* uitvoert — een stemming voor de volgende game, een waarschuwing voor een herstart — overleeft de game waarboven het wordt getoond en noemt geen van zijn klassen, dus de eigen lijn van een game kan het niet dragen. Tot `GSNotice` bereikten zulke dingen spelers alleen als chatgeschiedenis. Het is bewust algemeen: een cue, seconden, tekst en een topic dekken dat allemaal, terwijl een bericht in de vorm van een stemming slechts het eerste van meerdere zou zijn.
+
+**De tekst wordt volgens de regels van de chat gesaneerd.** Dezelfde client
+tekent beide, dus een melding weigert alles wat
+[gs-chat](/learn/godot/addons/gs-chat) weigert — stuurtekens, tekens met
+nulbreedte en bidi-overridetekens — en `to_wire` begrenst elk veld opnieuw, omdat
+de velden publiek zijn en een host die tekst rechtstreeks toewees die anders rauw
+zou versturen. BBCode wordt op de lijn bewust *niet* ge-escapet: de shell tekent
+een melding in een gewoon `Label`. `GSNotice.bbcode_text()` is de escape in één
+keer voor een client die het als rich text tekent.
+
+Meldingen bereiken alleen spelende sessies, op de event-lane — nooit in de rij
+achter een contentsync. Een aftelling van nul is nog steeds een aftelling; "geen
+aftelling" is -1.
+
+## Waar een game inplugt
+
+<Params>
+  <Param name="Subklasse van GSModule">
+    Het pluginoppervlak. `_module_name`, `_module_version`,
+    `_module_description`, `_module_author`, `_module_load`, `_module_unload`,
+    `_module_game_changed`. Registreer via de helpers —
+    `add_command`, `add_cvar`, `hook_pre`, `hook_post`, `add_query_provider` — en
+    `module_unload` draait alles netjes terug. Overschrijf `_module_unload` alleen
+    voor wat de helpers niet dekten: timers, bestanden, sockets.
+
+    Een module die niet kan werken, moet in `_module_load` falen in plaats van
+    kapot te laden. Een module die niet eens compileert — bijvoorbeeld een die een
+    klasse uitbreidt die niemand heeft geregistreerd — komt uit `load_module`
+    terug als **mislukt resultaat**, niet als scriptfout: `load()` geeft een
+    script terug wat het parsen ook zei, en een aanroeper die erop wachtte las
+    vroeger `.ok` van null en brak ook af, zodat een health check "ok" afdrukte
+    over een module die nooit is geladen.
+  </Param>
+  <Param name="GSEventBus.hook_pre / hook_post">
+    Reageer op alles of spreek er een **veto** over uit. `player_chat`,
+    `player_command` en `game_changing` zijn annuleerbaar; een hook die annuleert
+    stopt de overige pre-hooks. `declare(name, description)` registreert je eigen
+    event zodat het in `event_list` verschijnt.
+  </Param>
+  <Param name="Subklasse van GSQueryProvider">
+    `_provider_name()` en `_contribute(snapshot)` — hoe een game zijn eigen status
+    in een serverquery publiceert. De klasse hoort bij
+    [`gs-server-query`](/learn/godot/addons/gs-server-query);
+    `GSModule.add_query_provider` is de modulevorm en gebruikt duck typing, dus
+    een module die er een registreert op een server zonder queryhost doet niets in
+    plaats van een fout te geven.
+  </Param>
+  <Param name="Subklasse van GSBanStore">
+    `_store_name`, `_load`, `_put`, `_remove`, `_refresh`, `_writable`. Wijs hem
+    naar een gedeelde database of een HTTP-service en een groep servers deelt één
+    banlijst. Een `FileStore` wordt meegeleverd.
+
+    **Een mislukte `_load` mag niet als "geen bans" worden behandeld.**
+    `GSBanManager` houdt wat hij al had en logt luid, omdat stilzwijgend starten
+    met een lege lijst iedereen weer toelaat die ooit is verwijderd.
+  </Param>
+  <Param name="gs_ban_source" type="registry">
+    Alles met `check_admission(uid, address) -> GSResult`, bij elke deelname
+    bevraagd. `GSModerationManager` publiceert zichzelf eronder.
+  </Param>
+  <Param name="GSConsole.command / GSConVar">
+    Een commando of variabele zonder een hele module. `GSConVar.validator` is een
+    `Callable`; `GSConCommand.completer` stuurt de tab-aanvulling aan.
+  </Param>
+  <Param name="Adminbronnen">
+    Alles met `lookup()` en `source_name()`.
+    [`GSAuthAdminSource`](/learn/godot/addons/gs-auth) is de meegeleverde; alle
+    geregistreerde bronnen worden samengevoegd.
+  </Param>
+  <Param name="GSGameDescriptor">
+    Wat een game is: een id, een scene, een clientscene, content-id's en een
+    `cvars`-blok dat wordt toegepast wanneer de game laadt.
+  </Param>
+  <Param name="Signalen">
+    `client_state_changed`, `client_spawned`, `client_disconnected`,
+    `permissions_resolved`, `message_sent`, `message_blocked`, `event_fired`,
+    `module_loaded`, `module_unloaded`, `game_changing`, `game_loaded`,
+    `game_load_failed`, `cvar_changed`, `command_executed`, `command_refused`,
+    `ban_added`, `ban_removed`, `action_recorded`, `vote_started`, `vote_ended`.
+    De querysignalen zitten op de queryhost, in
+    [`gs-server-query`](/learn/godot/addons/gs-server-query).
+  </Param>
+</Params>
+
+## Een client verbinden
+
+```gdscript
+var link := GSClientLink.new()
+add_child(link)
+link.player_name = "Ada"
+link.phase_changed.connect(func(_p, text): status.text = text)
+link.spawned.connect(func(): ui.show_game())
+
+await link.connect_to_server("wss://play.example.com/game")
+```
+
+De client downloadt de content die de huidige game nodig heeft (via `gs-cloud`),
+laadt de scene die de server noemt en meldt dat hij klaar is.
+
+<Callout type="warning" title="`client_spawn` bevat `userid`, niet `peer_id`">
+Een module die een sessie op `peer_id` opzoekt, krijgt elke keer null en voegt
+niemand toe, stilzwijgend, omdat een null-sessie een legitieme vondst is. Twee
+verschillende games hebben dit uitgeleverd en geen van beide gaf een fout — in de
+ene kon nooit iemand deelnemen aan een dedicated server, zolang de module bestond.
+</Callout>
+
+<Callout type="warning" title="Niets mag naar een peer worden gestuurd voordat die zegt te kunnen ontvangen">
+De signon is klaar en *daarna* bouwt de client zijn scene. Alles wat ertussen wordt
+verzonden, komt op een node die niet bestaat en gaat verloren, één "Node not found"
+per aanroep.
+</Callout>
+
+## Optioneel, tijdens het draaien ontdekt
+
+| | |
+| --- | --- |
+| [gs-auth](/learn/godot/addons/gs-auth) | Echte spelersidentiteit, zodat bans iets betekenen en sitegroepen rechten kunnen geven. Zonder is iedereen een `GSGuestIdentity`. |
+| [gs-cloud](/learn/godot/addons/gs-cloud) | Downloadbare gamecontent: de server stuurt elke client het pack van de game waarnaar hij wisselt, plus de packs waarvan die game afhangt, in één `content.sync`. Zonder zitten je games in de build. De servertool van TMC gebruikt het voor elke game. |
+| [gs-moderation](/learn/godot/addons/gs-moderation) | Bans, mutes en gags als duurzame records in een opslag die je servers delen. Geregistreerd als `gs_ban_source` worden zijn bans bij het verbinden afgedwongen. |
+| [gs-server-query](/learn/godot/addons/gs-server-query) | Beantwoordt A2S en DQP via de hook `attach_query_host`. Zonder is de server niet te vermelden — niets kan hem iets vragen. |
+| [gs-server-security](/learn/godot/addons/gs-server-security) | Regels over chat, verbindingen, authenticatie en RCON die vanzelf opschalen, anti-cheatdetectoren en externe banfeeds die aan `gs_ban_source` zijn geketend. Wordt in dry run uitgeleverd. |
+
+Kies één banlijst. `GSBanManager` en `GSModerationManager` werken allebei
+zelfstandig, en een deployment hoort er één te draaien in plaats van beide.
+
+<Related>
+- [`gs-server-query`](/learn/godot/addons/gs-server-query) — wat een query beantwoordt
+- [`gs-server-security`](/learn/godot/addons/gs-server-security) — wat de poorten bewaakt
+- [`gs-serve` en de servertool van TMC](/learn/godot/tooling)
+- [`gs-vote`](/learn/godot/addons/gs-vote) — spelers laten kiezen wat er hierna speelt
+- [`gs-moderation`](/learn/godot/addons/gs-moderation)
+- [Serverlijsten op de site](/learn/servers)
+</Related>

@@ -1,0 +1,87 @@
+---
+title: "gs-inventory"
+description: "Ein vollständiges Inventar als Dokument, das ein Server validiert: Raster- und Slot-Container, Stapel, Gewicht, Ausrüstung und verschachtelte Container. Jede Änderung ist eine Op, sodass Übertragungsformat, Undo-Stack und das Ablehnen eines einzelnen Zuges aus einer Sache folgen."
+navTitle: "gs-inventory"
+order: 270
+badge: new
+keywords:
+  - "inventory"
+  - "bag"
+  - "grid"
+  - "stacks"
+  - "weight"
+  - "equipment"
+  - "containers"
+  - "drag and drop"
+source:
+  - dev02:godot/gs-inventory/README.md
+---
+
+`gs-inventory` ist das, was gerade in der Tasche eines Spielers ist: Raster- und Slot-Container, Stapel, Gewicht, Ausrüstungsslots und verschachtelte Container, geändert nur durch Operationen, die ein Server einzeln ablehnen kann.
+
+Benötigt `gs-core`. [gs-loadout](/learn/godot/addons/gs-loadout) und [gs-ui](/learn/godot/addons/gs-ui) sind optional und werden nicht namentlich benannt.
+
+## Jede Änderung ist eine Op
+
+```gdscript
+inv.apply(GSInvOp.move(&"backpack", uid, &"belt", Vector2i(0, 0)))
+```
+
+Daraus folgt viererlei:
+
+- **Die Netzwerkform.** Ein Client sendet eine Op; der Server antwortet ja oder nein. *Zustand* zu senden zwingt den Server, zwei Dokumente zu diffen, um herauszufinden, was der Spieler getan haben will, und „dieses Gewehr wurde bewegt“ und „dieses Gewehr wurde zerstört und ein identisches erschien“ ergeben denselben Diff.
+- **Undo.** Eine Op benennt, was sie getan hat, nicht wie das Ergebnis aussah.
+- **Teilweise Ablehnung.** Ein Zug von zehn kann abgelehnt werden, ohne dass die anderen neun zurückspringen.
+- **Vorhersage.** Ein Client wendet lokal an, sendet und rollt bei einem Nein zurück.
+
+Ein vorhersagender Manager (`authoritative = false`) behält, was er angewendet und noch nicht bestätigt bekommen hat; drei Aufrufe gleichen ihn mit dem Server ab:
+
+```gdscript
+inv.confirm(op_dict)                 # the server said yes
+var lost := inv.rollback(op_dict)    # the server said no: undo that op, and only that op
+inv.apply_authoritative(server_op)   # a change the server made: a purchase, a reward
+```
+
+Ein Rollback spult vor die abgelehnte Op zurück und wendet alles danach Vorhergesagte erneut an, sodass eine Ablehnung keinen späteren Zug mitreißt, den der Server gleich annimmt; was nicht mehr passt, wird zurückgegeben und über `dropped` gemeldet. Die eigene Op des Servers landet **unter** den Vorhersagen, denn alles noch Unterwegs-Befindliche hat der Server noch nicht verarbeitet. Ein Zug behält seine uid, sodass ein Client seine zweite Op an die uid ketten kann, die die erste vorhergesagt hat. `validate` fragt alles, was `apply` herausfindet, Platz inbegriffen: ein ADD in einen vollen Container ist `CODE_QUOTA`, bevor ein Shop dafür abrechnet, und `unlimited_actors` nimmt den Akteur, unter dem ein Server gibt, von `ops_per_second` aus.
+
+<Callout type="warning" title="Die Belegungskarte wird abgeleitet, nie gespeichert">
+Ein Raster mit Zellkarte und Item-Liste kann beide auseinanderlaufen lassen. `cells_of()` und `occupied_cells()` werden bei jedem Aufruf aus den Einträgen berechnet.
+</Callout>
+
+## Zwei Probleme, die schwerer sind, als sie aussehen
+
+**Etwas um eine Zelle nach links schieben.** Ein innerhalb seines Containers bewegtes Item kollidiert mit sich selbst, und der naheliegende Ausweg (entfernen, dann platzieren) verliert das Item, wenn das Platzieren scheitert. `fits(..., ignore_uid)` stellt die gemeinte Frage.
+
+**Verschachtelung.** Eine Tasche in sich selbst ist in jeder Traversierung (Gewicht, Speichern, Zeichnen, Suche) eine Endlosschleife, das Symptom ist also ein Hänger statt einer falschen Zahl. `can_nest()` läuft vor dem Zug vom Ziel aus **aufwärts**, weil ein schon bestehender Zyklus von nichts gefunden werden kann, das die Struktur dafür durchlaufen muss.
+
+## Wissenswertes Verhalten
+
+| Die Beschwerde | Was das Addon tut |
+| --- | --- |
+| „Er hat einen zweiten Fünferstapel neben meinen Fünferstapel gelegt“ | Ein Aufheben füllt zuerst vorhandene Stapel auf. |
+| „Ich habe zwanzig auf einen Stapel mit Platz für fünf gezogen und nichts passierte“ | Ein Teil-Merge verschiebt fünf und lässt fünfzehn. |
+| „Mein Gewehr passt nicht, obwohl klar Platz ist“ | Die Rotation wird an jeder Zelle probiert, nicht erst nach einem komplett gescheiterten Durchlauf. |
+| „Die Sortierreihenfolge ändert sich bei jedem Öffnen“ | `sort_custom` ist in Godot nicht stabil, also bricht jeder Vergleich Gleichstände über die id. |
+
+## Das Panel stellt dieselbe Frage wie der Server
+
+`GSInvPanel` ist ein per Code gebautes Raster ohne Art und ohne `Theme`, das Godots eigenes Drag-and-drop statt das von gs-ui nutzt und so in Projekten mit beidem funktioniert.
+
+`_can_drop_data` ruft `manager.validate(op)` auf. Ein Panel mit eigener Vorstellung davon, was passt, wird dem Server irgendwann widersprechen, und der Spieler sieht dann einen Zug auf dem Screen angenommen und eine Runde später rückgängig gemacht.
+
+Filtern und Sortieren sind Sache des Clients: Dem Server gehört, was im Inventar ist, und ein zum Server geschickter Filter kostet pro Tastendruck einen Roundtrip.
+
+## Es trifft gs-loadout in einer Datei
+
+`GSInvLoadoutLink`, per Duck-Typing. Die Trennung ist echt:
+
+- **gs-loadout**: was du besitzt und mitgebracht hast. Dauerhaft, begrenzt, vor einem Match gegen Berechtigungen validiert.
+- **gs-inventory**: was gerade in deiner Tasche ist. Es ändert sich alle paar Sekunden, hat eine Form, und ein Server muss einen Zug ablehnen können.
+
+Keine Richtung ist automatisch: Ob das Inventar einer Runde behalten werden soll, ist eine Designentscheidung, nichts, was ein Addon annehmen sollte.
+
+<Related>
+- [gs-loadout](/learn/godot/addons/gs-loadout) · [gs-weapon](/learn/godot/addons/gs-weapon)
+- [gs-economy](/learn/godot/addons/gs-economy): die Frage pro Runde
+- [gs-ui](/learn/godot/addons/gs-ui): optional und nie benannt
+</Related>

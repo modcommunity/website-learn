@@ -1,0 +1,166 @@
+---
+title: "項目"
+description: "コンテンツ項目の作成、読み取り、更新、削除。エンドポイント、各タイプが受け付けるフィールド、フィルター、一括処理の挙動を説明します。"
+order: 20
+source:
+  - docs/api/public-content-api.md
+---
+
+## エンドポイント
+
+```
+GET    /api/content/{type}          list          ?page=1&limit=1000&mine=1&…
+POST   /api/content/{type}          create        one object, or an array (≤ 25)
+PUT    /api/content/{type}          bulk update   array of { id, … } (≤ 25)
+DELETE /api/content/{type}          bulk delete   [1,2,3] or { "ids": [1,2,3] } (≤ 100)
+
+GET    /api/content/{type}/{id}     read one
+PUT    /api/content/{type}/{id}     update one (partial)
+DELETE /api/content/{type}/{id}     delete one
+```
+
+## 一覧
+
+<Endpoint method="GET" path="/api/content/{type}" auth="API key" scope="canRead">
+あるタイプの項目を一覧表示します。
+</Endpoint>
+
+`page` の既定値は `1` です。`limit` の既定値は `api.list.limitDefault`(500)で、拒否されるのではなく範囲内に丸められます。下は 1 に切り上げ、上は `api.list.limitMax`(1000)に**切り下げ**ます。どちらも運営者の設定で、上限は**ロールごと**のため、運営者はコードを変更せずに特定のロールへ大きいページを許可できます。欲しい件数を指定して、返ってきたものを読んでください。いずれの場合も `pagination.total` は一致した総件数です。
+
+`?mine=1` は一覧を自分が所有する行に限定します。また、**自分の非表示項目を一覧にする唯一の方法**です。それ以外の場合、スタッフ以外には非表示の行は一覧から除外されます。
+
+### フィルター
+
+コンテンツ項目の一覧は次の任意のクエリパラメーターを受け付け、そのタイプが対応するものだけが適用されます。
+
+| パラメーター | 例 | 意味 |
+| --- | --- | --- |
+| `search` | `?search=rust` | 名前またはタイトルに含まれる(大文字小文字を区別しない) |
+| `tags` | `?tags=pvp,vanilla` | これらのタグ名の**いずれか**を持つ |
+| `categoryIds` | `?categoryIds=3,7` | これらのカテゴリーのいずれかに属する |
+| `communityId` | `?communityId=12` | このコミュニティに属する |
+| `nsfw` | `?nsfw=0` | NSFW フラグ |
+
+一覧のレスポンスは `api.list.cacheSec`(既定では 30 秒)の間キャッシュされます。
+
+## 作成
+
+<Endpoint method="POST" path="/api/content/{type}" auth="API key" scope="canWrite">
+1 つのオブジェクト、または最大 25 件の配列を送ります。
+</Endpoint>
+
+```bash
+curl -X POST https://api.moddingcommunity.com/api/content/asset \
+  -H "Authorization: Bearer $TMC_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+        "name": "My Tool",
+        "description": "Does a thing",
+        "hidden": true,
+        "tags": ["tooling", "gamedev"],
+        "media": [{ "externalUrl": "https://example.com/shot.png", "title": "Screenshot" }]
+      }'
+```
+
+## フィールド
+
+`id` と `ownerId` / `userId` は**拒否されます**。所有者の列はキーのユーザーから自動で設定され、id は URL から取得されます。スキーマは厳格なので、つづりを間違えたフィールドは黙って無視されず `400` になります。
+
+一部のフィールドはスキーマでは受け付けられたうえで、**あなたのロールに応じて**解決されます。`isOfficial`、アセットの `officialPack`、日付を遡る `createdAt` / `lastEdit` の組、グループの `primary`、コミュニティの `flagged` 状態です。スタッフではないキーはこれらを設定できません。
+
+### 全タイプ共通
+
+すべてのコンテンツ項目はこのフィールド群を受け付けるため、以下のタイプ別の表にはそのタイプ固有のものだけを記載します。
+
+| フィールド | |
+| --- | --- |
+| `url` | スラッグ。変更するとリダイレクトが残ります |
+| `description`, `content` | カードの紹介文と本文 |
+| `hidden` | 下書き。ほかの人には存在しないものとして扱われます |
+| `delist` | **限定公開であり、非表示ではありません**。ブラウザー、カルーセル、検索、サイトマップからは外れますが、ページとそれに紐づくすべては残ります |
+| `nsfw` | |
+| `usesAi` | 「AI を含む、または AI で作成した」という自己申告。開示のみで、何も絞り込まず、何も制限しません |
+| `archived` | 記事とコレクションにはありません |
+| `apiPublic` | この API による匿名の読み取りアクセス。既定で有効です。[キーなしで読む](/learn/api/content/reading)を参照してください |
+| `allowRatings`, `allowReviews`, `allowComments`, `allowMedia` | 反応の切り替え。コレクションには `allowRatings` がありません。高く評価する対象がないためです |
+| `bannerId`, `iconId`, `cardId` | ファイル id。**サーバーでは `banner` / `icon` / `card` と書きます** |
+| `categoryIds` | 分類のセット。指定すると**セット全体を置き換えます** |
+| `tags` | タグ名、最大 100 個。`undefined` なら変更せず、`[]` なら消去します |
+
+<Callout type="warning" title="`categoryId` と `categoryIds` は別のフィールドです">
+`categoryId` はタイプが持てる単一のカテゴリーで、多くは自動検出されます。`categoryIds` は所有者の複数選択で、セット全体を置き換えます。編集フォームが両方を送信するため、両方が存在します。**グループには `categoryIds` しかありません**。以前はグループの `categoryId` が受け付けられ、何も起こらないまま無視されていました。
+</Callout>
+
+### タイプ別
+
+| タイプ | 作成時に必須 | その他に受け付けるもの |
+| --- | --- | --- |
+| `asset` | `name` | `appId`, `communityId`, `categoryId`, `environment`, `license`, `virusScanLink`, `repoName`, `subDisabled`, `media`, `releases`, `sourceItems` |
+| `mod` | `name`, `content`, `appId` | `install`, `communityId`, `categoryId`, `environment`, `license`, `virusScanLink`, `subDisabled`, `media`, `releases`, `links`, `sourceItems`, `team`, `redirect` |
+| `server` | `appId` | 下の[サーバー](#サーバーは-3-段階の許可リストです)を参照 |
+| `community` | `name` | `ageRequirement`, `appIds`, `categoryId`, `media`, `links` |
+| `article` | `title`, `content` | `appId`, `communityId`, `categoryId`, `modId`, `serverId`, `assetId`, `userTargetId`, `media` |
+| `collection` | `name` | `appId`, `items`, `media`, `includeItemMedia`, `subDisabled` |
+| `group` | `name` | `inviteOnly`, `appIds`, `appId`, `articleId`, `collectionId`, `communityId`, `modId`, `serverId`, `assetId`, `serverMapId` |
+
+<Callout type="warning" title="つづりの 3 つの落とし穴">
+**記事**は、ほかのすべてのタイプが `name` を使うところで `title` を使います。
+
+**サーバー**は画像の関連を `icon` / `banner` / `card` と書きます。ほかのタイプはすべて `iconId` / `bannerId` / `cardId` を使います。
+
+**インラインのソース配列は `sourceItems`** であり、`sources` ではありません。`sources` という名前なのは[関連のサブリソース](/learn/api/content/relations)です。
+</Callout>
+
+グループの `appId`、`modId`、`serverId` などは**そのグループが何についてのものか**を示します。`appIds` は、対象とするゲームを表す別の多対多の関連です。同じフィールドではなく、一方を設定してももう一方は設定されません。
+
+### サーバーは 3 段階の許可リストです
+
+サーバーは、API がフィールドを除外するのではなく**選び出す**唯一のタイプです。入力はクエリスキャナーと共有されていて、そのスキャナーのテレメトリーをすべて含むため、上流で新しいスキャナーのフィールドが追加されても、公開面に漏れることはありません。
+
+<Params>
+  <Param name="所有者の通常フィールド">
+    `name`, `description`, `content`, `rules`, `srcUrl`, `url`, the address (`ip4`, `ip6`, `port`, `portQuery`, `hostName`, `useHostName`), `countryId`, `appId`, `communityId`, `showNetInfo`, `showUsers`, `showVars`, `showSlideshow`, `icon`, `banner`, `card`, `tags`, `media`, `links`, `releases`.
+  </Param>
+  <Param name="所有者が申告できる説明的な情報">
+    `gameMode`、`version`、`password`、`secure`、`os`、`dedicated`。編集フォームは以前からこれらを表示しており、どれもランキングで順位を上げるものではありません。誤検出された OS を訂正するのは正当な行為です。
+  </Param>
+  <Param name="制限付きテレメトリ">
+    `online`、`curUsers`、`maxUsers`、`bots`、`avgUsers`、`vars`、`map`、`users`。スキーマは受け付けますが、その後**リクエストの時点で**そのサーバー自身の解除状況と照合されます。答えはペイロードではなく行によって決まるためです。
+  </Param>
+</Params>
+
+<Callout type="warning" title="サーバーが解除していない限りテレメトリーは拒否されます">
+プレイヤー数、オンラインフラグ、現在のマップ、参加者一覧、生のルールダンプは、**申告ではなく計測される**値です。API は所有者やスタッフを含め、誰からも拒否します。自分で `curUsers` を書けるサーバーは、費用もかけずに正直なサーバーすべてを追い抜けてしまうからです。
+
+これらを信頼される方法はちょうど 2 つです。サーバー上で `SERVER_STATS` / `SERVER_USERS` を持つ**インテグレーション**か、所有者が対応する**クエリの上書き**を有効にして、そのフィールドをスキャナーから引き継ぐ方法です。拒否メッセージには拒否されたフィールドと両方の手段が示されます。[自分の統計を報告する](/learn/servers/reporting)を参照してください。
+</Callout>
+
+誰も一切書き込めないのは `lastScanned`、`retryCnt`、`locLat` / `locLon`、`isOfficial`、スキャナーの検出カーソルです。これらは所有者に意味のない内部の管理情報で、どんな解除でも書き込めるようにはなりません。
+
+サーバーの**読み取り**は、意図的に書き込みの反対になっています。サーバーについて私たちが知ることはすべてそのページで公開されているため、`GET /api/content/server/{id}` はマップ、国、カテゴリー、ルール一式、参加者一覧(最大 512 行)を解決して返します。現在のマップを知るためにページをスクレイピングする必要はありません。最後の 2 つには所有者の `showUsers` と `showVars` の設定が適用されます。所有者とスタッフは常に両方を見られます。
+
+## 更新
+
+<Endpoint method="PUT" path="/api/content/{type}/{id}" auth="API key" scope="canWrite">
+**部分**更新です。省略した単一の値は保存済みの値を保ちます。
+</Endpoint>
+
+**関連の配列は例外です。**インラインの関連配列は常に*完全な*一式です。`media` キーのない `PUT` はメディアに手を付けませんが、`"media": [ … ]` を含むものはギャラリー全体を置き換えます。インラインで「1 件追加」を指示する方法はありません。[関連のサブリソース](/learn/api/content/relations)を使ってください。
+
+## 一括処理の挙動
+
+一括の作成と更新は、**どれかを書き込む前にすべての要素を検証して権限を確認する**ため、最後の項目の打ち間違いで最初の 9 件が中途半端に作成されることはありません。
+
+書き込み自体は順番に実行され、トランザクションでは*まとめられていません*。正規の書き込み処理は、それぞれ関連の同期とキャッシュの無効化へと分岐するためです。途中で書き込みが失敗すると、レスポンスは失敗を報告し、保存できたものを返します。
+
+```json
+{ "error": "…", "index": 3, "data": [ /* the items created before the failure */ ] }
+```
+
+**一括削除は最初にバッチ全体の権限を確認し**、許可されない id が 1 つでもあれば何も削除しません。
+
+<Related>
+- [関連](/learn/api/content/relations)
+- [ファイル](/learn/api/content/files)
+- [エラー](/learn/api/errors)
+</Related>

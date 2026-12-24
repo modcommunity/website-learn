@@ -1,0 +1,116 @@
+---
+title: "gs-party"
+description: "Grupos desde ambos extremos del sistema de grupos de la web de TMC — el cliente del jugador que sigue una ronda de preparados hasta su servidor, el seguimiento del servidor de juego y un servidor reservado que realmente cumple su reserva."
+navTitle: "gs-party"
+order: 194
+badge: new
+keywords:
+  - "party"
+  - "parties"
+  - "group"
+  - "ready round"
+  - "ready check"
+  - "join together"
+  - "reservation"
+  - "booking"
+  - "private server"
+  - "seat hold"
+source:
+  - dev02:godot/gs-party/README.md
+  - dev02:godot/gs-party/CLAUDE.md
+  - dev02:godot/gs-party/docs/design.md
+  - dev02:godot/gs-party/docs/history.md
+  - dev02:godot/gs-party/docs/backbone-contract.md
+  - ../website-city/docs/api/app-social.md
+  - ../website-city/docs/api/integration-api.md
+---
+
+La web tiene un [sistema de grupos](/learn/parties) completo — invitaciones, ronda de preparados, reservas con condiciones del dueño — y hasta este addon ningún addon `gs-*` hablaba una palabra de ello. `gs-party` es ambas mitades: el cliente del **jugador** y el seguimiento y la aplicación de reservas del **servidor de juego**.
+
+Requiere `gs-core`. Los clientes de gs-auth y la comprobación de admisión de gs-server se alcanzan por duck typing y nunca se nombran.
+
+```gdscript
+var party := GSPartyClient.new()
+var app := GSPartyBackendApp.new()
+app.client = auth          # gs-auth's GSAuthClient: it holds the token and refreshes it
+party.backend = app
+party.user_id = auth.identity().uid.trim_prefix("backbone:")
+party.connect_fn = func(url: String, _info: Dictionary) -> GSResult:
+    return await game.connect_to(url)
+add_child(party)
+
+party.member_joined.connect(func(m): hud.toast("%s joined" % m.display_name))
+```
+
+## La web es la dueña del grupo
+
+Cada cliente y cada servidor tiene un **snapshot**, tan reciente como su último sondeo. Nada aquí decide nada editando uno: cada cambio se pide a un `GSPartyBackend` y la respuesta es un snapshot nuevo. Un juego tiene uno de dos backends sin saber cuál:
+
+| | |
+| --- | --- |
+| `GSPartyBackendApp` | La web, como el jugador con sesión iniciada, sobre las [rutas de grupo de la app](/learn/api/app/social). |
+| `GSPartyBackendLocal` | Las reglas de la web ejecutadas en el proceso, sobre un `GSPartyLocalHub` — para una LAN, una build offline y la suite de pruebas. |
+
+Una negativa lleva la **propia clave i18n de la web** en `GSError.detail` (`party.join.deny.full`, `party.reserve.deny.window`), desde cualquiera de los backends. Las claves se comprobaron contra los archivos de idioma del sitio, no se adivinaron — el primer borrador adivinó `party.join.deny.private` donde el sitio dice `needInvite`. El sitio las traduce a nueve idiomas, y [gs-locale](/learn/godot/addons/gs-locale) puede mostrarlas en el del jugador.
+
+## Las piezas
+
+<Params>
+  <Param name="GSPartyClient">
+    El node del jugador. Sondea el grupo (22,5 s en un lobby, 1,5 s durante una ronda de preparados — el sitio no envía nada), manda latidos cada 45 s frente a la caducidad de 150 s del sitio, y compara cada snapshot en `joined_party`, `left_party`, `member_joined`, `member_left`, `role_changed`, `stage_changed` y `ready_changed`. Cuando se abre una ronda de preparados emite `connect_requested`, llama a `connect_fn` e informa de la llegada. Acciones: `create`, `join`, `leave`, `kick`, `invite`, `start`, `set_ready`, `reserve`.
+  </Param>
+  <Param name="GSPartyServer">
+    El node del servidor de juego, sobre [rutas de integración](/learn/api/integration/parties) que el sitio sirve desde hace tiempo. `claim(uid, party_id)` comprueba que el jugador está en el roster de ese grupo antes de seguir nada, así que reclamar un grupo en el que no estás no hace nada. Envía el roster absoluto cada 15 s, entradas y salidas exactas y resultados de ronda con puestos. `party_of(uid)` y `groups(uids)` son para un equilibrador de equipos que deba mantener juntos los grupos.
+  </Param>
+  <Param name="GSPartyReservations">
+    La mitad de servidor de una reserva. La aprende de la web (`use_backbone(client)`, sondeando `GET /party/reservation` cada 30 s), de un hub local (`use_hub`) o del dueño en la consola (`book`), y responde a la pregunta de admisión que [gs-server](/learn/godot/addons/gs-server) ya hace en cada entrada.
+  </Param>
+  <Param name="GSPartyReservePolicy">
+    Las condiciones de reserva de un dueño, el `ServerReservationOffer` del sitio portado línea a línea: horas en UTC (una franja puede cruzar la medianoche), una duración máxima que se recorta en vez de rechazarse, solo-si-vacío, un enfriamiento, pública o privada.
+  </Param>
+</Params>
+
+## Un servidor reservado cumple su promesa
+
+Antes de esto, una reserva **privada** era solo una promesa en la web: nada avisaba al servidor de juego, así que entraba cualquiera con la dirección. Ahora:
+
+- Una reserva **privada** admite al grupo y a nadie más, salvo quien deje pasar `bypass_fn` (normalmente admins).
+- Una reserva **pública** deja el servidor abierto pero **guarda una plaza para cada miembro que aún no ha llegado**, durante `seat_hold_sec` (tres minutos por defecto). Si no, ocho amigos que reservaron un servidor lo pierden ante quien conecte mientras cargan el mapa.
+- A los miembros se les reconoce por `backbone:<userId>`, **nunca por nombre visible** — de lo contrario un desconocido podría entrar llamándose como el anfitrión. Por eso la ruta de reservas envía a sus miembros sin anonimizar.
+
+## Unirse juntos a un servidor
+
+La **ronda de preparados** de un grupo es como se mueve: el anfitrión elige servidor, se dice a todos dónde conectar y la ronda empieza cuando todos están listos, o cuando se alcanza un umbral y se agota una cuenta atrás. `connect_requested` se dispara **una vez por ronda**; volver al lobby lo reinicia, así que una segunda ronda en el mismo servidor se sigue de nuevo. Consulta [cómo se une un grupo](/learn/parties/joining).
+
+El chat de grupo es el canal agrupado de [gs-chat](/learn/godot/addons/gs-chat) — `GSChatChannel.group(&"party", "Party")` con el `group_fn` del router respondiendo `GSPartyServer.party_of(uid)`. gs-party no dibuja interfaz ni enruta chat ni voz.
+
+<Callout type="warning" title="Una reserva no sustituye los baneos de nadie">
+`GSPartyReservations` se registra como `gs_ban_source`, la costura que ya comparten [gs-moderation](/learn/godot/addons/gs-moderation) y gs-server-security. **Captura al titular anterior antes de registrarse** y le pregunta también, así que un miembro baneado sigue baneado en un servidor reservado — y devuelve la costura al salir. Si lo capturas después de registrarte, el node se encuentra a sí mismo y cada admisión recursa hasta agotar la pila.
+</Callout>
+
+<Callout type="warning" title="Una caída mantiene la reserva">
+Si `sync()` falla, la reserva sigue en vigor. La alternativa abre un servidor privado cada vez que la web tiene un hipo.
+</Callout>
+
+<Callout type="warning" title="La dirección de conexión no está en el snapshot">
+El snapshot del grupo (`party/mine`, `party/{id}`) no lleva dirección; solo `GET party/{id}/ready` la lleva, para un miembro unido. Un cliente que leyera la dirección solo del snapshot nunca seguía una ronda de preparados contra el sitio real — `GSPartyClient.refresh()` ahora pide la vista ready cuando un snapshot `READY` no la tiene.
+</Callout>
+
+<Callout type="info" title="Por qué una expulsión se lee como expulsión">
+Cuando el jugador no está en ningún grupo, `party/mine` responde `null`, que no dice nada sobre el porqué. Así que `refresh()` pide una vez el grupo en el que estaba y lee su propia fila — `KICKED`, `BANNED` o `LEFT`. El sitio conserva la fila propia del llamante en esa respuesta justo para esto.
+</Callout>
+
+<Callout type="info" title="Los ids de grupo son strings">
+Un id de grupo es un **string** decimal: JSON redondea los números por encima de 2^53, y un id redondeado nombra el grupo de otra persona.
+</Callout>
+
+Las rutas web que usan ambas mitades están fusionadas en la rama principal del sitio; si un sitio concreto está desplegado con ellas lo sabe el operador. Contra un sitio sin ellas, el backend de app falla cada llamada con un mensaje que lo dice.
+
+<Related>
+- [Grupos](/learn/parties)
+- [Integrar un juego](/learn/parties/integration)
+- [API de integración: grupos](/learn/api/integration/parties)
+- [API de app: amigos, presencia y grupos](/learn/api/app/social)
+- [`gs-friends`](/learn/godot/addons/gs-friends)
+- [`gs-matchmaking`](/learn/godot/addons/gs-matchmaking)
+</Related>

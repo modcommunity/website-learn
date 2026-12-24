@@ -1,0 +1,97 @@
+---
+title: "gs-stats"
+description: "Des statistiques par joueur qu'un jeu déclare une seule fois (compteurs, jauges, meilleurs et plus bas) remontées au backbone TMC sous forme de deltas regroupés, via une intégration d'application ou de serveur."
+navTitle: "gs-stats"
+order: 400
+keywords:
+  - "statistics"
+  - "stats"
+  - "counters"
+  - "kills"
+  - "deaths"
+  - "telemetry"
+  - "deltas"
+  - "merge"
+source:
+  - dev02:godot/gs-stats/README.md
+  - dev02:godot/gs-stats/CLAUDE.md
+  - dev02:godot/gs-stats/docs/design.md
+---
+
+Un classement, c'est un nombre par joueur, trié. La plupart de ce qu'un jeu compte n'est pas cela : éliminations, morts, sauts, mètres, secondes jouées, vitesse maximale, niveau. Ce sont de nombreux nombres par joueur, accumulés.
+
+Nécessite `gs-core`. `gs-auth` est facultatif et n'est jamais importé.
+
+**La seule chose sur laquelle toutes les parties doivent s'accorder, c'est la façon dont un nouveau relevé rencontre un ancien.** Une statistique déclare donc une *nature* (ajouter, remplacer, garder le plus grand, garder le plus petit), et cette règle est appliquée à l'identique par le jeu qui compte, le rapporteur qui regroupe et le site qui stocke.
+
+```gdscript
+var schema := GSStatsSchema.new()
+schema.define(&"kills").publish = true
+schema.define(&"top_speed", GSStatsDef.Kind.BEST, "Top speed").publish = true
+schema.define(&"level", GSStatsDef.Kind.GAUGE)          # kept, never reported
+
+var tracker := GSStatsTracker.new()
+tracker.schema = schema
+tracker.report_to_backbone = true
+tracker.reporter.client = backbone      # gs-auth's GSBackboneClient
+add_child(tracker)
+
+tracker.begin(player_key, display_name) # the SCOPED key, never the account id
+tracker.record(player_key, &"kills")
+tracker.record(player_key, &"top_speed", 41.2)
+tracker.end(player_key)
+```
+
+Toutes les 30 secondes, et une fois de plus à l'arrêt, le suivi envoie le delta de chaque joueur depuis le dernier rapport. **Ce qui circule sur le réseau est un delta**, ce qui permet à deux serveurs de rapporter un même joueur sans que l'un écrase l'autre.
+
+## L'autre surface
+
+Le client d'un joueur envoie ses propres chiffres, avec le jeton du joueur et sans aucun identifiant d'intégration à proximité :
+
+```gdscript
+var mine := GSStatsClient.new()
+mine.schema = schema
+mine.client = auth_client        # gs-auth's GSAuthClient
+add_child(mine)
+
+mine.record(&"launches")
+var held := await mine.fetch_mine()
+```
+
+Les deux arrivent sur les **mêmes lignes**, car un client envoie sous la clé du membre pour la portée propre à l'application. Gardez tout ce qui est compétitif sur le serveur ; cette surface sert à un journal personnel.
+
+## Où un jeu se branche
+
+<Params>
+  <Param name="GSStatsSchema / GSStatsDef">
+    Déclarez chaque statistique une fois : un id, un `Kind` (`COUNTER`, `GAUGE`, `BEST`, `LOWEST`), un nom affiché et `publish`. Une statistique avec `publish` désactivé est conservée localement et jamais remontée.
+  </Param>
+  <Param name="GSStatsTracker">
+    La surface serveur. `begin`, `record`, `end`, et un rapporteur que vous pointez vers un `GSBackboneClient`.
+  </Param>
+  <Param name="GSStatsClient">
+    La surface joueur, sur `GSAuthClient`.
+  </Param>
+  <Param name="GSStatsValues">
+    L'ensemble accumulé, et la fusion que définit `GSStatsDef.merge`.
+  </Param>
+  <Param name="Signaux">
+    `recorded`, `refused`, `reported`.
+  </Param>
+</Params>
+
+Un serveur sur le point de quitter a des deltas non envoyés. Un jeu basé sur [gs-game](/learn/godot/addons/gs-game) les envoie quand le serveur s'arrête proprement ; tuer le processus saute cette étape. Un hôte qui place son propre `GSStatsBoards` attend son `drain()` avec `await` avant de quitter.
+
+<Callout type="warning" title="Il refuse un id de compte comme clé de joueur">
+Avant même qu'il ne quitte le serveur. La clé doit être la dérivation propre à la portée ; voir [`gs-user`](/learn/godot/addons/gs-user#le-problème-didentité-et-sa-réponse).
+</Callout>
+
+<Callout type="info" title="La règle de fusion est volontairement dupliquée">
+`GSStatsDef.merge` dans le module et la fusion du site sont la même fonction, volontairement : une règle qui n'existe que dans le jeu, le site ne peut pas l'appliquer à un lot, et tout désaccord entre les deux donne un chiffre faux sans que rien n'échoue. Les deux côtés la testent directement.
+</Callout>
+
+<Related>
+- [`gs-leaderboard`](/learn/godot/addons/gs-leaderboard) : la statistique est le fait ; un classement en est une vue
+- [JSON du catalogue de statistiques](/learn/godot/stats-deployment) : gardez les statistiques publiées dans le dépôt et importez-les sur le site
+- [API d'intégration](/learn/api/integration/stats)
+</Related>

@@ -1,0 +1,87 @@
+---
+title: "gs-inventory"
+description: "作为服务器校验文档的完整背包：网格与槽位容器、堆叠、重量、装备和嵌套容器。每次改动都是一个 op，因此传输格式、撤销栈和单步拒绝都源于同一机制。"
+navTitle: "gs-inventory"
+order: 270
+badge: new
+keywords:
+  - "inventory"
+  - "bag"
+  - "grid"
+  - "stacks"
+  - "weight"
+  - "equipment"
+  - "containers"
+  - "drag and drop"
+source:
+  - dev02:godot/gs-inventory/README.md
+---
+
+`gs-inventory` 是此刻玩家包里的东西：网格与槽位容器、堆叠、重量、装备槽和嵌套容器，只能通过服务器可逐个拒绝的操作来改动。
+
+需要 `gs-core`。[gs-loadout](/learn/godot/addons/gs-loadout) 和 [gs-ui](/learn/godot/addons/gs-ui) 可选，且都不按名引用。
+
+## 每次改动都是一个 op
+
+```gdscript
+inv.apply(GSInvOp.move(&"backpack", uid, &"belt", Vector2i(0, 0)))
+```
+
+由此带来四点：
+
+- **网络形态。** 客户端发 op，服务器回是或否。发送*状态*会迫使服务器对比两份文档来推断玩家声称做了什么，而“这把步枪移动了”和“这把步枪被销毁、又出现了一把一样的”是同一个差异。
+- **撤销。** op 记录做了什么，而不是结果长什么样。
+- **部分拒绝。** 十步中的一步可以被拒绝，其余九步不会弹回。
+- **预测。** 客户端先本地应用、再发送，被拒时回滚。
+
+预测型管理器（`authoritative = false`）保留已应用但未获回复的内容，三个调用使其与服务器对账：
+
+```gdscript
+inv.confirm(op_dict)                 # the server said yes
+var lost := inv.rollback(op_dict)    # the server said no: undo that op, and only that op
+inv.apply_authoritative(server_op)   # a change the server made: a purchase, a reward
+```
+
+回滚会退到被拒 op 之前，再重新应用之后预测的全部内容，因此一次拒绝不会连带撤掉服务器即将接受的后续操作；无法再应用的部分会返回并通过 `dropped` 报告。服务器自身的 op 落在预测**之下**，因为仍在途中的内容服务器尚未处理。移动保留 uid，客户端可将第二个 op 接到第一个预测出的 uid 上。`validate` 会检查 `apply` 将发现的一切，包括空间：向已满容器 ADD 会在商店扣费前返回 `CODE_QUOTA`，`unlimited_actors` 让服务器发放物品所用的 actor 不受 `ops_per_second` 限制。
+
+<Callout type="warning" title="占用图按需推导，从不存储">
+同时保存单元格图和物品列表的网格会出现两者不一致。`cells_of()` 和 `occupied_cells()` 每次调用都从条目计算。
+</Callout>
+
+## 比看上去难的两个问题
+
+**把东西左移一格。** 在自身容器内移动的物品会与自己碰撞，而显而易见的绕法（先移除再放置）在放置失败时会丢失物品。`fits(..., ignore_uid)` 问的才是本意。
+
+**嵌套。** 包装进自己会让任何遍历（重量、保存、绘制、搜索）陷入死循环，症状是卡死而非数字错误。`can_nest()` 在移动前从目标**向上**查找，因为已存在的环无法被任何需要遍历结构的查找发现。
+
+## 值得了解的行为
+
+| 抱怨 | 插件的做法 |
+| --- | --- |
+| “在我那叠五个旁边又多出一叠五个” | 拾取会先补满已有堆叠。 |
+| “我把二十个拖到只剩五个空位的堆叠上，什么都没发生” | 部分合并移入五个，留下十五个。 |
+| “明明有空位，步枪却放不下” | 旋转在每个单元格上尝试，而不是整轮失败后才试。 |
+| “每次打开排序都变” | Godot 的 `sort_custom` 不稳定，因此每次比较都用 id 打破平局。 |
+
+## 面板问的问题与服务器相同
+
+`GSInvPanel` 是纯代码构建的网格，没有美术和 `Theme`，使用 Godot 自带的拖放而非 gs-ui 的，因此两类项目都能用。
+
+`_can_drop_data` 调用 `manager.validate(op)`。自行判断能否放下的面板迟早与服务器不一致，玩家会看到屏幕上接受的操作在一个往返后被撤销。
+
+过滤和排序归客户端：背包内容归服务器，而把过滤条件发给服务器，每敲一键就要一个往返。
+
+## 通过一个文件与 gs-loadout 对接
+
+`GSInvLoadoutLink`，采用鸭子类型。分工是实在的：
+
+- **gs-loadout**：你拥有和带进来的东西。永久、有上限，赛前按权益校验。
+- **gs-inventory**：此刻包里的东西。每几秒就变化、有形状，服务器必须能拒绝单个操作。
+
+两个方向都不自动：一局的背包是否值得保留是设计决定，插件不应自行假设。
+
+<Related>
+- [gs-loadout](/learn/godot/addons/gs-loadout) · [gs-weapon](/learn/godot/addons/gs-weapon)
+- [gs-economy](/learn/godot/addons/gs-economy)：每回合的问题
+- [gs-ui](/learn/godot/addons/gs-ui)：可选，从不按名引用
+</Related>

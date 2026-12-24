@@ -1,0 +1,100 @@
+---
+title: "Облачные сохранения"
+description: "Данные сохранения вошедшего игрока для вашего приложения: хранятся на сайте, а записывает их ваш игровой сервер."
+navTitle: "Облачные сохранения"
+order: 56
+keywords:
+  - "cloud save"
+  - "save data"
+  - "progress"
+  - "SAVES_READ"
+  - "SAVES_WRITE"
+  - "if_sha256"
+source:
+  - docs/api/cloud-saves.md
+---
+
+Облачное сохранение — это небольшой текстовый документ для одного игрока в одном приложении. Игровой сервер читает его, когда игрок заходит, и записывает по ходу игры, поэтому прогресс переходит с игроком в следующий визит и на другой ваш сервер.
+
+Что сохранять, решает сервер. Собственный токен игрока не может ни читать, ни менять эти сохранения, так что прочитанному можно доверять.
+
+## Из Godot
+
+В игре на базе [`gs-game`](/learn/godot/addons/gs-game) задайте имя слота в серверном модуле:
+
+```gdscript
+func _cloud_save_slot() -> String:
+    return "main"
+
+func _cloud_save_loaded(session: GSClientSession, payload: Dictionary) -> void:
+    _gold[session.userid] = int(payload.get("gold", 0))    # {} on a first visit
+
+func _gold_changed(session: GSClientSession) -> void:
+    save_to_cloud(session, {"gold": _gold[session.userid]})
+```
+
+`save_to_cloud` возвращает `false`, если ничего не сохранено: игрок гость или его сохранение ещё не прочитано. Пока не выполнится `_cloud_save_loaded`, считайте прогресс игрока неизвестным, а не нулевым.
+
+Без `gs-game` используйте `GSSaveCloud` из аддона `gs-save`:
+
+```gdscript
+var opened := await cloud.open(scoped_key)    # the key the site gave you for the player
+if opened.ok:
+    var slots: GSSaveSlots = opened.value
+    slots.save("main", {"gold": 120})
+await cloud.close(scoped_key)                 # they left
+```
+
+Записи группируются и отправляются раз в несколько секунд, при выходе игрока и при остановке сервера. Принудительно убитый сервер может потерять последние секунды.
+
+## По HTTP
+
+Используйте интеграционные учётные данные с `SAVES_READ` и `SAVES_WRITE`. Сервер, прошедший [регистрацию](/learn/api/integration/enrolment), получает оба. `player` — это ключ с ограниченной областью, который сайт выдал этим учётным данным при входе игрока, как для [профилей](/learn/api/integration/profiles).
+
+<Endpoint method="GET" path="/api/integration/v1/saves" auth="Integration" scope="SAVES_READ">
+`?player=` перечисляет сохранения игрока. Добавьте `&key=`, чтобы прочитать одно; `save` равен `null`, если его нет.
+</Endpoint>
+
+<Endpoint method="POST" path="/api/integration/v1/saves" auth="Integration" scope="SAVES_WRITE">
+Сохраняет `{player, key, text, if_sha256?}`.
+</Endpoint>
+
+<Endpoint method="POST" path="/api/integration/v1/saves/delete" auth="Integration" scope="SAVES_WRITE">
+Удаляет `{player, key}`.
+</Endpoint>
+
+```json
+{ "player": "<scoped key>", "key": "main", "text": "{\"gold\":120}", "if_sha256": "" }
+```
+
+`key` — от 1 до 128 символов из `A-Za-z0-9._/-`. `text` — любой текст; двоичные данные кодируйте в base64.
+
+<Callout type="info" title="Передавайте if_sha256, чтобы два сервера не затирали друг друга">
+Передайте `sha256`, прочитанный последним. Если сохранение с тех пор изменилось, вы получите `409` `conflict` и ничего не запишется. Пустая строка означает «только если сохранения ещё нет».
+</Callout>
+
+## Кто может получить доступ к сохранению
+
+- Приложение берётся из учётных данных, а не из запроса, поэтому никто не может обратиться к сохранениям чужого приложения.
+- Учётные данные приложения используют сохранения приложения.
+- Учётные данные сервера используют собственные сохранения этого сервера. Сохранения приложения они разделяют, только если владелец приложения разрешает общие профили и сервер в этом участвует.
+- Неизвестный игрок — это `404` `unknown_player`. У гостя нет ключа с ограниченной областью, значит нет и сохранений.
+
+## Ограничения
+
+Все ограничения задаёт администратор сайта, а `0` означает «без ограничений»: размер одного сохранения, их число, общий объём на игрока, а также чтения и записи в минуту на игрока.
+
+| Статус | `code` |
+| --- | --- |
+| `403` | `server_not_allowed` |
+| `404` | `unknown_player` |
+| `409` | `conflict`, `too_many_saves` |
+| `413` | `payload_too_large`, `quota_exceeded` |
+| `429` | `rate_limited`; подождите `Retry-After` |
+
+Повторяйте после сетевой ошибки, `5xx` или `429`. Любой другой отказ снова даст тот же ответ.
+
+<Related>
+- [Профили игроков](/learn/api/integration/profiles)
+- [Очки приложения](/learn/api/integration/points)
+</Related>

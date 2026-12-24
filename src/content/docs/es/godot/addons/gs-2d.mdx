@@ -1,0 +1,110 @@
+---
+title: "gs-2d"
+description: "Una capa 2D de movimiento y mundo, determinista y guiada por comandos: tres sensaciones de movimiento, un hash espacial para miles de entidades, campos de dispersión deterministas y specs de replicación de Vector2."
+navTitle: "gs-2d"
+order: 310
+keywords:
+  - "2D"
+  - "top-down"
+  - "twin stick"
+  - "grow by eating"
+  - "blob"
+  - "mass"
+  - "spatial hash"
+  - "grid"
+  - "scatter"
+  - "arena"
+source:
+  - dev02:godot/gs-2d/README.md
+  - dev02:godot/gs-2d/CLAUDE.md
+  - dev02:godot/gs-2d/docs/design.md
+---
+
+El equivalente 2D de [`gs-player-controller`](/learn/godot/addons/gs-player-controller), con el mismo contrato: **la simulación es una función pura de un `GS2DCommand`.** Sin dispositivo, reloj, nodo ni azar. Un cliente que predice un movimiento, un servidor que lo reejecuta y una repetición de reconciliación llegan a la misma posición.
+
+Requiere `gs-core`.
+
+```gdscript
+var arena := GS2DArena.new()
+arena.bounds = Rect2(Vector2(-2000, -2000), Vector2(4000, 4000))
+add_child(arena)
+
+var player := GS2DController.new()
+player.tunables = GS2DTunables.blob()
+add_child(player)
+player.attach(arena, session_id)
+
+player.simulate_tick(tick, 1.0 / 60.0)
+arena.sync_grid()
+
+for id in arena.overlapping(state.position, state.radius, my_id):
+    ...
+```
+
+<Callout type="info" title="El puntero se resuelve antes de ir a la red">
+Una posición en pantalla no significa nada en un servidor sin ventana ni cámara, así que `GS2DSampler` la convierte en **una dirección y una distancia en el mundo**. Esa decisión es lo que hace predecible un juego de crecer comiendo, y enviar un *punto* en vez de una dirección permite que las piezas de un jugador dividido giren unas hacia otras y se fusionen, algo que una dirección sola nunca logra.
+</Callout>
+
+## Qué incluye
+
+| | |
+| --- | --- |
+| `GS2DCommand` | Lo que pidió el jugador. Saneado contra todo lo que envíe un cliente hostil. |
+| `GS2DState` | Posición, velocidad, orientación, radio, masa. Capturable y repetible. |
+| `GS2DTunables` | Cómo se mueve. `topdown()`, `thrust()` o `blob()`. |
+| `GS2DMassRules` | Cómo la masa se vuelve tamaño, velocidad y derecho a comerse a alguien. |
+| `GS2DAdminModifiers` | Noclip, congelación y un paso de velocidad, en el estado para que el cliente también los prediga. |
+| `GS2DMotor` | La simulación. Pura, determinista y sin nodos. |
+| `GS2DBody` | Contra qué colisiona. `Flat` para una arena acotada, `Physics` para el resto. |
+| `GS2DGrid` | Un hash espacial uniforme. Dos mil entidades, consultas locales. |
+| `GS2DScatter` | Campos de pellets trazados desde una semilla, rellenados con presupuesto por tick. |
+| `GS2DArena` | El mundo: límites, rejilla, rectángulos de interés, posiciones de aparición. |
+| `GS2DController` | Conduce una entidad. Local, comandada o remota. |
+| `GS2DSampler` | De dispositivos a comandos. El único sitio donde se lee la entrada. |
+| `GS2DCameraRig` | Sigue, hace zoom con el tamaño y se queda dentro del mundo. |
+| `GS2DNetSync` | Qué replicar, sin nombrar ningún tipo de `gs-net`. |
+| `GS2DConfig` | Todo, por capas, con `apply_to_controller` / `apply_to_scatter`. |
+
+## Las tres relaciones en las que se equilibra un juego de blobs
+
+`GS2DMassRules` guarda las tres en un solo sitio porque deben coincidir: un blob cuyo radio dibujado y radio de comer salen de fórmulas distintas se solapa a la vista con cosas que no puede comer.
+
+- **El radio crece como masa^0,5.** El área es radio al cuadrado, así que el doble de masa es √2 veces más ancho, lo que hace que dos blobs pequeños equivalgan a uno grande.
+- **La velocidad cae como masa^-0,44, con un suelo.** Sin suelo, el blob más grande de un servidor de larga duración queda casi inmóvil, lo que no es un reto sino un jugador que dejó de jugar.
+- **Comer exige una proporción *y* un solape.** `can_eat` comprueba ambos en una llamada, porque un juego que los comprueba por separado acaba comprobando solo uno, y el olvidado suele ser la distancia: comer a cualquier alcance.
+
+## Dónde se enchufa un juego
+
+<Params>
+  <Param name="GS2DTunables">
+    Tres preajustes y todos los números detrás. Aceleración, arrastre, giro, velocidad máxima y cuál de las tres sensaciones ejecuta el motor.
+  </Param>
+  <Param name="GS2DMassRules">
+    Crecimiento, caída de velocidad, proporción para comer, decaimiento y reglas de división y fusión. Expulsar masa es un botón del comando (`BUTTON_EJECT`); lo que haga es cosa del juego. El preajuste de crecer comiendo es `GS2DMassRules.cell_eating()`; su nombre antiguo sigue valiendo como alias obsoleto.
+  </Param>
+  <Param name="Subclase de GS2DBody">
+    `move`, `overlaps`, `describe`. **`GS2DBodyFlat` es el backend de producción**: una arena es un rectángulo, más barato analíticamente que en el servidor de física y con respuestas idénticas bit a bit en cliente y servidor, cosa que una consulta física nunca logra. `GS2DBodyPhysics` existe para entidades no predichas y un jugador, y lo dice.
+  </Param>
+  <Param name="GS2DSampler">
+    O construye un `GS2DCommand` tú mismo, para un bot o una repetición.
+  </Param>
+  <Param name="GS2DScatter.adopt()">
+    Un peer receptor debe **adoptar** el índice que recibe en vez de asignar uno, o dos máquinas trazan campos distintos. `reseed()` asigna índices monótonos, así que los ids de un campo nuevo quedan *junto* a los del antiguo y quien llama debe quitar los viejos.
+  </Param>
+  <Param name="GS2DConfig">
+    `apply_to_controller` y `apply_to_scatter` ponen sus campos documentados donde corresponden.
+  </Param>
+  <Param name="Señales">
+    `simulated`, `collided`, `mass_changed`, `entity_registered`, `entity_forgotten`.
+  </Param>
+</Params>
+
+<Callout type="warning" title="Crecer es moverse">
+Una célula contra un muro que come un pellet se ensancha y su borde acaba fuera de la arena, porque el motor solo limita una célula que se *mueve*. Medido: 2,8 unidades más allá del muro.
+</Callout>
+
+<Related>
+- [`gs-player-controller`](/learn/godot/addons/gs-player-controller)
+- [`gs-net`](/learn/godot/addons/gs-net)
+- [game-hungario](/learn/godot/games#game-hungario): para lo que se creó
+</Related>

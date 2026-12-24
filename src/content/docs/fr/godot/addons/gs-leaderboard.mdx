@@ -1,0 +1,101 @@
+---
+title: "gs-leaderboard"
+description: "Des classements (un ordre sur un nombre par joueur, délimité par des clés texte), plus des statistiques par joueur, des points de rang, une interface de stockage et un rapporteur par lots pour le backbone TMC."
+navTitle: "gs-leaderboard"
+order: 390
+keywords:
+  - "leaderboard"
+  - "board"
+  - "ranking"
+  - "rank"
+  - "top"
+  - "scores"
+  - "points"
+  - "statistics"
+source:
+  - dev02:godot/gs-leaderboard/README.md
+  - dev02:godot/gs-leaderboard/CLAUDE.md
+  - dev02:godot/gs-leaderboard/docs/backbone.md
+---
+
+Un classement est **un ordre sur un nombre par joueur, délimité par des clés texte** : « meilleur temps sur surf_beginner, piste principale, style normal », « le plus de kills cette semaine » et « meilleur score d’arène » sont la même chose avec trois configurations.
+
+Nécessite `gs-core`. `gs-auth` est facultatif et n’est jamais importé.
+
+```gdscript
+var boards := GSLeaderboardManager.new()
+boards.store = GSLeaderboardStoreMemory.new()
+add_child(boards)
+
+var fastest := GSLeaderboardDef.make(&"fastest", GSLeaderboardDef.Kind.TIME)
+fastest.display_name = "Fastest time"
+fastest.publish = true                # opt in to the site leaderboard
+boards.define(fastest)
+
+# one definition, one board per (map, track, style)
+await boards.submit(&"fastest",
+    {"map": "surf_beginner", "track": "0", "style": "normal"},
+    player_id, player_name, run.time())
+
+var page := await boards.page(&"fastest", {"map": "surf_beginner", ...})
+```
+
+Quatre ordres (`TIME`, `SCORE`, `POINTS`, `PENALTY`) et un affichage qui distingue un temps d’un score. **Le stockage en mémoire matérialise les rangs à l’écriture**, car « suis-je premier ? » est demandé bien plus souvent qu’on n’écrit ; le stockage SQL les calcule à la lecture (les ex æquo partagent un rang), puisqu’un rang stocké coûte une écriture par joueur à chaque envoi.
+
+## Statistiques
+
+```gdscript
+var session := GSStatSet.new()
+session.add(&"jumps", stats.jumps)
+session.add(&"distance", metres)
+session.set_best(&"top_speed", stats.max_speed)
+
+await boards.add_stats(player_id, session)
+await boards.publish_stat(&"most_jumps", {}, player_id, player_name, &"jumps")
+```
+
+Tout compteur peut devenir un classement. Classements et statistiques sont deux problèmes (un nombre ordonné contre plusieurs accumulés), d’où [`gs-stats`](/learn/godot/addons/gs-stats) pour le second.
+
+## Où un jeu se branche
+
+<Params>
+  <Param name="Sous-classe de GSLeaderboardStore">
+    `put`, `page`, `entry_for`, `count_on`, `remove`, `add_stats`, `stats_for`. Deux implémentations sont fournies : `GSLeaderboardStoreMemory` et `GSLeaderboardStoreSql`, qui conserve classements et statistiques dans de vraies tables via un pilote `gs-sql` (tenu par duck typing : `gs-leaderboard` ne dépend donc pas de `gs-sql`). Chaque appel SQL suspend : utilisez alors `submit_async`, `page_async` et `entry_for_async` ; les formes simples le refusent. Passez de l’un à l’autre sans rien changer au-dessus. **Le gestionnaire trie, le stockage n’y est pas tenu.**
+  </Param>
+  <Param name="GSLeaderboardDef">
+    Type, nom affiché, clés de portée, format des valeurs et `publish`, l’adhésion au classement du site.
+  </Param>
+  <Param name="GSLeaderboardReporter">
+    Regroupe les envois vers le backbone, garde sa file pendant une panne et reste bornée pour qu’un backbone en panne un jour n’épuise pas le serveur. `boards.reporter.client` prend le `GSBackboneClient` de `gs-auth`.
+  </Param>
+  <Param name="Signaux">
+    `entry_accepted`, `entry_refused`, `stats_changed`.
+  </Param>
+</Params>
+
+## Envoi au site
+
+```gdscript
+boards.report_to_backbone = true
+boards.reporter.client = backbone_client
+```
+
+Nécessite la portée `LEADERBOARD_WRITE` sur une intégration liée à un serveur ou une application. Rien n’est envoyé par événement : les entrées sont mises en file et vidées par lots.
+
+<Callout type="info" title="Pseudonyme, volontairement">
+Un serveur qui affirme « ce joueur est ce membre » peut mettre n’importe quel nom sur n’importe quel score : le lien doit donc être prouvé par le *joueur*, ce à quoi servent les parcours code d’appareil et ticket de [`gs-auth`](/learn/godot/addons/gs-auth).
+</Callout>
+
+<Callout type="warning" title="`to_dictionary()` ne doit pas donner son propre dictionnaire">
+Un `Dictionary` est une référence en GDScript, et `GSLeaderboardDef.scoped()` fait un aller-retour par l’un d’eux : chaque classement délimité et son modèle étaient **un seul objet**, et tous les classements du serveur finissaient avec la dernière portée demandée. Le même aliasing a ensuite été trouvé à trois autres endroits.
+</Callout>
+
+<Callout type="warning" title="Les clés de portée se trient par texte">
+`scope_key()` construit l’adresse du classement à partir des clés de la portée, dans l’ordre. `Array.sort()` ordonne les StringName selon leur lieu d’internement, pas leur texte : la même portée pouvait donc viser un classement différent (ligne de stockage, adresse du site) dans chaque processus. Le tri se fait désormais par texte, et des clés `StringName` ou mêlées `String` / `StringName` donnent le même classement.
+</Callout>
+
+<Related>
+- [`gs-stats`](/learn/godot/addons/gs-stats)
+- [`gs-timer`](/learn/godot/addons/gs-timer)
+- [API d’intégration](/learn/api/integration/leaderboards)
+</Related>

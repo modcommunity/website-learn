@@ -1,0 +1,146 @@
+---
+title: "運用ガイド"
+description: "server-deploy でサーバーをインストールし、アップグレードをまたいで変更を保つ方法。どのゲームとアドオンがインストールされるか (cfg/content)、各設定をどこに置けるか、どのレイヤーが勝つか、秘密情報をファイルに置く理由を説明します。"
+navTitle: "運用ガイド"
+order: 16
+badge: new
+keywords:
+  - "operator"
+  - "install"
+  - "gs-server-deploy"
+  - "setup.sh"
+  - "cfg/server"
+  - "addons.yml"
+  - "games.yml"
+  - "merge"
+  - "override"
+  - "upgrade"
+  - "layers"
+  - "secrets"
+  - "from_yaml.cfg"
+source:
+  - dev02:godot/gs-server-deploy/docs/operator-config.md
+  - dev02:godot/gs-server-deploy/docs/content-lists.md
+  - dev02:godot/gs-server-deploy/docs/configuration.md
+  - dev02:godot/gs-server-deploy/README.md
+  - dev02:godot/gs-core/docs/addon-config.md
+---
+
+このページはサーバーを**運用する**人向けです。各設定の働きは[サーバーをホストする](/learn/godot/hosting)が順を追って説明します。ここでは、アップグレードで失われないように変更をどこに置くかを扱います。
+
+## インストール
+
+```bash
+git clone https://github.com/gamespice-platform/server-deploy
+cd server-deploy
+./setup.sh              # find or fetch a runtime, link the addons, write ./server
+./server                # start it
+```
+
+マシンに Godot がなければ、`setup.sh` は固定されたバージョンをダウンロードし、リポジトリに保持されたチェックサムと照合します（`--no-download` はダウンロードを拒否し、`--godot PATH` は手元のものを使います）。`./setup.sh --full` はガイド付きインストールです。約 10 個の質問に答えが括弧で示され、素の Linux 環境から公開サーバーまで進めます。Windows では `setup.bat` のあと `.\server.ps1` を使います。コンテナとパネルは[サーバーをホストする](/learn/godot/hosting#コンテナで動かす)で扱います。
+
+サーバーツールにはゲームが同梱されていません。各ゲームは署名されたパックで、サーバーがコンテンツオリジンからインストールします。どれを使うかは次のセクションで選びます。
+
+## `cfg/server/` だけを編集する
+
+<Callout type="warning" title="addons/、content/、ゲーム、cfg/ のほかの部分は絶対に編集しない">
+アップグレードで置き換えられるか、同梱の既定値なので、変更は失われます。調整するものはすべて `cfg/server/` に置いてください。アップグレードはそこに手を付けません。
+</Callout>
+
+各アドオン（パーティーシステム、マップローテーション、投票）には、`-` を `_` に置き換えた名前のフォルダーがあります。`gs-party` は `gs_party` です。設定は 4 か所に置けます。弱い順に次のとおりです。
+
+| レイヤー | フォルダー | 書く人 |
+| --- | --- | --- |
+| アドオンの既定値 | `cfg/addons/<addon>/` | アドオン |
+| ゲームの既定値 | `cfg/game/<game>/<addon>/` | ゲーム |
+| **あなたのサーバー** | `cfg/server/addons/<addon>/` | **あなた** |
+| **あなたのサーバーの 1 ゲーム** | `cfg/server/game/<game>/<addon>/` | **あなた** |
+
+最も強いレイヤーが勝ち、変わるのは書いたキーだけです。ほかの設定は既定値のままです。
+
+### スキーマから実行時までの全順序
+
+すべての情報源を通して、設定は弱いものから強いものへ次の順で決まります。
+
+1. **スキーマ**：アドオンのコード内の既定値
+2. **アドオン**階層 `cfg/addons/<addon>/`
+3. **ゲーム**階層 `cfg/game/<game>/<addon>/`
+4. **サーバー**階層 `cfg/server/…`（あなたのもの）
+5. **環境変数**（`TMC_*` と `GS_*`）
+6. **コマンドライン**
+7. **実行時**の変更（コンソールコマンドや rcon など）
+
+`TMC_*` は独立したレイヤーではありません。各変数は対応するランチャー引数になるため、YAML より優先されます。編集できる `cfg/` がないコンテナやパネル向けです。
+
+<Callout type="warning" title="秘密情報はファイルのみ">
+パスワードとキーは、環境変数からも argv からも受け付けません（`--rcon-password` は即座に拒否されます）。どちらもプロセス一覧で見えるからです。`cfg/server/` 配下のファイルに置いてください。
+</Callout>
+
+### 具体例
+
+**設定を変える。** パーティーの席を 30 秒保持するには、`party_seat_hold_sec: 30` を書いた `cfg/server/addons/gs_party/party.yml` を作ります。
+
+**リストを置き換える。** マップローテーションのようなリストファイルは、あなたのファイルで丸ごと置き換わります。「まさにこのマップだけ」にしたい場合はこれが望む動きです。`cfg/server/addons/gs_map/maps.yml` を作り、そのマップだけを列挙します。
+
+**リストに追加する。** ファイルの先頭に `merge: true` を書くと、下のリストを置き換えずに追加します。`remove:` はエントリを取り除きます。
+
+```yaml
+merge: true
+remove: [dm_old_map]
+maps: [dm_new_map]
+```
+
+**1 つのゲームだけ変える。** ファイルを `cfg/server/game/<game>/<addon>/` に置きます。たとえば `cfg/server/game/game-fatal-contact/gs_map/maps.yml` です。同じマシンのほかのゲームには影響しません。
+
+<Callout type="info" title="古いパスは 2026-12-31 まで読み込まれます">
+`cfg/party.yml` のような平置きファイルと、古い `cfg/server/<addon>/` フォルダーはどちらもまだ動作し、移動先を示す WARN がファイルごとに 1 件出ます。新しいファイルがあると、古いほうは丸ごと無視されます。2026-12-31 を過ぎると古いパスは無視されます。
+</Callout>
+
+### どのレイヤーが勝ったか
+
+`data/from_yaml.cfg` は起動のたびに書き出され、あなたのファイルがどう解釈されたかそのものです。サーバーが知らないキーは起動時に不明として一覧表示されますが、起動を止めることはありません。新しいバージョンの設定を理由に起動を拒むのは、無視するより悪いからです。
+
+## インストールするものを選ぶ
+
+このサーバーがインストールするアドオンリポジトリとゲームやパックは、あなたが管理するデータで、2 つのファイルにあります。
+
+- `cfg/server/content/addons.yml`：アドオンリポジトリ
+- `cfg/server/content/games.yml`：ゲームとパック
+
+（`cfg/content/` も使えますが、2 つのうち弱いほうです。）何も書かなければ同梱の既定値が使われます。
+
+```yaml
+merge: true            # absent or false: your file IS the list; true: added to the default
+remove: [gs-voice]    # ids dropped after the lists are merged
+entries:
+  - gs-core                      # a git repository
+  - gs-vote@v0.2.1               # pinned to a tag or commit
+  - repo: game-fatal-contact
+    pin: v1.0.0
+    content: arena                # games.yml only: the content directory
+    maps: [dm_one, dm_two]        # the rotation, in this order
+    rotation: sequential          # sequential, random or vote
+  - pack: gamemann/surf_mesa      # a gs-cloud pack id
+    pin: 1.2.0
+```
+
+- **pin** は書かれたとおりに尊重されます。pin のないエントリはオリジンの最新に追従します。
+- **パック**は引き続き [gs-cloud](/learn/godot/addons/gs-cloud) が署名を検証します。リストは何を取得するかを示すだけで、何を信頼するかは決めません。
+- ローテーションの指定がなければ、ゲームはインストール済みマップを名前順に回し、複数のゲームは `games.yml` の順に回ります。重みやマップごとの設定を持つ `maps.yml` のローテーションファイルがあれば、そちらが優先されます。
+- 不正なエントリ（`repo` と `pack` が両方あるかどちらもない、名前にパスが含まれる、pin に奇妙な文字がある）は、ファイル名とエントリ番号を示して失敗します。
+
+<Callout type="info" title="games.list は廃止されました">
+プロジェクトルートの古い `games.list` は、`games.yml` がなければ 2026-12-31 まで WARN 1 件を出して動作します。`cfg/server/content/games.yml` に移してください。
+</Callout>
+
+## リリースに追従する
+
+サーバーのアドオンは、誰かが思い出して再インストールしたときではなく、より新しい lock で再起動されたときに更新されます。動作は `TMC_AUTO_UPDATE`（または `--auto-update`、パネルの「Update addons automatically」）で決まります。`when-needed`（既定）はブランチ上の lock か固定された Web シェルが動いたときに更新し、`always` は起動のたびに更新し、`never` は更新しません。ゲームが lock より新しいアドオンを必要とする場合、インストーラーは拒否し、ランチャーが自身を一度更新して再試行します。lock とシェルを公開する仕組みは[リリース](/learn/godot/releasing)を参照してください。
+
+<Related>
+- [サーバーをホストする](/learn/godot/hosting)
+- [ツール：TMC のサーバーツール](/learn/godot/tooling#tmc-のサーバーツール)
+- [リリース](/learn/godot/releasing)
+- [規約：階層化された設定](/learn/godot/conventions)
+- [サイトにサーバーを掲載する](/learn/servers/listing)
+</Related>

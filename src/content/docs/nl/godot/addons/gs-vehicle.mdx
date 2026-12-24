@@ -1,0 +1,118 @@
+---
+title: gs-vehicle
+description: "Voertuigen om te besturen, in mee te rijden en vanuit te schieten: een catalogus, rijgedrag als gelaagde configuratie, zitplaatsen als data, drie chassistypes, een automatische piloot en een uitstap die een sweep is in plaats van een constante."
+navTitle: gs-vehicle
+order: 350
+badge: new
+keywords:
+  - "vehicle"
+  - "vehicles"
+  - "car"
+  - "driving"
+  - "seats"
+  - "hover"
+  - "autopilot"
+  - "handover"
+source:
+  - dev02:godot/gs-vehicle/README.md
+---
+
+`gs-vehicle` dekt voertuigen die een game kan besturen, bemannen en waaruit geschoten kan worden: een catalogus, rijgedrag als gelaagde configuratie, zitplaatsen als data en de overdracht tussen de eigen controller van een speler en het voertuig.
+
+Vereist `gs-core`.
+
+## Gebruik
+
+```gdscript
+var vehicles := GSVehicleSpawner.new()
+vehicles.authoritative = true                  # on the server only
+vehicles.catalogue = catalogue
+vehicles.world_ref = GSNodeRef.of_path(^"../World")
+
+# Where the game stops the player's own controller and moves their camera.
+vehicles.ride.on_seated = _player_got_in
+vehicles.ride.on_unseated = _player_got_out
+
+add_child(vehicles)
+
+var jeep := vehicles.spawn(&"jeep", at, &"alice")
+vehicles.ride.enter(jeep, &"alice", alice_node)
+
+# Every simulated tick:
+vehicles.set_command(jeep.instance_id, &"alice", command)
+vehicles.tick(delta)
+```
+
+<Details title="Voorbeeld: een definitie met twee zitplaatsen">
+
+```gdscript
+var jeep := GSVehicleDef.make(&"jeep", "res://vehicles/jeep.tscn")
+
+var driver := GSVehicleSeat.make(&"driver", true)
+driver.seat_offset = Vector3(-0.4, 0.9, -0.4)
+
+var gunner := GSVehicleSeat.make(&"gunner")
+gunner.may_fire = true
+gunner.attach_path = ^"Turret"
+
+jeep.seats = [driver, gunner]
+jeep.tunables = handling          # a GSConfig: retunable in a file
+catalogue.add(jeep)
+```
+
+</Details>
+
+## Het lastige deel is de overdracht
+
+Een speler in een voertuig is een speler wiens controller moet stoppen met simuleren, wiens camera bij het voertuig hoort, wiens collision die van het voertuig is en die bij het uitstappen weer op een geldige plek moet worden gezet, terwijl het voertuig mogelijk ondersteboven ligt, tegen een klif staat of met 30 m/s beweegt.
+
+<Callout type="warning" title="De uitstapplek is een query, geen constante">
+Een zitplaats draagt kandidaatposities in volgorde van voorkeur, `GSVehicleRide` veegt op elk een capsule ter grootte van een lichaam en **weigert het uitstappen** als er geen vrij is. Weigeren is het juiste antwoord; een game die de speler toch teleporteert, is er een waarin spelers buiten de map raken.
+</Callout>
+
+Rigid-body-simulatie is niet reproduceerbaar tussen machines, dus voertuigen zijn server-autoritatief en worden niet voorspeld: een correctie op iets dat een speler bestuurt voelt veel slechter dan latency. De client van een bestuurder interpoleert de gerepliceerde transform, wat de snapshotfrequentie verbergt zonder physics te verzinnen.
+
+De rotatie gaat over als **één** eigenschap, `net_orientation`, van gs-nets quaterniontype: tussen snapshots geslerpt en als smallest-three ingepakt. Voorheen waren het vier gehele componenten, die een interpolator als discreet behandelt en halverwege omschakelt, dus elke toeschouwer zag de carrosserie op de snapshotfrequentie verspringen terwijl de positie gleed. Het eigen netscript voor voertuigen van een game declareert `var net_orientation: Quaternion`; de eigenschap wordt met een string genoemd, dus gs-vehicle noemt nog steeds geen klasse van gs-net.
+
+## Drie chassistypes, en je eigen
+
+| | |
+| --- | --- |
+| `WHEELED` | Godots `VehicleBody3D`, met de tunables op zijn wielen geschreven. |
+| `HOVER` | De eigen raycast-vering van deze addon op een gewone `RigidBody3D`: een hovercraft, een skiff, een schuit. |
+| `CUSTOM` | De game bestuurt het; gs-vehicle beheert de zitplaatsen en de boekhouding. |
+
+Al het andere is een subklasse van `GSVehicleChassis`, aangeduid met een **pad**, zodat een gemounte [gs-cloud](/learn/godot/addons/gs-cloud)-pack er een kan leveren.
+
+<Callout type="warning" title="Twee gemeten feiten over Godots voertuig">
+Bevestigd in de broncode van de engine en door het te draaien:
+
+- **Een positieve `engine_force` drijft een `VehicleBody3D` langs +Z aan**, het tegenovergestelde van de voorwaartse richting van `Node3D`, van `look_at` en van elke andere conventie in deze familie. Een op de voor de hand liggende manier gebouwde auto rijdt achteruit terwijl elk getal erover klopt.
+- **Een positieve `steering` draait naar links.**
+
+`GSVehicleCommand` gebruikt de conventies van de familie en `GSVehicleWheeled` vertaalt één keer, zodat geen game dat hoeft te doen.
+</Callout>
+
+## Remmen zijn krachten (API-niveau 2)
+
+`brake_force` en `handbrake_force` in `GSVehicleTunables` zijn newtons, toegepast als kracht maal de physics-stap op elk wiel (`GSVehicleWheeled.step_seconds()`), zodat massa en afstand iets betekenen. Vóór niveau 2 las Godot ze als een impuls per stap, dus een eerder gebouwde pack compileert en draait nog steeds, maar zijn remmen betekenen nu wat hun cijfers zeggen: stel hem opnieuw af. `linear_damp` wordt in vervangmodus op de body geschreven, dus het is de volledige demping en niet iets dat bij die van het project komt. `handbrake_grip_fraction` (standaard 1.0, geen verandering) laat een handrem slippen. `GSVehicleCommand.brake_then_reverse()` is de opt-in enkele toets die remt zolang de auto nog rijdt en daarna achteruit gaat (onder `STOPPED_BELOW`).
+
+## Rijden zonder persoon
+
+```gdscript
+var driver := GSVehicleDriver.new()
+driver.target_speed = 16.0
+driver.set_route(PackedVector3Array([checkpoint_a, checkpoint_b, depot]))
+
+jeep.autopilot = driver          # the spawner's tick drives it from here
+```
+
+Hij stuurt in het eigen referentiekader van het voertuig (een auto in een hellende bocht is gekanteld, en een wereld-yaw is de verkeerde vraag), remt voor bochten in plaats van alleen gas los te laten, mindert vaart naar het laatste waypoint en merkt wanneer hij gas vraagt en nergens komt, en rijdt dan achteruit weg met het stuur de andere kant op.
+
+Hij zoekt geen paden: de route komt uit de graaf van [gs-npc](/learn/godot/addons/gs-npc), een spline of vier punten in een configuratiebestand. Een persoon op de bestuurdersstoel wint altijd; een automatische piloot wordt alleen geraadpleegd voor een voertuig dat niemand bestuurt.
+
+<Related>
+- [gs-player-controller](/learn/godot/addons/gs-player-controller): de controller die een overdracht stopt
+- [gs-npc](/learn/godot/addons/gs-npc): waar een route vandaan kan komen
+- [gs-physics](/learn/godot/addons/gs-physics): de indeling waaronder een voertuig botst
+</Related>

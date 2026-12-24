@@ -1,0 +1,103 @@
+---
+title: "ファイル"
+description: "API でのファイルアップロード。2 つのリクエスト形式、サイズ上限、アップロード時のリリースへの添付について説明します。"
+order: 40
+source:
+  - docs/api/public-content-api.md
+---
+
+```
+POST   /api/content/file        upload
+GET    /api/content/file/{id}   metadata + CDN URL
+PUT    /api/content/file/{id}   update title / description
+PATCH  /api/content/file/{id}   same as PUT
+DELETE /api/content/file/{id}   delete the object and its row
+```
+
+ファイルは常にキーのユーザーが所有し、ユーザーごとの名前空間に置かれます。
+
+| 上限 | 標準アカウント | Supporter 以上 |
+| --- | --- | --- |
+| 1 ファイルあたり | 20 MB | 1 GB |
+| 1 リクエストのファイル数 | 20 | 20 |
+
+これはブラウザーのアップローダーと同じ枠です。仕組みは異なります。ブラウザーはストレージへの直接アップロードを事前署名しますが、**API はバイト列そのものを受け取る**ため、アップロード用の認証情報が渡されることはありません。
+
+## multipart/form-data
+
+通常の方法です。フィールド名が何であれ、ファイルパートはすべて取り込まれます:
+
+```bash
+curl -X POST https://api.moddingcommunity.com/api/content/file \
+  -H "Authorization: Bearer $TMC_TOKEN" \
+  -F "file=@dist/mod.zip" \
+  -F "file=@dist/readme.txt"
+```
+
+マルチパートは、ファイルが 1 つでも**必ず配列で応答します**:
+
+```json
+{
+  "data": [
+    {
+      "id": "…",
+      "key": "uploads/public/…/mod.zip",
+      "type": "FILE_ZIP",
+      "size": 1024,
+      "title": "mod.zip",
+      "description": null
+    }
+  ]
+}
+```
+
+ファイルパートがちょうど 1 つの場合は、`title` と `description` フィールドも送れます。複数の場合はフィールドが曖昧になるため、各ファイルはファイル名がタイトルになり、後から `PUT /api/content/file/{id}` で設定します。
+
+## 生のバイト列
+
+ボディが**そのまま**ファイルです。シェルスクリプトから呼ぶのに最も手軽です:
+
+```bash
+curl -X POST "https://api.moddingcommunity.com/api/content/file?name=mod.zip" \
+  -H "Authorization: Bearer $TMC_TOKEN" \
+  -H "Content-Type: application/zip" \
+  --data-binary @dist/mod.zip
+```
+
+名前は `x-file-name` ヘッダーか `?name=` から取られます。`?title=` と `?description=` は任意です。
+
+この形式は配列ではなく**単一のオブジェクト**を返します。この違いは回避すべき不整合ではありません。呼び出し側がどちらの形式を使ったかを判別できる手がかりです。
+
+## リリースへの添付
+
+`releaseId` を渡すと（どちらの形式でもクエリパラメーター、またはマルチパートのフォームフィールドとして）、アップロード作成時にリリースへ添付します:
+
+```bash
+curl -X POST "https://api.moddingcommunity.com/api/content/file?releaseId=42" \
+  -H "Authorization: Bearer $TMC_TOKEN" -F "file=@dist/mod.zip"
+```
+
+<Callout type="warning" title="リリースへの添付は親アイテムの編集です">
+リリースはコンテンツアイテムに属するため、**親のアセット、MOD、サーバーへの書き込み権限**が必要です。リリースを作成しただけでは足りません。何かがストレージに届く*前に*権限が確認されます。
+</Callout>
+
+もう 1 つの方法は、先にアップロードしてからリリースのリレーションで id を参照することです。リリースのファイル一式を差し替える場合はこちらが適しています:
+
+```bash
+curl -X PUT https://api.moddingcommunity.com/api/content/asset/10/releases \
+  -H "Authorization: Bearer $TMC_TOKEN" -H "Content-Type: application/json" \
+  -d '[{ "id": 5, "version": "1.0.1", "files": ["<file-id>"] }]'
+```
+
+## ファイルの読み取り
+
+`GET /api/content/file/{id}` は行と、CDN から組み立てた `url` を返します。CDN が設定されていない場合は `null` です。
+
+## ストレージが利用できない場合
+
+`503` は、このデプロイにオブジェクトストレージが設定されていないことを意味します。リクエスト側の問題ではありません。
+
+<Related>
+- [リリースとファイル](/learn/content/relations/releases)
+- [リレーション](/learn/api/content/relations)
+</Related>

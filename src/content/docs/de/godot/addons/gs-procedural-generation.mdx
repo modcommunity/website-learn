@@ -1,0 +1,93 @@
+---
+title: "gs-procedural-generation"
+description: "Generierte Level als geordnete Abfolge deterministischer Schritte über ein Dokument: Räume, Höhlen, Gänge mit absichtlichen Schleifen, Marker und ein Validator, der eine Karte ablehnt, die niemand beenden könnte."
+navTitle: "gs-procedural-generation"
+order: 470
+badge: new
+keywords:
+  - "procedural"
+  - "generation"
+  - "levels"
+  - "rooms"
+  - "caves"
+  - "corridors"
+  - "seed"
+  - "validator"
+  - "flood fill"
+source:
+  - dev02:godot/gs-procedural-generation/README.md
+---
+
+`gs-procedural-generation` erzeugt ein Level als **Dokument** (ein Raster, eine Liste von Räumen, eine Liste von Verbindungen und eine Liste von Markern) und überlässt das Bauen dem Spiel.
+
+Benötigt `gs-core`.
+
+## Warum ein Dokument statt eines Szenenbaums
+
+Ein Generator, der unterwegs Nodes instanziiert, lässt sich nicht zwischen zwei Maschinen vergleichen, nicht von einer Suite prüfen, nicht von einem 2D- und einem 3D-Spiel teilen und nicht auf halbem Weg anhalten. Mit `GSProcGenDoc` zu arbeiten, bringt stattdessen vier Dinge, in der Reihenfolge ihrer Bedeutung:
+
+- **Zwei Peers einigen sich durch den Vergleich eines Hashes.** Ein Seed und ein `fingerprint()`, keine Karte.
+- **„Ist es schaffbar?“ ist eine Frage, die man stellen kann.** Es ist ein Flood Fill über ein Raster.
+- **Ein Generator, zwei Dimensionen.** Ein Spiel in Draufsicht liest das Raster als Kacheln, ein Ego-Spiel extrudiert es.
+- **Es kann über mehrere Frames erzeugt werden**, ohne dass jemand in eine halb gebaute Welt läuft.
+
+## Verwendung
+
+```gdscript
+var p := GSProcGenPipeline.new()
+p.width = 64
+p.height = 64
+p.add(rooms).add(corridors).add(spawns).add(validate)
+p.seed_source = rng                       # optional; takes the session's seed
+
+var res := p.generate(seed)
+if res.ok:
+    build(res.value as GSProcGenDoc)
+```
+
+Oder auf Frames verteilt, Schritt für Schritt im Hauptthread, denn ein Web-Template ohne Threads ist der Normalfall. Der verteilte und der blockierende Lauf erzeugen exakt dieselbe Karte, und genau das macht das Verteilen zu einem Implementierungsdetail.
+
+<Details title="Beispiel: der verteilte Lauf">
+
+```gdscript
+runner.pipeline = p
+runner.finished.connect(_build)
+runner.begin(seed)
+```
+
+</Details>
+
+## Der Validator
+
+Generieren ist leicht. Das Problem ist Generieren, das keine unspielbare Runde erzeugen kann. Eine Höhle aus einem zellulären Automaten hat *bauartbedingt* abgeschlossene Taschen; ein Raumplatzierer kann einen Start zumauern, den er vorher ausgehoben hat; ein verstreutes Ziel landet bei etwa jedem dreißigsten Seed in einer Kammer ohne Tür. Jeder dieser Fälle ist für jede andere Art von Prüfung unsichtbar: Die Karte ist wohlgeformt, die Anzahlen stimmen, die Räume haben die richtige Größe, und ein Spieler läuft hinein und kann nicht fertig werden.
+
+```gdscript
+var check := GSProcGenValidate.new()
+check.from_kind = &"spawn"
+check.min_connected_fraction = 0.6     # connected AND not mostly wasted
+check.fill_unreachable = true          # usually better than failing
+```
+
+<Callout type="info" title="Ein Fehlschlag wird mit einem gemischten Seed wiederholt, nicht mit dem nächsten">
+`seed + 1` ist die Welt von jemand anderem, also würde ein Fehlschlag bei Seed 41 einem Spieler stillschweigend die Karte geben, die Seed 42 hätte erzeugen sollen.
+</Callout>
+
+## Jeder Schritt zieht aus seinem eigenen Strom
+
+Bei einem gemeinsamen Generator verschiebt das Einfügen eines Schritts jede spätere Zufallszahl, sodass ein zusätzlicher Durchgang zum Verstreuen von Geröll das Raumlayout ändert. `GSProcGenRandom` leitet durch Hashen eines Namens einen Kindstrom ab, und zwei Kinder stören sich nie.
+
+`GSProcGenRandom` besteht aus den Namen dieses Addons (`stream(name)`, `at(index)`) über dem `GSRandomStream` von [gs-core](/learn/godot/addons/gs-core#reproduzierbarer-zufall), der jede Zahl zieht; `core()` erreicht den zugrunde liegenden Strom. Früher hatte es eine eigene Kopie des Mischers. Ein Vergleich beider über mehrere Seeds ergab, dass sie identisch sind, also änderte sich für keinen Seed die Karte, als daraus ein Wrapper wurde, und es sollte nie wieder einen eigenen Mischer bekommen. Was ein Aufrufer liefert, ist der **Seed**, über eine per Duck Typing erkannte `seed_source` mit einer Methode `seed_for(name)`.
+
+## Ein Spannbaum ist ein schlechtes Level
+
+`GSProcGenConnect` baut einen minimalen Spannbaum (die billigsten Gänge, die ein zusammenhängendes Stück garantieren) und fügt dann `extra_loops` weitere hinzu. Ein Baum hat zwischen zwei Räumen genau eine Route, also ist jeder Kampf ein Gang, jeder Rückzug der Weg, den man kam, und die Karte liest sich als Abfolge statt als Ort.
+
+<Callout type="info" title="`to_ascii()` ist mehr wert, als es aussieht">
+Jeder Generatorfehler, den diese Art von Code hat, ist in zehn Zeilen Text sichtbar und in jeder Zusicherung unsichtbar, die keine ausgibt. Gib die Karte aus, wenn eine Prüfung fehlschlägt.
+</Callout>
+
+<Related>
+- [gs-core](/learn/godot/addons/gs-core#reproduzierbarer-zufall) — die geseedeten Ströme der Sammlung und eines der Dinge, die `seed_source` sein kann
+- [gs-map](/learn/godot/addons/gs-map) — Karten als Inhalt, die handgebaute Hälfte
+- [gs-npc](/learn/godot/addons/gs-npc) — Navigation über eine per Code gebaute Karte
+</Related>

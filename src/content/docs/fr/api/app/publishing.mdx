@@ -1,0 +1,135 @@
+---
+title: "Publier des packs"
+description: "La publication en trois étapes qu'un outil effectue pour mettre un pack de contenu de jeu sur le site : réserver une version, téléverser, puis indiquer si cela a fonctionné."
+navTitle: "Publier des packs"
+order: 55
+badge: new
+keywords:
+  - "upload"
+  - "publish"
+  - "pack"
+  - "content id"
+  - "namespace"
+  - "version"
+  - "CLI"
+  - "gs-cloud"
+  - "quota"
+source:
+  - src/app/api/app/v1/packs
+  - src/lib/uploads/publish.ts
+  - src/lib/uploads/policy.ts
+  - src/lib/content/pack-id.ts
+---
+
+<Endpoint method="POST" path="/api/app/v1/packs" auth="Device or CLI token">
+Le point de terminaison de l'outil de publication. Trois actions sur une seule route.
+</Endpoint>
+
+La route est limitée à 60 par minute, et `claim` a sa propre limite de 10 par minute, persistante (`429 rate_limited`). Le corps est `{ "action": "claim" | "complete" | "fail", … }`, et chaque réponse est l'enveloppe habituelle `{ ok, data }`.
+
+<Callout type="warning" title="Derrière un interrupteur livré désactivé">
+La publication dépend du réglage `uploads.packsEnabled` et répond **`503`** tant qu'un opérateur ne l'a pas activée. Le site écrit bel et bien les octets (une tâche de worker construit le pack signé à partir des fichiers de la release), mais un claim prend un numéro de version définitivement ; un opérateur ne l'active donc qu'une fois le bucket des jeux et la clé de signature configurés et une publication d'essai réussie. D'ici là, la [page Game uploads](#gérer-vos-packs) continue de lister ce qui existe déjà.
+
+`503` plutôt que `404`, à dessein : le point de terminaison existe, et un outil de publication doit dire « pas encore » plutôt que « commande inconnue ».
+</Callout>
+
+## Trois actions, car une publication n'est pas une seule requête
+
+`claim` prend la version, puis l'outil téléverse, puis `complete` ou `fail` clôt le tout. Elles forment une transaction étalée sur la durée d'un téléversement, et l'étape du milieu est la lente : décompresser une archive, hacher chaque fichier, signer un manifeste. Le numéro de version doit être **le nôtre** avant que cela commence.
+
+<Params>
+  <Param name="claim">
+    Prend `version` (jusqu'à 64 caractères), `fileCount`, `byteSize` et soit `repoName` (jusqu'à 64), soit un `assetId` pour publier sous le nom de cet asset, et éventuellement un `releaseId`. Renvoie `{ id, contentId }` : l'id de la ligne et l'id de contenu résolu. La ligne est créée **en attente** et détient la version dès cet instant.
+  </Param>
+  <Param name="complete">
+    Prend l'`id` de la ligne, les `fileCount` et `byteSize` finaux, un `manifestSha` facultatif et une nomenclature `contains` facultative (200 entrées au plus ; chaque clé jusqu'à 200 caractères et chaque valeur jusqu'à 64). Marque le pack comme prêt et répond `{ id, status: "READY" }`.
+  </Param>
+  <Param name="fail">
+    Prend l'`id` de la ligne et une chaîne `error`. Clôt le claim comme échoué (`error` fait de 1 à 500 caractères) et répond `{ id, status: "FAILED" }` ; la version reste consommée.
+  </Param>
+</Params>
+
+<Callout type="info" title="Un outil qui meurt en plein téléversement laisse une ligne en attente">
+C'est le bon résultat, pas une fuite. L'autre option serait de donner ce numéro de version à la tentative suivante alors que la première y téléverse encore : deux publications faisant le même travail, l'une le jetant, et la perdante ayant déjà consommé le stockage.
+</Callout>
+
+## Ce qu'est un id de contenu
+
+`<owner>/<repo>`, et c'est un **élément de chemin dans le client du joueur** : un pack est monté sous `res://<mount_root>/<content_id>/<version>/`, et son manifeste est récupéré depuis `{base}/{content_id}/manifest.json`.
+
+Chaque segment compte au plus 64 caractères parmi les minuscules alphanumériques, `-` et `_`, et doit **être égal à son propre slug**, ce qui exclut `_foo`, `foo_`, `a__b` et `__x__`. Ceux-ci passent un simple test de jeu de caractères puis sont refusés par tous les clients qui tentent de les monter.
+
+<Callout type="info" title="Pourquoi le séparateur est une barre oblique et jamais un nom aplati">
+`_` et `-` sont autorisés aussi bien dans un propriétaire que dans un nom, si bien que `alice_bob` est ambigu : c'est `alice_bob` + `x` et aussi `alice` + `bob_x`. Ce n'est pas seulement inélégant, c'est une faille de sécurité : [gs-cloud](/learn/godot/addons/gs-cloud) délimite la clé de signature d'un éditeur par un glob sur l'id, si bien qu'une clé limitée à `alice_*` pourrait signer pour le membre nommé `alice_bob`. Un `/` ne peut figurer dans aucune des deux moitiés, donc `alice/*` est exact.
+</Callout>
+
+Le segment propriétaire `tmc` est réservé au contenu maison, et seule l'équipe peut y publier.
+
+## Les contrôles, dans l'ordre où ils sont posés
+
+La forme, puis la propriété, puis la collision, puis le quota. Dire à quelqu'un qu'il n'a plus d'espace pour un numéro de version déjà pris l'amène à supprimer quelque chose qu'il n'avait pas besoin de supprimer.
+
+Le refus est le `code` en minuscules de l'enveloppe d'erreur (`version_taken`), avec le statut ci-dessous. `claim` et `complete` posent les mêmes questions.
+
+| Refus | Statut | Signification |
+| --- | :-: | --- |
+| `BAD_ID` | 400 | L'id ou la version ne peut pas servir d'élément de chemin. |
+| `NOT_YOUR_NAMESPACE` | 403 | Ce `<owner>/<repo>` appartient à quelqu'un d'autre. |
+| `VERSION_TAKEN` | 409 | Cette version exacte a déjà été publiée. |
+| `RETIRED` | 409 | Cet id a été abandonné après un renommage ; le refus indique le nouveau. |
+| `MOVING` | 409 | Un renommage de ce pack est toujours en cours ; réessayez une fois terminé. |
+| `RACE` | 409 | Un autre claim pour la même version a gagné la course. |
+| `TOO_MANY_FILES` | 413 | Dépasse `uploads.maxFilesPerVersion` pour votre rôle. |
+| `TOO_MANY_VERSIONS` | 413 | Dépasse `uploads.maxVersions` pour cet id de contenu. |
+| `OUT_OF_SPACE` | 413 | Dépasse `uploads.maxBytesPerUser` pour votre rôle. |
+
+Autour de ces contrôles : `unavailable` (503) tant que la publication est désactivée, `bad_request` (400) quand ni `repoName` ni `assetId` n'est fourni ou que l'asset n'a pas de nom utilisable, `not_found` (404) pour un asset ou une publication qui n'est pas la vôtre, `conflict` (409) quand un autre de vos assets publie déjà sous ce nom ou quand `complete` ou `fail` désigne une publication qui n'est plus en attente, et `under_review` (409) quand l'asset ou la release est retenu pour examen, ce qui fait aussi échouer une publication en attente lors de `complete`.
+
+<Callout type="warning" title="Une version n'est jamais republiée">
+Pas « ne devrait pas » : **ne peut pas**. Godot n'a aucune API pour démonter un paquet de ressources ; chaque version a donc son propre chemin et rien n'est jamais remplacé. Réutiliser un numéro reviendrait à avoir deux ensembles d'octets différents pour un même chemin de montage sur des machines qui ont déjà mis le premier en cache.
+</Callout>
+
+Deux détails à connaître sur les quotas. `maxVersions` compte les lignes dans **tous les états sauf supprimée**, y compris les échouées : une ligne échouée détient toujours son numéro de version, et ne pas la compter permettrait de fabriquer des versions en échouant. `maxBytesPerUser` ne compte que les lignes **prêtes** : une ligne en attente n'a encore rien stocké et une ligne échouée ne stockera jamais rien ; les facturer reviendrait à facturer des octets que personne ne détient.
+
+Les mêmes limites sont vérifiées **à nouveau** au `complete`, car les chiffres d'un claim sont une promesse et ceux d'un complete sont ce qui est réellement arrivé.
+
+## Gérer vos packs
+
+**Account, puis Game uploads** affiche une carte par pack (id de contenu) : sa taille totale et les trois versions les plus récentes, avec « View all » pour le reste. La liste est paginée, l'activité la plus récente en premier. La même liste apparaît dans l'onglet Releases d'un asset et dans le panneau Content d'un jeu, limitée à cet élément.
+
+<Params>
+  <Param name="Supprimer">
+    Une version, ou toutes les versions d'un pack. Seuls le propriétaire de l'espace de noms et l'équipe peuvent supprimer : ce sont leurs numéros de version qui sont consommés, et la permission de modifier l'asset n'est pas la permission de supprimer.
+  </Param>
+  <Param name="Renommer">
+    Change l'id du pack et reconstruit chaque version sous le nouveau. Toute personne pouvant modifier l'asset peut renommer son pack ; un pack sans asset (publié depuis la CLI) ne peut être renommé que par son propriétaire. Ce qui change dépend de l'origine du nom : le nom de dépôt de l'asset, un nom de remplacement par archive pour un pack de cartes, ou, pour un pack CLI, l'id seul.
+  </Param>
+</Params>
+
+<Callout type="warning" title="Une version supprimée garde son numéro">
+La suppression retire les fichiers, pas la version : la ligne reste comme pierre tombale, de sorte que `id@version` n'est jamais attribué à d'autres octets. Republier ce numéro est refusé avec `VERSION_TAKEN`. Les versions supprimées ne comptent plus dans votre stockage, `maxVersions` ni le nombre de packs, et une synchronisation de releases n'en republiera aucune dans votre dos.
+</Callout>
+
+La suppression elle-même est mise en file d'attente : la requête marque seulement les lignes et un worker supprime les fichiers ensuite, puis réoriente le `latest.json` du pack (ou le supprime s'il ne reste aucune version). La suppression et le renommage sont refusés tant qu'une version est en attente ou qu'un renommage des packs du même asset est en cours, car chacun écrirait des fichiers que l'autre vient de supprimer.
+
+Un renommage ne supprime pas les fichiers de l'ancien id, et celui-ci est retiré : la CLI qui y publie est refusée avec `RETIRED` indiquant le nouveau. Les serveurs continuent d'installer la version la plus récente de l'ancien id tant qu'on ne les oriente pas vers le nouveau nom.
+
+## Compression
+
+Les fichiers d'un pack sont adressés par leur contenu et mis en cache pendant un an, et les fichiers compressibles (modèles, JSON, scènes, scripts et ressources) sont stockés encodés en gzip et livrés avec `Content-Encoding: gzip`. Vous n'avez rien à faire et le client voit les mêmes octets. Les builds de jeu pour navigateur sont traitées de la même façon avec brotli.
+
+## Identifiants
+
+Un **identifiant CLI**, émis par la même autorisation d'appareil que celle de l'application de bureau : le membre approuve un identifiant nommé dans un vrai navigateur et le révoque depuis la même page Account. `allowCli` est à activation explicite sur toute l'API des applications, et c'est la route qui l'active.
+
+Un identifiant d'**appareil** ordinaire est aussi accepté : c'est ainsi que le formulaire de téléversement du site atteint le même code. Il n'y a volontairement pas de second chemin de publication : la vérification de l'espace de noms et tous les quotas sont au même endroit, et un second point d'entrée qui les sauterait les rendrait purement indicatifs.
+
+<Callout type="info" title="Publier sous un asset">
+Passez `assetId` à la place de `repoName` et le pack est publié sous le nom de cet asset, mais l'asset doit être **le vôtre**. Sans ce contrôle, un id d'asset suffirait pour publier dans l'espace de noms d'un autre. Si l'asset n'a pas encore de nom de dépôt, la première publication en réserve un dérivé de l'asset et l'enregistre ; cette réservation empêche deux de vos assets d'entremêler leurs versions sous un même chemin de montage.
+</Callout>
+
+<Related>
+- [gs-cloud](/learn/godot/addons/gs-cloud) : le client qui monte ce qui est publié ici
+- [Releases et fichiers](/learn/content/relations/releases) : y compris la mise en miroir des releases d'un dépôt
+- [Authentification des applications](/learn/api/app/auth) : l'autorisation d'appareil qui émet l'identifiant
+</Related>

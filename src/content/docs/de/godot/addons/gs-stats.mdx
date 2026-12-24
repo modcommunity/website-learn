@@ -1,0 +1,97 @@
+---
+title: "gs-stats"
+description: "Statistiken pro Spieler, die ein Spiel einmal deklariert (Zähler, Messwerte, Höchst- und Tiefstwerte) und als zusammengefasste Deltas an das TMC-Backbone meldet, unter einer App- oder Server-Integration."
+navTitle: "gs-stats"
+order: 400
+keywords:
+  - "statistics"
+  - "stats"
+  - "counters"
+  - "kills"
+  - "deaths"
+  - "telemetry"
+  - "deltas"
+  - "merge"
+source:
+  - dev02:godot/gs-stats/README.md
+  - dev02:godot/gs-stats/CLAUDE.md
+  - dev02:godot/gs-stats/docs/design.md
+---
+
+Eine Rangliste ist eine sortierte Zahl pro Spieler. Das meiste, was ein Spiel zählt, ist das nicht: Kills, Tode, Sprünge, Meter, gespielte Sekunden, ein Höchsttempo, ein Level. Das sind viele Zahlen pro Spieler, die sich ansammeln.
+
+Benötigt `gs-core`. `gs-auth` ist optional und wird nie importiert.
+
+**Das Einzige, worauf sich alle Beteiligten einigen müssen, ist, wie ein neuer Messwert auf einen alten trifft.** Deshalb deklariert eine Statistik eine *Art* (addieren, ersetzen, höheren behalten, niedrigeren behalten), und diese Regel wird vom zählenden Spiel, vom bündelnden Reporter und von der speichernden Website gleich angewendet.
+
+```gdscript
+var schema := GSStatsSchema.new()
+schema.define(&"kills").publish = true
+schema.define(&"top_speed", GSStatsDef.Kind.BEST, "Top speed").publish = true
+schema.define(&"level", GSStatsDef.Kind.GAUGE)          # kept, never reported
+
+var tracker := GSStatsTracker.new()
+tracker.schema = schema
+tracker.report_to_backbone = true
+tracker.reporter.client = backbone      # gs-auth's GSBackboneClient
+add_child(tracker)
+
+tracker.begin(player_key, display_name) # the SCOPED key, never the account id
+tracker.record(player_key, &"kills")
+tracker.record(player_key, &"top_speed", 41.2)
+tracker.end(player_key)
+```
+
+Alle 30 Sekunden, und noch einmal beim Herunterfahren, sendet der Tracker je Spieler das Delta seit dem letzten Bericht. **Über die Leitung geht ein Delta**, und dadurch können zwei Server denselben Spieler melden, ohne dass einer den anderen überschreibt.
+
+## Die andere Oberfläche
+
+Der Client eines Spielers meldet seine eigenen Werte, mit dem Token des Spielers und ohne jede Integrationsberechtigung in der Nähe:
+
+```gdscript
+var mine := GSStatsClient.new()
+mine.schema = schema
+mine.client = auth_client        # gs-auth's GSAuthClient
+add_child(mine)
+
+mine.record(&"launches")
+var held := await mine.fetch_mine()
+```
+
+Beides landet in **denselben Zeilen**, weil ein Client unter dem Mitgliedsschlüssel für den App-eigenen Scope meldet. Halte alles Wettbewerbsrelevante auf dem Server; diese Oberfläche ist für ein Tagebuch.
+
+## Wo ein Spiel andockt
+
+<Params>
+  <Param name="GSStatsSchema / GSStatsDef">
+    Deklariere jede Statistik einmal: eine id, eine `Kind` (`COUNTER`, `GAUGE`, `BEST`, `LOWEST`), einen Anzeigenamen und `publish`. Eine Statistik mit ausgeschaltetem `publish` bleibt lokal und wird nie gemeldet.
+  </Param>
+  <Param name="GSStatsTracker">
+    Die Server-Oberfläche. `begin`, `record`, `end` und ein Reporter, den du auf einen `GSBackboneClient` richtest.
+  </Param>
+  <Param name="GSStatsClient">
+    Die Spieler-Oberfläche auf `GSAuthClient`.
+  </Param>
+  <Param name="GSStatsValues">
+    Die angesammelte Menge und die Zusammenführung, die `GSStatsDef.merge` definiert.
+  </Param>
+  <Param name="Signale">
+    `recorded`, `refused`, `reported`.
+  </Param>
+</Params>
+
+Ein Server kurz vor dem Beenden hat noch nicht gesendete Deltas. Ein Spiel auf [gs-game](/learn/godot/addons/gs-game) sendet sie, wenn der Server sauber beendet wird; den Prozess zu killen überspringt das. Ein Host, der eigene `GSStatsBoards` platziert, wartet vor dem Beenden mit `await` auf dessen `drain()`.
+
+<Callout type="warning" title="Eine Konto-ID als Spielerschlüssel wird abgelehnt">
+Noch bevor sie den Server verlässt. Der Schlüssel muss die auf den Scope abgeleitete Form sein, siehe [`gs-user`](/learn/godot/addons/gs-user#das-identitätsproblem-und-die-lösung).
+</Callout>
+
+<Callout type="info" title="Die Zusammenführungsregel ist absichtlich doppelt vorhanden">
+`GSStatsDef.merge` im Addon und die Zusammenführung der Website sind absichtlich dieselbe Funktion: Eine Regel, die nur im Spiel lebt, kann die Website nicht auf einen Batch anwenden, und jede Abweichung zwischen beiden ergibt eine falsche Zahl, ohne dass etwas fehlschlägt. Beide Seiten testen sie direkt.
+</Callout>
+
+<Related>
+- [`gs-leaderboard`](/learn/godot/addons/gs-leaderboard): Die Statistik ist die Tatsache, eine Rangliste ist eine Ansicht darauf
+- [Statistik-Katalog als JSON](/learn/godot/stats-deployment): die veröffentlichten Statistiken im Repository halten und in die Website importieren
+- [Integrations-API](/learn/api/integration/stats)
+</Related>

@@ -1,0 +1,100 @@
+---
+title: "Partidas en la nube"
+description: "Los datos guardados de un jugador con sesión iniciada para tu app, almacenados en el sitio y escritos por tu servidor de juego."
+navTitle: "Partidas en la nube"
+order: 56
+keywords:
+  - "cloud save"
+  - "save data"
+  - "progress"
+  - "SAVES_READ"
+  - "SAVES_WRITE"
+  - "if_sha256"
+source:
+  - docs/api/cloud-saves.md
+---
+
+Una partida en la nube es un pequeño documento de texto guardado para un jugador en una app. Tu servidor de juego lo lee cuando el jugador entra y lo escribe mientras juega, así que su progreso lo acompaña a su próxima visita y a otro de tus servidores.
+
+El servidor decide qué se guarda. El token propio de un jugador no puede leer ni cambiar estas partidas, así que puedes fiarte de lo que lees.
+
+## Desde Godot
+
+En un juego construido con [`gs-game`](/learn/godot/addons/gs-game), nombra un espacio en tu módulo de servidor:
+
+```gdscript
+func _cloud_save_slot() -> String:
+    return "main"
+
+func _cloud_save_loaded(session: GSClientSession, payload: Dictionary) -> void:
+    _gold[session.userid] = int(payload.get("gold", 0))    # {} on a first visit
+
+func _gold_changed(session: GSClientSession) -> void:
+    save_to_cloud(session, {"gold": _gold[session.userid]})
+```
+
+`save_to_cloud` devuelve `false` cuando no se guardó nada: el jugador es un invitado o su partida aún no se ha leído. Hasta que se ejecute `_cloud_save_loaded`, trata el progreso del jugador como desconocido, no como cero.
+
+Sin `gs-game`, usa `GSSaveCloud` del addon `gs-save`:
+
+```gdscript
+var opened := await cloud.open(scoped_key)    # the key the site gave you for the player
+if opened.ok:
+    var slots: GSSaveSlots = opened.value
+    slots.save("main", {"gold": 120})
+await cloud.close(scoped_key)                 # they left
+```
+
+Las escrituras se agrupan y se envían cada pocos segundos, cuando el jugador se va y cuando el servidor se cierra. Un servidor al que se mata puede perder los últimos segundos.
+
+## Por HTTP
+
+Usa una credencial de integración con `SAVES_READ` y `SAVES_WRITE`. Un servidor que se [registra](/learn/api/integration/enrolment) obtiene ambos. `player` es la clave con ámbito que el sitio dio a esta credencial cuando el jugador entró, como en los [perfiles](/learn/api/integration/profiles).
+
+<Endpoint method="GET" path="/api/integration/v1/saves" auth="Integration" scope="SAVES_READ">
+`?player=` lista las partidas del jugador. Añade `&key=` para leer una; `save` es `null` cuando no hay ninguna.
+</Endpoint>
+
+<Endpoint method="POST" path="/api/integration/v1/saves" auth="Integration" scope="SAVES_WRITE">
+Guarda `{player, key, text, if_sha256?}`.
+</Endpoint>
+
+<Endpoint method="POST" path="/api/integration/v1/saves/delete" auth="Integration" scope="SAVES_WRITE">
+Borra `{player, key}`.
+</Endpoint>
+
+```json
+{ "player": "<scoped key>", "key": "main", "text": "{\"gold\":120}", "if_sha256": "" }
+```
+
+`key` tiene de 1 a 128 caracteres de `A-Za-z0-9._/-`. `text` es cualquier texto; codifica los datos binarios en base64.
+
+<Callout type="info" title="Envía if_sha256 para que dos servidores no se sobrescriban">
+Pasa el `sha256` que leíste por última vez. Si la partida ha cambiado desde entonces, recibes un `409` `conflict` y no se escribe nada. Una cadena vacía significa «solo si todavía no hay partida».
+</Callout>
+
+## Quién puede acceder a una partida
+
+- La app viene de la credencial, nunca de la petición, así que nadie puede nombrar las partidas de otra app.
+- Una credencial de app usa las partidas de la app.
+- Una credencial de servidor usa las partidas propias de ese servidor. Comparte las de la app solo cuando el propietario de la app permite perfiles compartidos y el servidor participa.
+- Un jugador desconocido da `404` `unknown_player`. Un invitado no tiene clave con ámbito, así que tampoco tiene partidas.
+
+## Límites
+
+El administrador del sitio fija cada límite, y `0` significa ilimitado: el tamaño de una partida, el número de partidas, el tamaño total por jugador y las lecturas y escrituras por minuto por jugador.
+
+| Estado | `code` |
+| --- | --- |
+| `403` | `server_not_allowed` |
+| `404` | `unknown_player` |
+| `409` | `conflict`, `too_many_saves` |
+| `413` | `payload_too_large`, `quota_exceeded` |
+| `429` | `rate_limited`; espera según `Retry-After` |
+
+Reintenta ante un fallo de red, un `5xx` o un `429`. Cualquier otro rechazo vuelve a dar la misma respuesta.
+
+<Related>
+- [Perfiles de jugador](/learn/api/integration/profiles)
+- [Puntos de app](/learn/api/integration/points)
+</Related>

@@ -1,0 +1,82 @@
+---
+title: "API магазина"
+description: "Что принадлежит игроку и что продаётся; это читает игра или её сервер: подписанные права, ключи для их проверки и лента изменений."
+navTitle: "Магазин"
+order: 60
+keywords:
+  - "store"
+  - "entitlements"
+  - "purchases"
+  - "loadout"
+  - "STORE_READ"
+source:
+  - docs/api/store-in-game.md
+---
+
+Игровой сервер читает, чем владеет игрок; он никогда ничего не продаёт. Этим маршрутам нужны [интеграционные учётные данные](/learn/api/integration) с `STORE_READ`.
+
+**Базовый URL:** `https://api.moddingcommunity.com/api/integration/v1`. `player` — это [ключ с ограниченной областью](/learn/api/authentication), выданный вашим учётным данным, а не id пользователя.
+
+<Callout type="warning" title="Маршрута покупки для серверов нет">
+Покупку совершает сам игрок — на сайте или своим игровым токеном. Интеграционные учётные данные никогда не могут тратить, и такой маршрут не планируется.
+</Callout>
+
+## Каталог
+
+<Endpoint method="GET" path="/api/integration/v1/store/items" auth="Integration" scope="STORE_READ">
+`?player=<key>`. Товары, продающиеся сейчас, с отметкой, владеет ли игрок каждым, и его баланс очков.
+</Endpoint>
+
+У каждого товара есть `id`, `store` (например, `app:3`), `key`, `name`, `kind`, `price`, `currency` и `owned`. `points` — это `{enabled, balance, label}`: `balance` равен `null`, пока очки выключены, и `0` для игрока, неизвестного сайту. Учётные данные сервера видят магазин игры и свой; если игра требует одобрения магазинов, неодобренный сервер видит только свой.
+
+## Права владения
+
+<Endpoint method="GET" path="/api/integration/v1/store/entitlements" auth="Integration" scope="STORE_READ">
+`?player=<key>&include=points,loadout`. Что принадлежит игроку, в том числе в виде подписанного токена.
+</Endpoint>
+
+В ответе есть `items`, необязательные `points` и `loadout`, а также `token`, `ttl`, `alg` (`Ed25519`), `publicKey`, `kid` и `keys`. Токен подписывает и очки, и экипировку. Неизвестное слово в `include` даёт `400`; неизвестный игрок ничем не владеет и получает `200`.
+
+<Callout type="warning" title="Проверяйте токен, а не только JSON">
+Проверьте подпись, что `aud` — это область **ваших** учётных данных (см. [`GET /me`](/learn/api/integration#get-me)), что `sub` — тот игрок, о котором вы спрашивали, и что токен не истёк. Он действует около 300 секунд.
+</Callout>
+
+В игре на Godot всё это делает [`GSLoadoutSiteSource`](/learn/godot/addons/gs-store#магазин-сайта-в-игре).
+
+## Ключи проверки
+
+<Endpoint method="GET" path="/api/integration/v1/store/keys" auth="None">
+`{keys: [{kid, alg, publicKey, current}]}`, текущий ключ первым. Кэшируется на 300 секунд.
+</Endpoint>
+
+Запросите их заново, когда токен называет `kid`, которого у вас нет.
+
+## Изменения
+
+<Endpoint method="GET" path="/api/integration/v1/store/changes" auth="Integration" scope="STORE_READ">
+`?since=<cursor>` возвращает игроков, чьи права изменились.
+</Endpoint>
+
+Ответ имеет вид `{ok, cursor, reset, more, players}`. Без `since` он лишь выдаёт начальный курсор. Опрашивайте раз в несколько секунд; если `more` истинно, вызывайте снова сразу. `reset: true` означает, что курсор слишком старый (по умолчанию десять минут, настройка сайта) или из будущего: перечитайте всех подключённых игроков.
+
+## Покупка за игрока
+
+Это маршруты API приложения, вызываемые с сессией устройства самого игрока или веб-токеном игры, но никогда с интеграционными учётными данными.
+
+| Маршрут | |
+| --- | --- |
+| `GET /api/app/v1/store/front?appId=` или `?serverId=` | Витрина, кошелёк и имущество. Вход необязателен. |
+| `POST /api/app/v1/store/purchase` | `{itemId, idemKey, price, currency}`. `201` для новой покупки, `200` для повтора. |
+| `GET /api/app/v1/store/purchases` | История. Только сессия устройства. |
+| `GET` и `PUT /api/app/v1/store/loadout` | Что надето в каждом слоте. Носимые предметы аватара используют `/api/app/v1/avatar/wearables`. |
+
+`currency` — это `POINTS`, `CREDITS` или `APP_POINTS`, а `price` — то, что вы показали игроку, поэтому изменившаяся за это время цена отклоняется с `409`.
+
+<Callout type="warning" title="При ошибке сохраняйте ключ идемпотентности">
+`idemKey` — от 8 до 64 символов из `A-Za-z0-9_-`. После сетевой ошибки или `5xx` повторяйте с **тем же** ключом: новый может списать деньги с игрока дважды.
+</Callout>
+
+<Related>
+- [Очки приложения](/learn/api/integration/points)
+- [`gs-store`](/learn/godot/addons/gs-store)
+</Related>

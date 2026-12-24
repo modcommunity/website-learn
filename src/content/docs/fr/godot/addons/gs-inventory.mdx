@@ -1,0 +1,87 @@
+---
+title: "gs-inventory"
+description: "Un inventaire complet sous forme de document validé par le serveur : conteneurs en grille et à emplacements, piles, poids, équipement et conteneurs imbriqués. Chaque mutation est une op : le format réseau, la pile d’annulation et le refus d’un seul mouvement en découlent."
+navTitle: "gs-inventory"
+order: 270
+badge: new
+keywords:
+  - "inventory"
+  - "bag"
+  - "grid"
+  - "stacks"
+  - "weight"
+  - "equipment"
+  - "containers"
+  - "drag and drop"
+source:
+  - dev02:godot/gs-inventory/README.md
+---
+
+`gs-inventory` est ce qu’il y a en ce moment dans le sac du joueur : conteneurs en grille et à emplacements, piles, poids, emplacements d’équipement et conteneurs imbriqués, modifiés uniquement par des opérations que le serveur peut refuser une par une.
+
+Nécessite `gs-core`. [gs-loadout](/learn/godot/addons/gs-loadout) et [gs-ui](/learn/godot/addons/gs-ui) sont facultatifs et aucun n’est nommé.
+
+## Chaque mutation est une op
+
+```gdscript
+inv.apply(GSInvOp.move(&"backpack", uid, &"belt", Vector2i(0, 0)))
+```
+
+Quatre choses en découlent :
+
+- **La forme réseau.** Un client envoie une op ; le serveur répond oui ou non. Envoyer un *état* oblige le serveur à comparer deux documents pour deviner ce que le joueur prétend avoir fait, et « ce fusil a bougé » et « ce fusil a été détruit et un identique est apparu » donnent le même diff.
+- **Annulation.** Une op nomme ce qu’elle a fait plutôt que l’aspect du résultat.
+- **Refus partiel.** Un mouvement sur dix peut être refusé sans que les neuf autres reviennent en arrière.
+- **Prédiction.** Un client applique en local, envoie, et annule sur un non.
+
+Un gestionnaire prédictif (`authoritative = false`) garde ce qu’il a appliqué sans confirmation, et trois appels le réconcilient avec le serveur :
+
+```gdscript
+inv.confirm(op_dict)                 # the server said yes
+var lost := inv.rollback(op_dict)    # the server said no: undo that op, and only that op
+inv.apply_authoritative(server_op)   # a change the server made: a purchase, a reward
+```
+
+Un retour arrière revient avant l’op refusée et réapplique tout ce qui a été prédit après, pour qu’un refus n’emporte pas un mouvement ultérieur que le serveur va accepter ; ce qui ne s’applique plus est renvoyé et signalé par `dropped`. L’op propre au serveur se place **sous** les prédictions, car ce qui est encore en vol n’a pas été traité. Un mouvement garde son uid, de sorte que le client peut enchaîner sa deuxième op sur l’uid prédit par la première. `validate` demande tout ce qu’`apply` découvrira, place comprise : un ADD dans un conteneur plein est `CODE_QUOTA` avant qu’une boutique ne le facture, et `unlimited_actors` exempte de `ops_per_second` l’acteur sous lequel un serveur donne.
+
+<Callout type="warning" title="La carte d’occupation est dérivée, jamais stockée">
+Une grille tenant une carte des cases et une liste d’objets peut les voir se contredire. `cells_of()` et `occupied_cells()` sont calculés à partir des entrées à chaque appel.
+</Callout>
+
+## Deux problèmes plus durs qu’ils n’en ont l’air
+
+**Déplacer quelque chose d’une case vers la gauche.** Un objet déplacé dans son propre conteneur entre en collision avec lui-même, et la solution évidente (retirer puis placer) perd l’objet si le placement échoue. `fits(..., ignore_uid)` pose la question voulue.
+
+**Imbrication.** Un sac dans lui-même est une boucle infinie dans tout parcours (poids, sauvegarde, dessin, recherche) : le symptôme est un blocage et non un mauvais nombre. `can_nest()` remonte **depuis** la destination avant le mouvement, car un cycle déjà présent ne peut être trouvé par rien qui doive parcourir la structure.
+
+## Comportements à connaître
+
+| La plainte | Ce que fait l’addon |
+| --- | --- |
+| « Il a fait une deuxième pile de cinq à côté de ma pile de cinq » | Un ramassage complète d’abord les piles existantes. |
+| « J’ai glissé vingt sur une pile avec de la place pour cinq et rien ne s’est passé » | Une fusion partielle en déplace cinq et en laisse quinze. |
+| « Mon fusil ne rentre pas alors qu’il y a clairement de la place » | La rotation est essayée à chaque case, pas après un passage entier raté. |
+| « L’ordre de tri change à chaque ouverture » | `sort_custom` n’est pas stable dans Godot : chaque comparaison départage sur l’id. |
+
+## Le panneau pose la même question que le serveur
+
+`GSInvPanel` est une grille construite en code, sans art ni `Theme`, qui utilise le glisser-déposer de Godot plutôt que celui de gs-ui, et fonctionne donc avec l’un ou l’autre.
+
+`_can_drop_data` appelle `manager.validate(op)`. Un panneau ayant sa propre idée de ce qui rentre finira par contredire le serveur, et le joueur verra un mouvement accepté à l’écran puis annulé un aller-retour plus tard.
+
+Le filtrage et le tri relèvent du client : le serveur détient l’inventaire, et un filtre envoyé au serveur coûte un aller-retour par frappe.
+
+## Il rejoint gs-loadout dans un seul fichier
+
+`GSInvLoadoutLink`, par duck typing. La séparation est réelle :
+
+- **gs-loadout** : ce que vous possédez et avez apporté. Permanent, borné, validé contre vos droits avant un match.
+- **gs-inventory** : ce qu’il y a dans votre sac maintenant. Il change toutes les quelques secondes, a une forme, et le serveur doit pouvoir refuser un mouvement.
+
+Aucun sens n’est automatique : savoir si l’inventaire d’une manche mérite d’être gardé est un choix de conception, pas une hypothèse d’addon.
+
+<Related>
+- [gs-loadout](/learn/godot/addons/gs-loadout) · [gs-weapon](/learn/godot/addons/gs-weapon)
+- [gs-economy](/learn/godot/addons/gs-economy) : la question par manche
+- [gs-ui](/learn/godot/addons/gs-ui) : facultatif, jamais nommé
+</Related>

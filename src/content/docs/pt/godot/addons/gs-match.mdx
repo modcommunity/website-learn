@@ -1,0 +1,100 @@
+---
+title: "gs-match"
+description: "O ciclo da partida: aquecimento, contagem regressiva, rounds, pontuação, equipas, autobalanceamento, escolha de spawn e respawn, contados em ticks e movidos por uma chamada."
+navTitle: "gs-match"
+order: 290
+keywords:
+  - "match"
+  - "rounds"
+  - "game mode"
+  - "scoreboard"
+  - "teams"
+  - "autobalance"
+  - "respawn"
+  - "spawn point"
+  - "kill feed"
+  - "warmup"
+source:
+  - dev02:godot/gs-match/README.md
+  - dev02:godot/gs-match/CLAUDE.md
+  - dev02:godot/gs-match/docs/design.md
+---
+
+Uma partida é uma máquina de estados (`WARMUP → COUNTDOWN → LIVE → INTERMISSION → MATCH_END`) e **uma única chamada a move**. Sem `Timer`, sem `_process`, sem relógio de parede.
+
+Requer `gs-core`.
+
+```gdscript
+var match_node := GSMatch.new()
+match_node.rules = GSMatchRules.deathmatch(30)
+match_node.position_fn = func(key): return player_position(key)
+add_child(match_node)
+
+match_node.respawn_due.connect(func(key, spawn, tick):
+    spawn_player(key, spawn.spawn_transform()))
+
+match_node.tick(tick)                       # once per simulated tick
+match_node.report_kill(killer, victim, &"rifle", tick, headshot)
+```
+
+Uma partida que se tica sozinha tica no cronograma do motor, não no da simulação, e um servidor cujo timer de round e netcode discordam do horário produz um round que termina num tick diferente para cada cliente.
+
+O que significa *vencer* vive num recurso `GSMatchRules`. `GSMatch` nunca pergunta que modo está rodando.
+
+## Onde o jogo se conecta
+
+<Params>
+  <Param name="Subclasse de GSMatchRules">
+    `_points_for_kill`, `_round_outcome`, `_round_winner`, `_respawn_delay`. `GSRulesElimination` é um exemplo completo e trata **zero** equipas de pé como fim do round, não como "continuar", porque uma granada que mata o último jogador dos dois lados acontece o bastante, e esperar um lado que não existe mais é um servidor para reiniciar.
+  </Param>
+  <Param name="GSSpawnPoint / GSSpawnSelector">
+    `danger_fn` e `filter_fn` são os dois hooks. A regra padrão é o ponto disponível mais distante da ameaça mais próxima, e ameaças são **só inimigos**: afastar pessoas da própria equipa espalha o esquadrão pelo mapa. Os pontos têm cooldown, o que impede dois jogadores de nascerem um dentro do outro.
+  </Param>
+  <Param name="GSMatch.position_fn" type="Callable">
+    Onde um jogador está. `gs-match` não conhece sua cena.
+  </Param>
+  <Param name="GSTeam / GSTeamManager">
+    Lados, atribuição, autobalanceamento determinístico e `spawn_tag` para cada equipa nascer na própria base.
+  </Param>
+  <Param name="GSScoreboard / GSPlayerScore / GSKillFeed">
+    Quem joga e como vai. O kill feed é **dado, não string formatada**.
+  </Param>
+  <Param name="GSMatchNetSync">
+    O que replicar, sem nomear um tipo do `gs-net`.
+  </Param>
+  <Param name="Sinais">
+    `state_changed`, `round_started`, `round_ended`, `match_ended`, `round_preparing`, `players_released`, `freeze_changed`, `player_added`, `player_left`, `player_idle`, `score_changed`, `team_changed`, `balanced`, `kill_recorded`, `respawn_due`.
+  </Param>
+</Params>
+
+## A contagem posiciona todos e depois solta
+
+Todo round é precedido de uma contagem, alcançada pelo aquecimento e por um intervalo ou fim de partida com jogadores presentes. O round é reiniciado e todos posicionados quando a contagem *começa*; `round_started` em LIVE não posiciona ninguém. O jogo monta o mapa ou layout em `round_preparing(round_number)`, que incrementa o número do round e dispara logo antes do posicionamento, e mantém os corpos parados enquanto `is_frozen()` for verdadeiro (`freeze_during_countdown` das regras; `freeze_changed(frozen)` é a borda, e quem nasce no meio da contagem nasce congelado). `GSMatchNetSync` replica a flag como `net_frozen`, então o cliente segura o próprio jogador sem perguntar ao servidor. `countdown_sec` 0 mantém a ordem antiga (ao vivo e depois posicionar) para jogos que montam o round em `round_started`.
+
+`players_released(tick)` dispara logo antes de `round_started` quando os jogadores foram posicionados numa contagem. A proteção de spawn dada no posicionamento pode acabar dentro do congelamento, então o jogo a rearma aqui, contando deste tick.
+
+`begin_round_now()` inicia um round novo neste tick a partir de qualquer estado exceto ocioso, o que uma troca de mapa precisa. Não emite `round_ended` pelo round substituído, pois foi cancelado, não vencido, e um round encerrado chega ao progresso, conquistas e ao banner "X venceu". Dentro da contagem só entra ao vivo no round preparado, sem segundo reset ou posicionamento. `stop()` na contagem devolve o número do round e limpa a fila de posicionamento.
+
+Um ponto de spawn liberado sob a partida é esquecido em vez de reiniciado. Sem `spawns_ref`, a partida recolhe todo `GSSpawnPoint` sob a cena atual, o que num processo com dois jogos inclui os do outro; reiniciar um ponto liberado derrubava o motor.
+
+## Três modos de falha em torno dos quais foi feito
+
+**Um placar que premia o rage-quit.** Os registos sobrevivem à desconexão e quem reconecta recupera os abates. São indexados por uma chave estável de jogador, **nunca um id de peer**: o id é reatribuído assim que alguém reconecta, e um placar assim dá ao próximo os abates do anterior.
+
+**Duas máquinas que discordam.** Toda decisão de ordem tem desempate explícito: rankings caem na chave de jogador, escolha de spawn no nome do nó, atribuição de equipa no menor id, lotes de respawn numa ordenação. Deixados à ordem de iteração do dicionário, servidor e cliente respondem diferente, e em equipas isso é discordar sobre fogo amigo.
+
+**Um round que não acaba.** Veja `GSRulesElimination` acima.
+
+<Callout type="info" title="Nascer mal é melhor que não nascer">
+Quando todo ponto está em cooldown ou ocupado, o seletor recorre a um plano B e faz alguém nascer mesmo assim. A alternativa é um jogador morto até um ponto liberar, o que num mapa cheio com round curto é o resto da partida.
+</Callout>
+
+<Callout type="warning" title="`respawn_due` só dispara na autoridade">
+Sai da fila de respawn, que roda no servidor, assim como qualquer `player_spawned` que o jogo emita dali. Um cliente espelho esperando um para achar o próprio jogador espera para sempre, e o sintoma engana: o HUD liga por id e funciona, o placar funciona, a conexão está viva, e não há câmera nem mundo. No cliente use o `player_added` do próprio jogo.
+</Callout>
+
+<Related>
+- [`gs-combat`](/learn/godot/addons/gs-combat)
+- [`gs-ui`](/learn/godot/addons/gs-ui): desenha o placar e o feed
+- [game-fatal-contact](/learn/godot/games#game-fatal-contact)
+</Related>

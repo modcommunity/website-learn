@@ -1,0 +1,82 @@
+---
+title: "gs-fx"
+description: "Des effets visuels sous forme de documents : mis en pool, budgétés par image, classés par qualité et éliminés par distance, avec un anneau de decals et un tremblement de caméra calculé comme une valeur que le jeu applique. Un effet ne change jamais la simulation."
+navTitle: "gs-fx"
+order: 460
+badge: new
+keywords:
+  - "fx"
+  - "effects"
+  - "particles"
+  - "decals"
+  - "camera shake"
+  - "flash"
+  - "photosensitivity"
+  - "quality"
+  - "budget"
+source:
+  - dev02:godot/gs-fx/README.md
+---
+
+`gs-fx`, ce sont des effets visuels décrits comme des documents plutôt que des appels `instantiate()` éparpillés : en pool, budgétés, classés par qualité, éliminés par distance et sûrs à abandonner.
+
+Nécessite `gs-core`.
+
+## Un invariant
+
+**Un effet ne change jamais la simulation.** C’est l’image d’une chose déjà arrivée, ce qui rend chaque refus ici sûr : un budget d’image peut en écarter un, un niveau de qualité le refuser, un élagage par distance le sauter, et un client dont le pack de contenu se télécharge encore ne le voit tout simplement pas — et dans aucun cas deux machines ne divergent sur quoi que ce soit d’important.
+
+Ainsi [gs-combat](/learn/godot/addons/gs-combat) possède les dégâts, [gs-effects](/learn/godot/addons/gs-effects) ce qui se passe dans le temps, et celui-ci l’apparence.
+
+## Utilisation
+
+```gdscript
+var fx := GSFxManager.new()
+fx.catalogue = my_catalogue
+fx.world_ref = GSNodeRef.of_path(world.get_path())
+add_child(fx)
+fx.setup()
+
+fx.viewer_position = camera.global_position     # once a frame; culling needs it
+fx.spawn(&"muzzle_flash", muzzle.global_transform)
+fx.spawn_decal(&"bullet_hole", hit)
+fx.shake_at(&"grenade", where)                  # scaled by distance
+fx.flash(&"hurt")                               # capped and rate limited
+fx.advance(delta)
+```
+
+`spawn_2d` accompagne `spawn` au lieu d’élargir sa signature : un appelant qui tient un `Vector2` est un autre appelant.
+
+## Un jeu qui joue lui-même le ping de la balise
+
+Un jeu qui joue le ping via son propre catalogue sonore règle `marker.ping_enabled = false` (niveau d’API 3), avant `add_child` ou suivi de `build()`. Aucune voix n’est créée, et `advance()` renvoie toujours true à chaque impulsion pour que le jeu joue son propre son. Sinon le ping serait entendu deux fois.
+
+## Un niveau de qualité bas, ce sont des effets absents
+
+`min_quality` décide si un effet **existe**, pas son niveau de détail. Diviser par deux les particules de l’effet qui tue l’image ne la sauve pas ; ne pas le créer, si. `frame_budget` est la même idée par image : une grenade dans une foule ne peut pas coûter plus qu’une image. Une demande hors budget évince des effets de `priority` inférieure lancés dans la même image, les plus faibles d’abord et seulement si cela libère assez, jamais un effet déjà à l’écran ; une demande refusée ne retire rien.
+
+## Le tremblement de caméra est une valeur
+
+```gdscript
+fx.advance(delta)
+camera.position = base + fx.shake.offset()
+camera.rotation.z = base_roll + fx.shake.roll()
+```
+
+Il calcule un déplacement sans toucher de caméra, donc une seule implémentation sert un rig 3D, un rig 2D, une caméra spectateur et une suite headless. Deux détails le font lire comme un tremblement et non un défaut : **le traumatisme est mis au carré**, car une décroissance linéaire s’arrête net, et le mouvement est un **bruit échantillonné** plutôt qu’un nombre aléatoire par image, qui serait un tremblotement à la fréquence d’images et paraîtrait différent à 60 et 144 fps.
+
+<Callout type="warning" title="Deux limites d’accessibilité sont imposées ici, pas par l’appelant">
+`shake_scale` doit pouvoir atteindre zéro : le tremblement de caméra est une cause courante de cybercinétose, et il est lu à chaque image, si bien que le désactiver agit immédiatement et non à la carte suivante.
+
+`allow_flashes` est un interrupteur pour le joueur et `flashes_per_second` vaut **trois** par défaut, la recommandation publiée sur la photosensibilité. Les deux sont imposés par le gestionnaire, car l’appelant qui ne les respecte pas est la prochaine fonctionnalité ajoutée et la personne lésée ne peut pas savoir quel effet en est la cause.
+</Callout>
+
+## Les decals forment un anneau
+
+Une liste de decals sans limite croît avec la **manche** et non avec le nombre de joueurs : invisible en test et fatale à la quarantième minute. `max_decals` recycle le plus ancien, et le réduire s’applique au decal suivant ou au prochain `advance()`.
+
+<Related>
+- [gs-audio](/learn/godot/addons/gs-audio) — la même forme, pour ce qu’on entend
+- [gs-effects](/learn/godot/addons/gs-effects) — ce qui se passe dans le temps
+- [gs-combat](/learn/godot/addons/gs-combat) — qui possède les dégâts
+</Related>

@@ -1,0 +1,221 @@
+---
+title: Eigene Statistiken melden
+description: Warum du deine Spielerzahl nicht selbst eintippen kannst, die zwei Wege, dafür vertrauenswürdig zu werden, und die Endpunkte, die ein Server-Plugin nutzt.
+navTitle: Statistiken melden
+order: 30
+source:
+  - prisma/models/spy-info-override.prisma
+  - docs/api/integration-api.md
+---
+
+Spielerzahlen, das Online-Flag, die aktuelle Map, der Spielmodus, die Version und
+die Plattform-Flags sind Dinge, die wir **messen**, nicht Dinge, die ein Besitzer behaupten darf.
+
+Die öffentliche Content-API weigert sich, sie für **alle** zu schreiben, auch für den
+Besitzer und auch für das Team. Ein Server, der sein eigenes `curUsers` eintippen könnte, stünde
+grundlos oben in jeder „beliebteste“-Liste.
+
+## Die zwei Wege, für ein Feld vertrauenswürdig zu werden
+
+### 1. Eine Query-Überschreibung
+
+Das Bearbeitungsformular des Servers hat einen Abschnitt **Query overrides**. Eine einzuschalten tut zwei
+Dinge zugleich, weil es eine Entscheidung ist:
+
+1. der Scanner **hört auf**, das Feld **zu schreiben**, und
+2. die Content-API **beginnt, es zu akzeptieren**.
+
+Du hast die Verantwortung für den Wert übernommen. Wären sich Scanner und API uneinig darüber, wem eine
+Spalte gehört, entstünde ein Feld, das bei jedem Scan zwischen zwei Quellen flackert, deshalb ist es
+ein einziger Schalter.
+
+| Überschreibung | Umfasst |
+| --- | --- |
+| `LIVE_STATS` | `online`, `curUsers`, `maxUsers`, `bots` |
+| `MAP` | Die aktuelle Map |
+| `GAME_MODE` | Den gemeldeten Spielmodus |
+| `VERSION` | Die gemeldete Version |
+| `PLATFORM` | `password`, `secure`, `os`, `dedicated` |
+| `PLAYERS` | Die Spielerliste im Spiel |
+| `NAME`, `APP`, `QUERY_PORT`, `CATEGORY`, `TAGS`, `LOCATION` | Die redaktionellen Felder, die der Scanner ebenfalls ausfüllt |
+
+### 2. Eine Integration
+
+Ein Plugin **auf der Maschine**, das aus erster Hand meldet, widerrufbar, mit Audit-Protokoll.
+Lege eine unter **Dashboard → Integrationen** an, auf den Server beschränkt, mit
+`SERVER_STATS` und/oder `SERVER_USERS`.
+
+Das ist die bessere Wahl, wenn du ein Plugin hast, weil es laufend und ehrlich meldet, statt dich für
+ein Feld verantwortlich zu machen, das du dann von Hand aktuell halten musst.
+
+#### Die Zugangsdaten ohne Einfügen erhalten (Enrollment)
+
+Ein Server, den die Seite bereits listet und den jemand [beansprucht](/learn/servers/listing) hat,
+kann seine Integrations-Zugangsdaten selbst abholen, ohne dass jemand einen Token auf die Maschine kopiert:
+
+1. `POST /api/integration/v1/server/enroll` (ohne Zugangsdaten; jeder darf eines
+   öffnen) mit `{ "host", "ports": [1 to 4 ports] }`; `host` ist optional und höchstens 253 Zeichen lang. Die Antwort enthält eine öffentliche
+   `challenge`, ein geheimes `enrollment`, `rule` (`tmc_enroll`), `server_id`,
+   `query_address` und `expires_at` (zehn Minuten gültig).
+2. Der Server veröffentlicht die Challenge als A2S-Regel `tmc_enroll`.
+3. `POST /api/integration/v1/server/enroll/complete` mit `{ "enrollment" }`.
+   Die Seite fragt die Adresse ab, **die sie für diesen Server bereits gespeichert hat**, nie
+   eine, die die Anfrage nennt, und nur wenn die Challenge dort ist, antwortet sie mit
+   `token`, `scopes` und `server_id`. Ein `202` bedeutet, dass sie die Regel noch nicht gesehen hat:
+   Frage in Kürze erneut.
+
+Die Antwort auf der gespeicherten Adresse beweist, dass du den Server kontrollierst, und der Besitz des
+Geheimnisses beweist, dass du der anfragende Prozess bist; keines allein schließt ab. Ein Server,
+den niemand beansprucht hat, kann sich nicht registrieren. Die Zugangsdaten haben die Scopes, die ein GameSpice-Gameserver
+aufruft, und nicht mehr: `SERVER_STATS`, `SERVER_USERS`, `USER_LOOKUP`, `AVATAR_READ`, `PARTY_READ`, `PARTY_STATE`, `PARTY_SESSION`, `PARTY_STATS`, `STATS_READ`, `STATS_WRITE`, `LEADERBOARD_WRITE`, `RATING_READ`, `RATING_WRITE`, `ACHIEVEMENTS_WRITE`, `PROFILE_READ`, `PROFILE_WRITE`, `SAVES_READ`, `SAVES_WRITE`, `STORE_READ`, `CHAT_READ`, `CHAT_WRITE`, `POINTS_WRITE`, `MODERATION_READ`, `MODERATION_WRITE` und `MAP_DATA_READ`. Erneutes Abschließen **rotiert**: Die Zugangsdaten aus der vorherigen Registrierung dieses Servers werden widerrufen, von Hand erstellte bleiben unberührt.
+
+Keine der beiden Routen nimmt Zugangsdaten an, deshalb ist jede pro Quelladresse begrenzt, und die Zählung ist dauerhaft: `enroll` 10 pro Minute und `enroll/complete` 30. Darüber gibt es ein `429` mit `code: "rate_limited"` und einem `Retry-After`-Header. Ein Body über 4 KB ergibt `413`, und ein Body, der kein JSON ist oder nicht zur Form passt, ergibt `400`. Jeder Fehler trägt einen maschinenlesbaren `code`:
+
+| Status | `code` | Bedeutung |
+| --- | --- | --- |
+| `400` | `no_port` | Die Anfrage nannte keinen Port |
+| `403` | `foreign_listing` | Die Anfrage kam nicht von der Adresse, die der Eintrag abfragt |
+| `404` | `unknown_server` | Die Seite hat keinen Server unter dieser Adresse; füge ihn hinzu und lass ihn zuerst scannen |
+| `409` | `unclaimed` | Niemand hat den Server beansprucht (auch von `complete`, wenn der Claim inzwischen aufgehoben wurde) |
+| `409` | `no_address` | Die Seite hat keine Adresse, die sie für diesen Server abfragen kann |
+| `404` | `unknown_enrollment` | `complete` erhielt ein `enrollment`, das nicht existiert |
+| `409` | `already_completed` | Diese Registrierung hat ihre Zugangsdaten bereits erzeugt; starte eine neue |
+| `410` | `expired` | Die zehn Minuten sind abgelaufen |
+| `202` | `challenge_not_seen` oder `no_answer` | Kein Fehler: Die Seite hat die Regel noch nicht gesehen, `pending` ist `true`; frage in Kürze erneut |
+
+Beide Routen sind **bewusste Handlungen, die am Server protokolliert werden**, wodurch
+„dieser Server hat falsche Zahlen gemeldet“ eine beantwortbare Frage wird.
+
+## Die zwei Endpunkte
+
+Sie liegen **außerhalb** von `/api/integration/v1` (unter
+`/api/content/server/integration/*`), weil ein Server damit über **sich selbst** meldet
+und nicht über eine Party, die auf ihm läuft. Authentifizierung, Scopes,
+Replay-Schutz und Rate Limiting sind identisch mit dem Rest der [Integrations-API](/learn/api/integration).
+
+Beide akzeptieren `POST` und `PUT` und meinen damit dasselbe: Die Operation ist
+idempotent, und welches Verb ein HTTP-Client eines Gameservers zufällig unterstützt, sollte
+nicht entscheiden, ob er melden kann.
+
+Die Zugangsdaten sind an **einen** Server gebunden, daher **nennt keine Payload einen Server**. Ein
+durchgesickerter Token lässt sich nicht auf den Eintrag eines anderen richten. Zugangsdaten, die an etwas anderes gebunden sind, ergeben `400`, und solche, deren Server inzwischen gelöscht wurde, `404`. Jede andere Methode ergibt `405` mit einem Header `Allow: POST, PUT`. Fehlgeschlagene Authentifizierung ergibt die üblichen vagen `401` und `403` der Integrations-API; ein Body ist höchstens 512 KB groß, und unbekannte Felder werden ignoriert statt abgelehnt.
+
+### Statistiken
+
+<Endpoint method="POST" path="/api/content/server/integration/stats" auth="Integration" scope="SERVER_STATS">
+Ein **Patch**: Fehlende Felder bleiben unverändert, sodass ein Plugin die zwei Zahlen, die sich
+bei jedem Tick ändern, senden kann, ohne die anderen erneut zu schicken.
+</Endpoint>
+
+```json
+{
+  "online": true,
+  "curUsers": 18,
+  "maxUsers": 32,
+  "bots": 2,
+  "map": "de_dust2",
+  "gameMode": "competitive",
+  "version": "1.39.5.4",
+  "password": false,
+  "secure": true,
+  "dedicated": true,
+  "os": "LINUX",
+  "vars": { "sv_gravity": "800" },
+  "ts": 1767225600,
+  "nonce": "b6f1c2"
+}
+```
+
+- `map` wird zu einer Map-Zeile der App dieses Servers aufgelöst (oder als solche angelegt), so wie
+  ein Scan es tut, sodass eine selbst gemeldete Map wie jede andere im Map-Browser erscheint.
+- `vars` ersetzt den gesamten Regelsatz. `{}` leert ihn; weglassen lässt ihn unberührt.
+- `online: true` aktualisiert auch `lastOnline`, sodass ein Server, dessen einzige Quelle sein eigenes
+  Plugin ist, von den Filtern für „kürzlich online“ nicht als tot behandelt wird.
+- `lastScanned` wird absichtlich **nicht** angefasst. Das ist der Cursor der Scan-Warteschlange:
+  Von hier aus zu schreiben, würde den nächsten Scan hinausschieben, sodass ein Melder, der später
+  verstummt, einen Server hinterließe, den nichts mehr prüft.
+
+Eine Payload, die kein meldbares Feld setzt, ergibt `400`, kein stilles No-op.
+
+Grenzen: `curUsers`, `maxUsers` und `bots` sind ganze Zahlen von 0 bis 10.000 (ein Wert darüber ist offensichtlich gelogen und wird mit `400` abgelehnt statt gekappt); `map` hat 1 bis 128 Zeichen; `gameMode` und `version` höchstens 64; `os` ist `WINDOWS`, `LINUX` oder `MAC`; `vars` fasst höchstens 1.000 Regeln, jeder Schlüssel höchstens 128 Zeichen und jeder Wert höchstens 1.024.
+
+```json
+{ "ok": true, "applied": ["curUsers", "maxUsers"] }
+```
+
+### Die Spielerliste
+
+<Endpoint method="POST" path="/api/content/server/integration/users" auth="Integration" scope="SERVER_USERS">
+Die **gesamte aktuelle Liste**, absolut statt inkrementell.
+</Endpoint>
+
+```json
+{
+  "users": [
+    { "name": "Player One", "steamId": "76561198000000000", "score": 24, "seconds": 930 },
+    { "name": "Player Two", "score": 11, "seconds": 300 }
+  ],
+  "setCount": true,
+  "ts": 1767225600,
+  "nonce": "9ad3e1"
+}
+```
+
+<Callout type="warning" title="Eine leere Liste bedeutet, dass der Server leer ist">
+Wer in der Liste fehlt, ist getrennt. Kennst du deine Liste gerade nicht,
+**rufe diesen Endpunkt nicht auf**: „Ich weiß es nicht“ und „niemand ist hier“ sind
+verschiedene Antworten, und sie zu vermischen loggt einen ganzen Server aus und wieder
+ein.
+</Callout>
+
+Anders als beim Scan gibt es **kein Kulanzfenster**. Ein Scan toleriert einen fehlenden
+Spieler, weil das Abfrageprotokoll ihn auf einem vollen Server verliert; ein Plugin, das
+die echte Spielerliste aufzählt, hat keinen solchen Fehlerfall.
+
+Eine Liste fasst pro Meldung höchstens **512** Spieler. Jeder braucht einen `name` (1 bis 128 Zeichen) und darf `steamId` (höchstens 32), `score` (innerhalb einer Million in beide Richtungen) und `seconds` (ganze Sekunden, bis zu einem Jahr) enthalten. Die Antwort ist `{ "ok": true, "users": 2, "applied": true }`, wobei `users` die Zahl der erfassten Spieler ist, und eine gedrosselte oder gekappte Meldung ändert sie wie in der Tabelle unten beschrieben.
+
+`setCount` setzt zusätzlich `curUsers` aus der Listenlänge. Es ist **standardmäßig aus**,
+weil ein Protokoll, das seine Spielerliste abschneidet, sonst bei jedem Tick zu wenig zählen würde.
+
+`SERVER_USERS` ist absichtlich ein von `SERVER_STATS` getrennter Scope: Eine Spielerliste
+sind personenbezogene Daten Dritter, und ein Plugin, das eine Spieler*zahl* meldet,
+sollte sie nicht nebenbei benennen können.
+
+## Zeilenbudgets
+
+Sie begrenzen, wie viel jede Meldung hinterlässt, und **jedes davon degradiert,
+statt abzulehnen**: Ein echter, langlebiger Server überschreitet einige davon
+irgendwann, und daraus einen Fehler zu machen, würde eine funktionierende Installation genau
+dann brechen, wenn niemand hinschaut.
+
+| Limit | Standard | An der Obergrenze |
+| --- | --- | --- |
+| Erfasste Spieler pro Server | 100.000 für einen beanspruchten Server (pro Besitzerrolle gesetzt), 50.000 für einen nicht beanspruchten | Bereits erfasste Spieler werden weiter aktualisiert; **neue** Namen werden nicht erfasst. Die Antwort enthält `dropped` |
+| Maps pro Spiel | 2.000 | Eine Meldung mit unbekannter Map lässt den Server auf der bisherigen Map; sie wird **nicht** geleert. Die Antwort enthält `mapSkipped: true` |
+| Abstand zwischen Listenmeldungen | 5s | Angenommen (`200`), aber nicht angewendet: `applied: false`, `throttled: true`, `retryAfter`, `users: 0` |
+
+<Callout type="info" title="Der Listenabstand ist kein Rate Limit">
+Jede Listenmeldung öffnet und schließt Sitzungszeilen, sodass ein Melder, der seine
+Spielerliste alle 100 ms wechselt, Zehntausende Zeilen pro Minute schreibt und dabei nur einen
+Bruchteil seines Anfragebudgets nutzt. Das Anfragebudget zählt Anfragen; dies begrenzt,
+was eine Anfrage kostet.
+
+**Sende deine Liste alle paar Sekunden, nicht bei jedem Tick.**
+</Callout>
+
+Server-**vars** brauchen keine Obergrenze: Sie werden bei jedem Schreiben mit dem gemeldeten Satz
+abgeglichen, ihre Zahl ist also durch die Payload-Grenze beschränkt und kann nicht wachsen.
+
+<Callout type="danger" title="Melde ehrlich">
+Diese Zahlen speisen öffentliche Ranglisten. Stellen wir fest, dass eine Integration
+falsche oder aufgeblähte Statistiken gemeldet hat, widerrufen wir die Zugangsdaten und bestrafen
+den Eintrag: Ein Gameserver wird markiert, aus der Serverliste entfernt und für einen von uns
+festgelegten Zeitraum, bis hin zu dauerhaft, aus den Statistiken ausgeschlossen.
+Siehe die Nutzungsbedingungen.
+</Callout>
+
+<Related>
+- [Integrations-API](/learn/api/integration)
+- [Wie das Scannen funktioniert](/learn/servers/scanning)
+- [Strafen](/learn/community/penalties)
+</Related>

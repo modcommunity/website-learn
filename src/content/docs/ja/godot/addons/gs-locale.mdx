@@ -1,0 +1,88 @@
+---
+title: "gs-locale"
+description: "ウェブサイト自身のロケールファイルを読むローカライズ。ICU MessageFormat、CLDR の複数形規則、言語ごとの数値区切り、キーで終わるフォールバック連鎖、擬似ローカライズ。"
+navTitle: "gs-locale"
+order: 435
+badge: new
+keywords:
+  - "locale"
+  - "localisation"
+  - "localization"
+  - "i18n"
+  - "translation"
+  - "icu"
+  - "messageformat"
+  - "plural"
+  - "cldr"
+  - "pseudo-localisation"
+source:
+  - dev02:godot/gs-locale/README.md
+  - dev02:godot/gs-locale/CLAUDE.md
+  - dev02:godot/gs-locale/docs/design.md
+---
+
+以前は**ファミリーのどこもローカライズしていませんでした**。どのアドオンもゲームも `TranslationServer` を呼ばず、全画面の全文字列が英語のリテラルでした。一方サイトは 9 言語に翻訳され、API の拒否は文章ではなく**キー**（`party.join.deny.full`）で返します。gs-locale はそのキーを、2 つ目の表なしにプレイヤーの言語の文にします。
+
+`gs-core` が必要です。他は不要です。
+
+```gdscript
+var loc: GSLocale = GSLocaleConfig.new().make().value   # reads res://locales
+label.text = loc.t("party.ready.count", {"count": 3})
+status.text = loc.explain(result.error)                    # a website refusal, in the player's language
+```
+
+## サイトの構成をそのまま読む
+
+言語ごとに 1 フォルダ、領域ごとに 1 つの JSON ファイル、中に入れ子のオブジェクト：
+
+```
+locales/
+  en/party.json    { "join": { "deny": { "full": "This party is full." } } }
+  de/party.json    { "join": { "deny": { "full": "Diese Party ist voll." } } }
+```
+
+メッセージのキーはファイル名とそのパスです。`party.join.deny.full` はサイトの API でも、ロケールファイルでも、ゲームでも同じキーです。`explain()` は詳細にそのキーを持つ `GSError` を表示し、カタログにない場合はエラー自身の英語メッセージにフォールバックします。
+
+サイトのファイルはサイトの予定で変わるためアドオンにコピーしません。ゲームは使うものを同梱するか取得します。[`gs-cloud`](/learn/godot/addons/gs-cloud) はロケールパックを他のコンテンツと同じように配信します。
+
+## できること
+
+| | |
+| --- | --- |
+| **ICU メッセージ** | `{user} joined.`、`{n, number}`、`select`、`=N` と `#` を含む `plural` を任意の深さで入れ子に。サイトで next-intl が描画するサブセット。解析できないパターンは生のまま表示。 |
+| **複数形規則** | CLDR の言語別規則。ロシア語は下 1 桁と 2 桁で 4 形を選び、フランス語は 0 を 1 と同じに、日本語は 1 形。規則は**パターン**の言語に従うので、ロシア人向けの英語フォールバックは英語として複数形化されます。 |
+| **数値** | 読み手の期待どおりに区切る：英語は `12,500`、ドイツ語は `12.500`、フランス語は `12 500`。 |
+| **フォールバック** | `pt-BR → pt → en → キーそのもの`。空のラベルは出ません。`missing_keys()` はどの言語にもなかった要求キーを列挙します。 |
+| **擬似ローカライズ** | `--locale-pseudo true` で全メッセージをアクセント付き・括弧付き・約 3 分の 1 長く表示：`[Ŝáɱ ĵóíñéð. ~·~·]`。素の英語はハードコード文字列、閉じ括弧の欠落はドイツ語で切れるラベルです。 |
+| **チェック** | `catalogue.missing_in("de")` は言語に欠けるキーを、`catalogue.argument_mismatches("de")` はプレースホルダーが英語と違う翻訳を示します。 |
+
+## ゲームの接続点
+
+<Params>
+  <Param name="GSLocaleConfig">
+    `language`、`default_language`、`directory`、`pseudo` は階層化されており、`--locale-language de` は設定画面なしで効きます。`make()` はカタログを読み込んで翻訳器を返します。
+  </Param>
+  <Param name="GSLocale">
+    翻訳器は `t`、`explain`、`set_locale`、`chain`、`missing_keys` と `locale_changed` シグナルです。**オートロードでも Node でもありません**。4 言語のプレイヤー向けに文を作るサーバーには翻訳器が 4 つ必要です。`register()` は名指しせずに見つけたいコードのために `GSRegistry` に登録します。
+  </Param>
+  <Param name="GSLocaleCatalogue">
+    locale → キー → パターン。`load_dir` はサイトの構成を読みます。壊れたファイルは自分だけが拒否され、結果にファイル、行、メッセージが入ります。
+  </Param>
+  <Param name="to_translation(tag)">
+    **引数なし**のメッセージだけを持つエンジンの `Translation`。自動翻訳の `Control` が同じカタログの静的テキストを表示します。`tr()` は ICU を知らないので、複数形を渡すと波括弧が見えます。
+  </Param>
+</Params>
+
+<Callout type="warning" title="英語の複数形規則はサイトのほとんどの言語で間違い">
+「1 は単数、それ以外は複数」は英語のチェックをすべて通り、ロシア語、ポーランド語、フランス語、ポルトガル語では誤りです。セルフテストの最初の節はそれを示すためにあり、英語のチェックは他で失敗する規則でもすべて通ります。
+</Callout>
+
+<Callout type="info" title="まだないもの">
+右から左のレイアウト（サイトに RTL 言語はない）、日付と時刻の書式（`{d, date}` は生の値を表示）、序数（`selectordinal` は複数形として解析され「1st, 2nd」には誤り）、CJK フォントのフォールバック（文字列ではなくテーマの判断）。
+</Callout>
+
+<Related>
+- [`gs-ui`](/learn/godot/addons/gs-ui)
+- [`gs-settings`](/learn/godot/addons/gs-settings)
+- [`gs-cloud`](/learn/godot/addons/gs-cloud)
+</Related>

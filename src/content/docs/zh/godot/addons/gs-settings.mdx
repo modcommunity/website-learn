@@ -1,0 +1,101 @@
+---
+title: gs-settings
+description: "把设置当作一份有边界的文档：带类型和范围的声明条目、三种作用域（包括服务器可以限制但永远不能读取的少数几项）、原子的防抖写入、迁移，以及为降级保留的未知键。"
+navTitle: gs-settings
+order: 430
+badge: new
+keywords:
+  - "settings"
+  - "options"
+  - "preferences"
+  - "schema"
+  - "scopes"
+  - "fingerprint"
+  - "migration"
+  - "clamp"
+source:
+  - dev02:godot/gs-settings/README.md
+---
+
+`gs-settings` 把游戏的设置连同类型、范围和作用域只声明一次，并通过可替换的存储保存它们。另一种做法——一个装着别人碰巧保存过什么的字典——既无法枚举也无法校验，打错的键与尚未有人选择的设置无从区分。
+
+需要 `gs-core`。
+
+## 用法
+
+```gdscript
+schema.add(GSSettingsDef.number(&"master_volume", 0.8, 0.0, 1.0, &"audio"))
+schema.add(GSSettingsDef.integer(&"fov", 90, 70, 120, &"video")
+    .with_scope(GSSettingsDef.Scope.SERVER_CLAMPED))
+
+var settings := GSSettingsManager.new()
+settings.schema = my_schema
+settings.local_store = GSSettingsStoreFile.new()
+settings.app_namespace = &"my_game"
+settings.shared_namespace = &"tmc_account"      # optional
+add_child(settings)
+settings.setup()
+
+settings.get_float(&"master_volume")
+settings.set_value(&"master_volume", 0.4)       # saved, debounced, atomically
+```
+
+界面枚举这个 schema，控制台据它补全，存储据它校验，迁移据它改写，因此新增一项设置会在这四处同时出现，而不必编辑四个文件。
+
+`to_config()` 返回一个属性即 schema 各键的 `GSConfig`，而 [gs-ui](/learn/godot/addons/gs-ui) 可以从任何 `GSConfig` 生成面板，因此设置界面是白送的，本 addon 里也没有任何地方提到 `Control`。`from_config` 则反向工作，从项目已有的 `GSConfig` 推导出 schema。
+
+## 三种作用域
+
+| | |
+| --- | --- |
+| `DEVICE` | 分辨率、音频设备、线程数。**从不**同步：同步过来的分辨率会在玩家每次换机器时出问题。 |
+| `ACCOUNT` | 灵敏度、准星、字幕、语言。存在 `shared_namespace` 下，因此选用同一名称的两个游戏共享同一灵敏度。 |
+| `SERVER_CLAMPED` | 视野角、手部模型、第三人称。服务器可以对这些设上限。 |
+
+**账号设置按键逐项，以最新的选择为准。**游戏自己的文档和共享文档都保存每个账号键，并各自记录某个值最后一次被选择的时间（`values` 旁的 `stamps`，共享文档中扁平值旁的 `_stamps`）。加载时，若共享值的时间戳至少同样新，就采用共享值；保存前会先重新读取共享文档并做同样处理，因此开着一小时的游戏既不会把另一个游戏改过的灵敏度写回去，也不会一直显示旧值。“共享文档总是胜出”只会把丢失的改动推迟到下一次保存，“本地副本胜出”则意味着改动永远到不了保存过一次的游戏。重置与其他选择一样会打时间戳。时间戳出现之前的文件视为从未选择过，因此共享值胜出一次。时间戳使用系统时钟，时钟不一致的两台机器由它们彼此之间决定。
+
+## 没人选过的值跟随默认值
+
+文档保存所有值，因此等于默认值的值看起来像是一次选择。所以文档记录了每个值保存时所对应的默认值（`values` 旁的 `defaults` 段）：仍停留在当时默认值上的值，会在某个版本修改默认值时迁移到新值，仅一次；与记录的默认值不同的值则保留。在这项记录出现之前保存的文档没有默认值信息，因此设置用 `with_previous_defaults([...])`（`GSSettingsDef` 上的 `previous_defaults`）声明它曾经是什么，存储值若等于其中之一就迁移一次。真正选了旧默认值的玩家会丢掉这一个选择，这是为了不让其他所有人永远停在旧值上所付的代价。永远不要删掉 `defaults` 段：它既不是设置，也不是未知键，每次保存都会重写。
+
+## 服务器可以限制，但永远不能读取
+
+限制视野角是正当的竞技规则。要求客户端上报按键绑定、音频设备或屏幕分辨率则是**指纹识别**：一种由设置拼成的稳定标识符，即使换新账号，也能绕过管理员下的每一次封禁继续认出你。本 addon 里根本没有读取方向。
+
+限制是边界，而不是值：
+
+```gdscript
+settings.apply_server_clamps({"fov": 90})
+settings.get_value(&"fov")      # 90 for a player who wanted 110
+settings.chosen_value(&"fov")   # 110, what the screen shows
+```
+
+保存的是选择，绝不是上限。在这点上出错的游戏，错的方向都一样，症状就是某项设置看起来每次加入时都自己重置了。
+
+## 写入
+
+按几百毫秒防抖，使拖动滑块只产生一次写入；并通过临时文件加重命名原子写入——在退出时保存的游戏，一崩溃就会丢掉设置，而关闭时恰恰最容易崩溃。在网页端 `user://` 是 IndexedDB 的镜像，因此每条写入路径都会将其刷盘。
+
+## 账号同步
+
+当 [gs-auth](/learn/godot/addons/gs-auth) 有已登录玩家时，保存到文件的管理器也会在其账号上保留一份副本，因此他的选择会跟随到另一台机器。无需调用任何东西。在 `setup()` 之前把管理器上的 `cloud_sync` 设为 `false` 即可关闭。
+
+- 文件始终是依据。改动在最后一次修改几秒后发送。未登录或离线时，设置仅保存在本地。
+- `ACCOUNT` 设置由玩家使用的所有游戏共享。`SERVER_CLAMPED` 按游戏保存，记录的是玩家的选择，绝不是服务器限制后的值。`DEVICE` 和 `private` 设置从不离开本机。
+- 每项设置以最新的选择为准。
+
+其他 addon 可以通过 `gs_account_sync` 服务同步自己的段：`provide(section, read, adopt)`。
+
+<Callout type="info" title="未知键会保留，这就是降级的路径">
+否则，运行了较新版本、修改了它新增的某项设置、又退回旧版本的玩家，会在毫无提示
+的情况下丢掉它，而且每次都会丢。未知部分与已知部分并排存储，并原样写回。
+
+手工编辑过的文件只丢一行，而不是全部：超出范围的值会被修正，无法读取的值回退到
+默认值，这两种情况分别报告，因为要告诉玩家的是两件不同的事。
+</Callout>
+
+<Related>
+- [gs-ui](/learn/godot/addons/gs-ui)：负责绘制面板
+- [gs-console](/learn/godot/addons/gs-console)：依据 schema 补全
+- [约定](/learn/godot/conventions#配置分层各处一致)：分层规则
+</Related>

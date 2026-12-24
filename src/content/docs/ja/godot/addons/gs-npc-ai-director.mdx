@@ -1,0 +1,71 @@
+---
+title: "gs-npc-ai-director"
+description: "人数とペース配分。積み上げ、維持、収束、休息を、タイマーではなくプレイヤーの体験の推定で駆動し、マップのクリティカルパスに沿ってプレイヤーの前方にスポーンさせます。"
+navTitle: "gs-npc-ai-director"
+order: 340
+badge: new
+keywords:
+  - "director"
+  - "pacing"
+  - "spawning"
+  - "population"
+  - "intensity"
+  - "difficulty"
+  - "critical path"
+source:
+  - dev02:godot/gs-npc-ai-director/README.md
+---
+
+`gs-npc-ai-director` は、積み上げ / 維持 / 収束 / 休息のサイクルで NPC の数と出現位置を決めます。
+
+`gs-core` と [gs-npc](/learn/godot/addons/gs-npc) が必要で、あえて [gs-npc-ai](/learn/godot/addons/gs-npc-ai) は不要です。こちらは数と場所を決め、到着後に何をするかはブレインの仕事です。
+
+## 使い方
+
+```gdscript
+var director := GSNpcDirector.new()
+director.spawner = npcs                               # a GSNpcSpawner
+director.rules = GSNpcDirectorRules.new()
+director.population = [&"zombie", &"zombie", &"zombie", &"brute"]   # 1 brute in 4
+director.spawn_points = nav.points                    # or the map's own list
+director.flow = GSNpcDirectorFlow.new(map.critical_path)
+add_child(director)
+
+# Every simulated tick:
+for player in players:
+    director.report_player(player.id, player.position, player.health / player.max_health)
+
+director.tick(delta)
+```
+
+体力はダメージ値ではなく**割合**で渡します。ダメージを報告させると、ゲームはすべてのダメージ経路で忘れずに行う必要があり、忘れた経路こそが重要になります。
+
+## スポーンタイマーではない理由
+
+タイマーは勝っていても負けていても同じ試合を与えます。こちらはプレイヤーの体験（受けたダメージ、近い敵、休みのない時間）で動くので、苦戦するチームは立て直す時間を、楽なチームはやることを得ます。そのために難易度設定は要りません。
+
+その上に任意の 3 層があります（API 3、`GSNpcDirectorRules` で既定は無効）。プレイヤーごとの技量推定（`skill_enabled`、`skill_multiplier(id)` で読み、`report_death`、`report_revive`、`report_kill` で与える）、難易度ダイヤルまたはプリセット（`difficulty_enabled`、`easy`、`normal`、`hard`、`nightmare`。ゲームが `enemy_accuracy_multiplier()` と `enemy_damage_multiplier()` を自分の敵に適用）、特殊タイプのクールダウン予算（`specials_enabled`）です。ディレクターは戦闘アドオンを知らず、数値を公開するだけです。
+
+<Callout type="warning" title="休息には時間と距離の両方が必要">
+時間だけでは、扉の前で議論している停止中のチームが予定どおり襲われます。距離だけでは、走るチームが数秒ごとに襲われます。距離は**最も進んでいない**プレイヤーのものです。一人が偵察に先行してもパーティーは移動していません。
+</Callout>
+
+## 防衛戦のためのスケジュール
+
+ストレスサイクルは*移動する*チームのペースを取るもので、休息は距離を待ちますが、拠点を守るチームは移動しません。`GSNpcDirectorWaves`（API 2）はそのもう半分で、サーバー所有者が 3 つから選ぶ固定スケジュールです：
+
+| スタイル | 形 |
+| --- | --- |
+| `ROUNDS` | 静寂、ウェーブ 1、静寂、ウェーブ 2…。各ウェーブは敵の数で、倒してクリアし、前より大きい。 |
+| `CYCLE` | 昼、夜 1、昼、夜 2。夜は時間の長さで、クリアではなく生き延びる。`daylight()` は空用のランプを返す。 |
+| `CLOCK` | ひと続きで徐々に厳しくなる。0 秒は誰かが生き残る限り続く。 |
+
+何もスポーンせず、何も所有しません。ゲームは `begin(players)` と `tick(delta, alive, players)` を呼び、`take(room)` で今スポーンする数を尋ね、拒否した分を `give_back(n)` で戻し、`strength()` で区間の厳しさを読みます。ウェーブは、ウェーブとともに上がる `release_rate()` で少しずつ解放され、ウェーブ 1 はぽつぽつと、ウェーブ 10 は 1 フレームで 100 体が 1 つの扉に現れるのではなく波のように来ます。シグナルは `stage_changed(stage, index)`、`finished()`、ウェーブセット（API 4、`waves` プロファイル）が各ウェーブを解決する場合は `wave_started(spec)` です。
+
+ROUNDS のウェーブは、すべて解放され生存がなくなると終わります。箱の後ろに引っかかった 1 体で休憩が永遠に来ないことを防ぐ歯止めが 2 つあり、最後の解放から `overtime_seconds` で終了し、残りが `straggler_count`（3）以下なら `straggler_seconds`（30）で早く終了します。ステージ変更は `overtime` でそれを伝え、残党の扱いはゲームが決めます。
+
+<Related>
+- [gs-npc](/learn/godot/addons/gs-npc) — 駆動するスポナー
+- [gs-npc-ai](/learn/godot/addons/gs-npc-ai) — 到着後の各 NPC の行動
+- [gs-map](/learn/godot/addons/gs-map) — クリティカルパスの出どころ
+</Related>

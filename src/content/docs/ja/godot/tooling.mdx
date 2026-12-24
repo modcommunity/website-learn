@@ -28,15 +28,15 @@ source:
 バイナリーが必要なシェルスクリプトです。
 
 ```bash
-./install.sh                 # ~/.local/bin にシンボリックリンクを張る
+./install.sh                 # symlinks into ~/.local/bin
 sudo ./install.sh --prefix /usr/local/bin
 ```
 
 ```bash
-gsserve                            # 妥当な既定値で起動し、参加用アドレスを表示
-gsserve --game res://games/game-fatal-contact   # 特定のゲームを指定
-gsserve --port 27015 --web         # ブラウザークライアントも待ち受ける
-gsserve --restart                  # クラッシュ後に復帰する
+gsserve                            # sensible defaults, prints a join address
+gsserve --game res://games/game-fatal-contact   # a specific game
+gsserve --port 27015 --web         # also listen for browser clients
+gsserve --restart                  # come back up after a crash
 gsserve -- +sv_cheats 1 +map dm_arena
 ```
 
@@ -87,10 +87,10 @@ RCON のリスナー自体が開きません。拒否されるのは、そのま
 プロジェクトで、**自前のゲームは 1 本も持ちません**。ロビーを含むすべてのゲームは、署名された [gs-cloud](/learn/godot/addons/gs-cloud) パックで、サーバーがコンテンツの配信元からインストールし、すべてのクライアントが接続時にダウンロードします。そのためクライアントは何に参加しても同じビルドで、新しいゲームに新しいクライアントは要りません。
 
 ```bash
-./setup.sh              # ランタイムを探し、アドオンを配線し、./server を書き出す
-./server                # 起動する
+./setup.sh              # find a runtime, wire the addons, write ./server
+./server                # start it
 
-docker compose up -d    # またはコンテナーで同じことを
+docker compose up -d    # or the same thing in a container
 ```
 
 Windows: `setup.bat`（`setup.ps1` のラッパー）のあとに `.\server.ps1`。
@@ -105,9 +105,9 @@ Windows: `setup.bat`（`setup.ps1` のラッパー）のあとに `.\server.ps1`
 ### 取り違えやすい 3 つのスクリプト
 
 ```bash
-./play.sh               # サーバーとブラウザークライアントを、ループバックで
-./play.sh playlot    # 特定のゲームで開始する
-./play.sh games         # content/ に他に何があるか
+./play.sh               # a server and the browser client, on the loopback
+./play.sh playlot    # start on a particular game
+./play.sh games         # what else is in content/
 ./play.sh status
 ./play.sh down
 ```
@@ -159,13 +159,13 @@ HTTPS のページは `ws://` ソケットを開けないため、この形は�
 ### 構成と、3 つに分かれている理由
 
 ```
-cfg/       運営者が編集するもの
-content/   提供するゲーム — それぞれに game.yml。ゲーム本体はパック
-data/      サーバーが書き込むもの — from_yaml.cfg、admins.json、bans.json、audit.jsonl、パックのキャッシュ
-dist/      このマシンから公開したパックと、サーバーがインストール元にする索引
-host/      起動処理: YAML -> GSServer
-client/    クライアントの外枠。ゲームを含まず、サーバーが指名したものをマウントする
-web/       ブラウザー用ビルドと、URL から ?server= を読むページ
+cfg/       what an operator edits
+content/   the games it offers — a game.yml each; the game itself is a pack
+data/      what the server writes — from_yaml.cfg, admins.json, bans.json, audit.jsonl, the pack cache
+dist/      packs published from this box, and the index servers install from
+host/      the boot: YAML -> GSServer
+client/    the client shell. Contains no game; it mounts what the server names
+web/       the browser build, and the page that takes ?server= from the URL
 ```
 
 `cfg/` は編集するもの、`data/` はサーバーが書き込むものです。`content/` はサーバーがゲームをインストールするときに書き込まれます。`game.yml` は署名されたパックから出てくるからです。自前のコンテンツを持ち何もインストールしないマシンなら、読み取り専用でマウントできます。
@@ -178,9 +178,31 @@ web/       ブラウザー用ビルドと、URL から ?server= を読むペー�
 
 ここは、コレクションのすべてのゲームがパックとして公開され、プレイヤーが接続したまま切り替えられる場所であり、このコレクションの何かが初めてブラウザーで読み込まれた場所でもあります。
 
+## `ci`
+
+**これは何か:** コレクション全体で共有する継続的インテグレーションで、再利用可能な 3 つの GitHub Actions ワークフロー（`validate`、`release`、`release-maps`）と数本のシェルスクリプトからなります。`gsserve` と同じく Godot プロジェクトではなく、中身がプロジェクトにリンクされることはありません。
+
+**どんなときに使うか:** GameSpice のプロジェクトを公開 GitHub リポジトリで管理していて、ロジックを自分で書かずに、すべてのプッシュをコレクションと同じ方法で検査し、タグ付きリリースをパッケージ化したいときです。
+
+リポジトリからは 20 行ほどで呼び出せます。
+
+```yaml
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  validate:
+    uses: gamespice-platform/ci/.github/workflows/validate.yml@v1
+```
+
+`validate` は固定されたバージョンの Godot ランタイムを取得し、プロジェクトが `.gitignore` に列挙しているアドオンをクローンし、`--import` を実行し、追跡中の全スクリプトを解析し、各スイートをタイムアウト付きで実行して、終了コードが 0 でも各スイートの stderr を読みます。これは[インストール](/learn/godot/installing#2-段階チェック)と同じ 2 段階です。`release` は `v*` タグで実行され、成果物と `SHA256SUMS` ファイルを添付し、ゲームの場合はコンテンツパックもビルドします。署名は一切しません。パックの署名は鍵を持つマシンで行います（[gs-cloud](/learn/godot/addons/gs-cloud)）。
+
 <Related>
 - [`gs-server`](/learn/godot/addons/gs-server)
 - [`gs-vote`](/learn/godot/addons/gs-vote)
 - [リファレンスゲーム](/learn/godot/games)
+- [運用ガイド](/learn/godot/operator-guide)と[リリース](/learn/godot/releasing)
 - [サイトにサーバーを掲載する](/learn/servers/listing)
 </Related>

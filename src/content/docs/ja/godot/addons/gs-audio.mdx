@@ -1,0 +1,98 @@
+---
+title: "gs-audio"
+description: "音声を一切同梱しないゲームオーディオシステム。id からパスへのカタログ、優先度で奪うプール型プレイヤー、id ごとの同時数上限とクールダウン、距離カリング、線形スライダーのバス、音楽のクロスフェードとダッキング。"
+navTitle: "gs-audio"
+order: 450
+badge: new
+keywords:
+  - "audio"
+  - "sound"
+  - "music"
+  - "mixer"
+  - "volume"
+  - "ducking"
+  - "voices"
+  - "headless"
+source:
+  - dev02:godot/gs-audio/README.md
+---
+
+`gs-audio` は、何が聞こえ、どの音量で、同時にいくつ鳴り、サウンドカードのないマシンで何が起きるかを決めます。
+
+`gs-core` が必要です。
+
+## サウンドは id とパス
+
+読み込み済みの `AudioStream` ではありません。専用サーバーはサウンドカードもファイルもなしでカタログ全体を検証し、[gs-cloud](/learn/godot/addons/gs-cloud) パックとして配信されるゲームは実行時にマウントされるため、`preload` するカタログでは配信コンテンツをまったく記述できません。
+
+そのため `validate()` はファイルの存在以外をすべて確認します。`missing_files()` は別の問いで、これから必要になるクライアントが尋ねます。
+
+音声は同梱しませんが、ファイルのないゲームでも音は出せます。`GSAudioSynth` はサイン波スイープ、決定的ハッシュ、アタックディケイの包絡線から短い音を焼き、`GSAudioSinkGodot.bank` はそれをファイルシステムの**後ろ**に保持します。def がすでに指すパスに本物のファイルができた瞬間、そのファイルが優先され、1 行も編集は要りません。
+
+```gdscript
+var bank := GSAudioSynth.bank(catalogue, {
+    &"fire_rifle": GSAudioSynth.Voice.SHOT,
+    &"hit_marker": GSAudioSynth.Voice.BLIP,
+})
+(audio.sink as GSAudioSinkGodot).bank = bank
+```
+
+ざらつきは `randf()` ではなくハッシュ由来なので、バンクはどのマシンのどの実行でもバイト単位で同一になり、テストは聴くのではなく断言できます。
+
+## 使い方
+
+```gdscript
+var audio := GSAudioManager.new()
+audio.catalogue = my_catalogue
+add_child(audio)
+audio.setup()                        # picks a sink by asking the driver's name
+
+audio.listener_position = camera.global_position   # once a frame; culling needs it
+audio.play(&"ui_click")
+audio.play_at(&"rifle", muzzle.global_position)
+audio.play_music(&"combat", 1.5)     # crossfade; asking for what is playing does nothing
+audio.duck(&"radio")                 # reference-counted, so two ducks do not fight
+```
+
+再生中の音は再起動せずに作り替えられます。`audio.shape(handle, volume_scale, pitch_scale)` は `play()` と同じ線形倍率を取り、def のゲインとハンドル開始時に決まったピッチの上に適用されるので、毎フレーム調整するエンジンのループも両方を保ちます。ボイスが終了または奪われると `false` を返すので、それが再開の合図です。`audio.voice(handle)` は再生中ボイスの設定を返します。
+
+[`GSRandomStream`](/learn/godot/addons/gs-core#再現可能な乱数) を渡すと、ショットのピッチとバリエーションがサーバーと観ている全クライアントで一致します。これが音声バグを再現可能にします。
+
+```gdscript
+audio.roll_source = rng.stream(&"audio")
+```
+
+<Callout type="warning" title="エンジンはサウンドカードがなくても正常と報告する">
+ヘッドレス実行では `AudioServer.get_mix_rate()` は 44100、デバイス一覧は `["Default"]`、出力レイテンシは 0.0 です。**`"Dummy"` と言うのは `get_driver_name()` だけです。** ほかの値で作った能力チェックは音声のないマシンでも通り、症状は何も問題を報告しないまま続く永遠の無音です。
+</Callout>
+
+だから `GSAudioSink` インターフェースがあり、`GSAudioSinkNull` はモックではありません。本物のカタログ、カリング、クールダウン、上限、音楽ステートマシンはその上で動き、`AudioStreamPlayer` を作る行だけが置き換わります。自前で音声を生成するゲームがそのまま続けられるのもこのためです。
+
+## 足音、環境音、全ゲーム共通のラウドネス
+
+- **`GSAudioFootsteps`** は、プレイヤー、他のプレイヤー、ボットに移動距離の 1 歩幅ごとに足音を与えるので、ネットワークで動く体は動く速さで歩きます。`track(body, opts)` は 1 体、`keep(bodies, opts)` はグループ全体を追います。表面はまずレイが当たった形状から選び（コライダーの `surface` メタ、`surface_wood` グループ、`Floor_Wood` のような名前、gs-player-controller が読む `gs_fps_surface` メタ）、各歩で `stepped(body, surface, loudness)` が発火します。体の `is_on_floor()` が古い場合は地面に尋ねます。
+- **`GSAudioAmbience`** はマップごとにベッド音を再生し（`set_map_bed()`）、ゾーン内（`add_zone(box, bed, priority)`）ではクロスフェードで入れ替えるので、イベントの合間がデジタル無音になりません。
+- **`GSAudioStock`** は標準の足音と環境ベッド（すべて CC0）を持ちます。`GSAudioStock.add_to(catalogue)` は通常の def として追加し、同じ id のゲーム側 def が優先され、`ids()` は全件チェック用にストック id を列挙します。アドオンパックからも再生でき、インポート出力のないファイルは自身のバイトからデコードされます。
+- **ラウドネス基準。** `GSAudioLoudness` は目標（`TARGET_LUFS` -17）とトゥルーピーク上限 -1 dBTP を定めます。`GSAudioManager.limit_master` は既定でオンで、サンプル上限 -2 dBFS のマスターリミッターを入れます。`loudness_trim_db` はゲーム全体の微調整で、全ボイスのゲインに加算されます。**ブラウザ書き出しはバスエフェクトを実行しない**ためです。リミッターは何もしませんが、ボイスごとのレベルと微調整は効きます。
+
+## 音量スライダーはデシベルではない
+
+0..1 のスライダーを `volume_db` に対応させると、-60..0 にスケールしても、約 0.9 未満はすべて聞こえない操作になります。聴覚はおおよそ対数的なので、スライダーは**線形振幅**を持ち、`linear_to_db` が変換します。ゼロは -60 dB ではなくバスのミュートです。最下端のスライダーは無音であるべきで、後の `+3 dB` で再び音になる数値ではいけません。
+
+`GSAudioMixer` は `GSConfig` なので、gs-ui が画面を生成し gs-settings が保存します。ここではどちらの存在も知りません。
+
+## 3 つの制限は 3 つの別の問題
+
+| | |
+| --- | --- |
+| `max_concurrent` | 0.5 ミリ秒ずれた同一ライフル 12 丁は 12 発の銃声ではありません。コムフィルタのかかった 12 倍の音量の 1 発です。3 つで群衆のように聞こえます。 |
+| `cooldown_ms` | 物理コールバックから出る足音は 1 フレームに 2 回鳴り、2 回目は聞こえないのにボイスを 1 つ消費します。 |
+| `max_distance` | カーブではなく**カリング**です。400 メートル先の聞こえないほど減衰した音でも、ストリーム読み込み、ボイス、毎フレームの位置更新がかかります。 |
+
+プールは固定で、シンクはプレイヤーを一度だけ作り、解放しません。生成、再生、`queue_free` の方式には上限がなく、銃撃戦では毎秒 100 個のノードが生成、破棄され、Web では目に見えるカクつきになります。満杯なら**最低優先度**のボイスを奪い、より低いものがなければ新しい音を拒否します。先に始まった足音に銃声が負けるのは、優先度のない固定プールの典型的な失敗です。
+
+<Related>
+- [gs-fx](/learn/godot/addons/gs-fx) — 同じ形を、目に見えるもの向けに
+- [gs-settings](/learn/godot/addons/gs-settings) · [gs-ui](/learn/godot/addons/gs-ui)
+- [gs-core](/learn/godot/addons/gs-core#再現可能な乱数) — 音を再現可能にするシード付きストリーム
+</Related>

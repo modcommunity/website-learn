@@ -1,0 +1,70 @@
+---
+title: "gs-telemetry"
+description: "Игровая аналитика с согласия игрока: объявленная схема событий, пакеты, выборка и backoff, отправка куда угодно."
+navTitle: "gs-telemetry"
+order: 482
+keywords:
+  - "telemetry"
+  - "analytics"
+  - "funnel"
+  - "crash free rate"
+  - "events"
+source:
+  - dev02:godot/gs-telemetry/README.md
+---
+
+Аналитические события с объявленной схемой, ограниченной очередью, выборкой по сессиям и backoff, когда ваш сборщик недоступен. Выключено, пока вы не включите.
+
+Требуется `gs-core`. Установите через `gs-bootstrap` или скопируйте `addons/gs_telemetry` и `addons/gs_core` в проект. Исходный код — в [gamespice-platform/telemetry](https://github.com/gamespice-platform/telemetry).
+
+<Callout type="warning" title="Сборщик предоставляете вы">
+Дополнение не делает HTTP-запросов, а у сайта нет маршрута приёма данных. Оно отдаёт вам пакет в `batch_ready`; вы отправляете его и сообщаете результат через `shipped`. Спрашивайте согласие игроков и управляйте `set_enabled` по их ответу.
+</Callout>
+
+```gdscript
+var telemetry := GSTelemetry.new()
+telemetry.config = GSTelemetryConfig.from_files().value
+add_child(telemetry)
+
+telemetry.schema.declare(&"round_end", {"map": "string", "seconds": "float"})
+telemetry.batch_ready.connect(func(batch):
+    var ok: bool = await my_uploader.post(batch)   # your code
+    telemetry.shipped(ok, batch))
+
+telemetry.set_enabled(player_said_yes)
+telemetry.start_session(session_id)
+telemetry.track(&"round_end", {"map": map_name, "seconds": elapsed})
+```
+
+`track` сверяет событие с объявлением и завершается ошибкой при несовпадении — так переименованное свойство обнаружится до того, как испортит неделю данных. Отключение телеметрии очищает очередь. Неудавшийся пакет возвращается в очередь, а пауза перед следующей отправкой удваивается до `max_backoff_seconds`.
+
+`flush_on_exit` лишь испускает последний `batch_ready`. Асинхронная выгрузка может не успеть до завершения процесса, поэтому сохраняйте `queue.to_array()`, если потеря важна.
+
+`rollup` сводит в памяти то, что отследил этот процесс: `define_funnel`, `funnel`, `crash_free_rate` и `top_errors`, пополняемый `track_error`.
+
+<Callout type="info" title="Используйте main, а не последний тег">
+Имена на этой странице есть в ветке main и пока не вошли в релиз. Последний тег, `v0.2.1`, всё ещё поставляет `addons/dot_telemetry` с именами классов `Dot`.
+</Callout>
+
+## Настройки
+
+| Настройка | По умолчанию | Что делает |
+| --- | --- | --- |
+| `enabled` | false | Ничего не собирается, пока не true |
+| `flush_seconds` | 30 | Интервал между пакетами |
+| `batch_size` | 100 | Событий в пакете |
+| `max_queue` | 5000 | Событий, хранимых в ожидании |
+| `max_backoff_seconds` | 600 | Самая долгая пауза после ошибок |
+| `flush_on_exit` | true | Отправлять при закрытии или паузе |
+| `sample_rate` | 1.0 | Доля записываемых сессий |
+| `max_string` | 256 | Максимальная длина строкового свойства |
+| `allow_unknown_events` | false | Принимать события без объявления |
+
+Переменные окружения `GS_TELEMETRY_*` и флаги `--telemetry-*` имеют приоритет над файлами.
+
+Не кладите в свойства имена, адреса и тексты чата.
+
+<Related>
+- [gs-stats](/learn/godot/addons/gs-stats): статистика игроков, которую сайт действительно хранит
+- [gs-profile](/learn/godot/addons/gs-profile): куда уходит время кадра, а не что делали игроки
+</Related>

@@ -1,0 +1,186 @@
+---
+title: gs-map
+description: "把地图当作内容而非构建 — 目录、带冷却的轮换、带 rock the vote 的地图时间限制、提名与投票，以及通过 gs-cloud 拉取的加载器。"
+navTitle: gs-map
+badge: updated
+order: 370
+keywords:
+  - "maps"
+  - "levels"
+  - "rotation"
+  - "changelevel"
+  - "nextmap"
+  - "rtv"
+  - "nominate"
+  - "catalogue"
+  - "map sync"
+source:
+  - dev02:godot/gs-map/README.md
+  - dev02:godot/gs-map/CLAUDE.md
+  - dev02:godot/gs-map/docs/changing.md
+  - dev02:godot/gs-map/docs/rotation.md
+  - dev02:godot/gs-map/docs/content.md
+---
+
+**一个 Godot 游戏，一百张地图，在玩家在线时切换。**
+
+`gs-map` 把地图当作内容而非构建：一张地图是一个 id、一个版本、一个场景路径，以及可选的
+[`gs-cloud`](/learn/godot/addons/gs-cloud) 包，一个游戏可以在玩家在线时在上百张地图间切换。
+
+需要 `gs-core`。`gs-cloud` 是可选的，且从不被导入。
+
+显而易见的替代方案 — 一百个 Godot 项目 — 意味着一百条导出流水线、每个插件一百份副本、
+玩家为试一张地图下载整个游戏，以及因为每个项目各有一套而无法比较的纪录。
+
+```gdscript
+var session := GSMapSession.new()
+session.world_ref = GSNodeRef.of_path(^"../World")
+add_child(session)
+
+session.load_catalogue("res://maps/catalogue.json")
+await session.change_to(&"surf_beginner")
+```
+
+```json
+{
+  "format": 1,
+  "maps": [
+    {
+      "id": "surf_beginner", "version": "1.0.0", "name": "Surf Beginner",
+      "kind": "surf", "tier": 1,
+      "scene": "res://maps/surf_beginner/map.tscn",
+      "zones": "res://maps/surf_beginner/zones.json"
+    },
+    {
+      "id": "surf_kitsune", "version": "2.1.0", "kind": "surf", "tier": 6,
+      "content": "surf_pack_2024",
+      "scene": "res://packs/surf_pack_2024/kitsune/map.tscn"
+    }
+  ]
+}
+```
+
+第二张地图是 **分发** 的：它的场景位于一个包内，在场景加载前先被拉取并挂载。
+
+如果游戏的地图按每张地图一个包发布（ci 的 `release-maps.yml`），就在其描述符的 `maps:` 中将它们列为固定的 `<owner>/<map id>@<version>` 键，[`gs-server`](/learn/godot/addons/gs-server) 会以 `GSGameManager.current_maps()` 返回。`GSMapCatalogue.add_delivered(key, scene)` 把每个键变成一张分发地图，内容 id 的最后一段就是玩家输入的 id（底层是 `GSMapDef.from_content_key`）：
+
+```gdscript
+for key in server.games.current_maps():
+    catalogue.add_delivered(key, "map.tscn")
+```
+
+## 轮换、时间限制与投票
+
+```gdscript
+session.rotation.mode = GSMapRotation.Mode.RANDOM
+session.rotation.cooldown = 5          # recently played, off the menu
+
+session.map_seconds = 1800.0
+session.time_limit.rtv_fraction = 0.6
+
+session.map_over.connect(func(map, reason):
+    await session.change_to(session.rotation.choose(player_count).id))
+
+session.advance(delta)                 # once per simulated tick
+session.rock_the_vote(player_id, player_count)
+```
+
+Rock the vote 需要 `time_limit.rtv_min_players` 名玩家才算作一次投票；默认值 1 让独自在服务器上的玩家可以继续前进，而不是困在一张无法离开的地图上。`session.follow_hibernation(server)` 会在 gs-server 无人休眠时暂停时间限制，并在唤醒时以地图的完整限制重新开始（`restart_on_wake`，默认开启）。
+
+目录有意 **不是** 轮换表：有哪些地图和接下来玩什么是两个不同的问题，用一份列表回答两者的服务器，
+无法让一张地图已安装却不在轮换中。
+
+## 服务器上的命令
+
+`GSMapCommands.install(self, session, sync_host)` 会把 `map`、`maps` 和 `mapinfo`
+放进 [gs-server](/learn/godot/addons/gs-server) 控制台，采用鸭子类型，因此没有它时
+gs-map 仍可安装。`map` 切换 **地图**；gs-server 的游戏切换是 `changelevel`，
+因为这是两种不同的操作，朴素的名字应该归朴素的事物。
+
+**`map <id>` 接受位于内容源上的地图。** 在地图全部位于磁盘的服务器上，目录 *就是* 全集，
+未知的 id 就是拼写错误。在地图经网络到达的服务器上，目录里只有已拉取的内容 — 刚启动的服务器
+只有启动地图，别无其他 — 因此拒绝未知 id，就等于在到达为拉取它而写的代码之前，就拒绝了一张
+位于 CDN 上的地图。设置 `may_fetch_unknown`，未知 id 就会交给切换器；拼写错误仍会得到
+“你是不是想说”的回答，只是在一次往返之后，当拉取返回为空时。它默认关闭，因此以目录为后盾的
+服务器保留即时拒绝。
+
+`map` 可以在聊天中输入。无论在哪里输入，谁能切换地图都由 `changemap` 标志决定，主机的
+`sv_chat_commands` 拥有最终决定权；如果纪录服务器希望换图需要专门去控制台操作，可设置
+`allow_chat_change = false`。
+
+<Callout type="warning" title="这里特意没有 `nextmap`">
+[gs-vote](/learn/godot/addons/gs-vote) 针对同一批地图注册了 `nextmap` 和 `timeleft`，
+两个同名命令时，后注册者会悄无声息地胜出。`mapinfo` 回答这两个问题，而不占用别人已持有的名称。
+</Callout>
+
+## 表面材质与创意工坊地图
+
+`GSMapSurfaces` 为地图生成器按表面类型提供照片材质（`&"brick"`、`&"asphalt"`、`&"tile_dark"` 等，共十五种 CC0 类型），使用世界空间映射，因此代码搭建的方块无需 UV。`kinds()` 列出它们，`has_kind()` 和 `resolve()` 映射名称，`material(kind, tint)` 返回 `StandardMaterial3D`，`try_material()` 以 `GSResult` 返回同一结果；`metallic_scale` 可为金属感过强的渲染器调低金属度。`tools/sync-surfaces.sh` 只引入游戏实际用到的类型。这是 API 级别 4。
+
+`GSMapCatalogue.follow_content(index, accepted_kinds)` 列出玩家订阅的创意工坊包所提供的地图，并在标签中标注来源包。目录中已有相同 id 的地图总是优先，游戏不接受的 `map_kind` 保留在索引中而不向任何人提供，`unfollow_content()` 停止跟踪。
+
+## 游戏接入的位置
+
+<Params>
+  <Param name="目录中的 GSMapDef">
+    Id、版本、名称、类型、层级、场景、区域、内容包，以及用于游戏任何需求的 `meta` 字典。
+    由运营者编辑的 JSON 文件。
+  </Param>
+  <Param name="GSMapRotation / GSMapVote">
+    接下来玩什么：模式、冷却、考虑人数的地图池、提名与计票。或者通过 `GSVoteMapSource`
+    把整个问题交给 [`gs-vote`](/learn/godot/addons/gs-vote)。
+  </Param>
+  <Param name="GSMapTimeLimit">
+    秒数、警告、带上限的延长，以及 rock the vote 比例。
+  </Param>
+  <Param name="GSMapLoader">
+    把地图解析为场景，**通过注册表** 而非名称访问 `gs_cloud_client` — 因此没有
+    `gs-cloud` 的项目仍能解析，并能从磁盘加载地图。
+  </Param>
+  <Param name="GSMapSyncHost.send_fn / GSMapSyncClient.send_fn" type="Callable">
+    换图如何送达客户端：公告、进度、就绪、加载、中止。`on_timeout_fn` 决定如何处理掉队者。
+  </Param>
+  <Param name="GSMapSyncClient.accept_unknown_maps">
+    客户端凭主机一句话就会加载什么。默认开启且安全，因为主机只能说 *哪张* 地图，永远不能说
+    地图是什么：客户端没有的地图必须是分发内容。如果游戏的地图是由自身构建中某个场景读取的数据，
+    就把该场景列入 `trusted_template_scenes`，分发地图 `meta` 中每个路径形式的字符串
+    （`template_path_keys`）都被限制在其包内。
+  </Param>
+  <Param name="第一个真实传输层敲定的事项">
+    在真实游戏中于 gs-net 上运行地图同步，敲定了协议的边界情况：在地图进行中加入并报告就绪的
+    对等端会收到一次加载指令，每个对等端每张地图一次；换图只等待开始时已注册的对等端，因此新加入者
+    无法拖住它；被拒绝的加载不再采用它拒绝的地图；跑在自身拉取之前的加载会等待拉取完成；进度报告
+    受 `progress_interval_sec` 节流。客户端记得的分发地图，除自身 `version` 外还按其包的
+    `content_version` 比较，因为重新发布的地图保留前者而改变后者 — 只按 `version` 比较时，
+    持有旧包的客户端玩的是旧几何体。
+  </Param>
+  <Param name="信号">
+    `changing`、`changed`、`change_failed`、`change_finished`、
+    `change_aborted`、`fetching`、`fetch_progress`、`fetch_failed`、
+    `content_ready`、`sync_progress`、`peer_progress`、`peer_timed_out`、
+    `map_over`、`time_warning`、`extended`、`rocked`、`opened`、`voted`、
+    `closed`。
+  </Param>
+</Params>
+
+<Callout type="warning" title="换地图不等于换游戏">
+更换 **游戏** 会替换模块、网络代码和客户端场景，让所有人重新走一遍 signon。更换 **地图**
+只替换世界，别无其他，而且每隔几分钟就发生一次。`addons/gs_map/net/` 有意作为独立协议，
+而不是 gs-server 的游戏切换。
+
+在它出现之前，`GSMapSession` 只在自己的进程中换掉世界，不告诉任何对等端 — 于是换图的专用服务器
+会让所有客户端继续在一个已经不存在的世界里游戏。
+</Callout>
+
+<Callout type="info" title="是 `ensure` 和 `is_mounted`，不是 `acquire` 和 `is_ready`">
+加载器从编写之日起就向云客户端请求 `ensure(content_id, version)` 和
+`is_mounted(content_id, version)`。当 `gs-cloud` 提供了另一对接口时，每张 *分发* 地图都以
+“the registered cloud client does not speak the content interface” 失败 —
+而唯一的加载器测试完全没有云客户端，走了回退到磁盘的分支，于是通过了。
+</Callout>
+
+<Related>
+- [`gs-cloud`](/learn/godot/addons/gs-cloud)
+- [`gs-timer`](/learn/godot/addons/gs-timer) — 地图携带的区域
+- [`gs-vote`](/learn/godot/addons/gs-vote)
+</Related>

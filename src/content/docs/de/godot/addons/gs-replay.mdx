@@ -1,0 +1,122 @@
+---
+title: gs-replay
+description: "Match-Demos zum Zuschauen, Prüfen und als Beweismittel für die Moderation. Datensätze mit Tick-Stempel auf benannten Kanälen in einer blockweise aufgebauten, komprimierten, per Hash verketteten Datei, die per Keyframe springt, einen Absturz übersteht und Änderungen zurückweist."
+navTitle: gs-replay
+order: 215
+badge: new
+keywords:
+  - "replay"
+  - "demo"
+  - "recording"
+  - "playback"
+  - "seek"
+  - "keyframe"
+  - "evidence"
+  - "clip"
+  - "save that"
+  - "hmac"
+source:
+  - dev02:godot/gs-replay/README.md
+  - dev02:godot/gs-replay/CLAUDE.md
+  - dev02:godot/gs-replay/docs/design.md
+  - dev02:godot/gs-server-deploy/host/tmc_replay.gd
+---
+
+Zeichnet auf, was ein dedizierter Server während eines Matches entschieden hat (Snapshots, Ereignisse, Chat, Befehle), damit das Match später abgespielt werden kann: zum Ansehen, zum Prüfen oder als **Beweis, wenn jemand gemeldet wird**.
+
+Benötigt `gs-core`. Sonst nichts; die Brücken zu `gs-server` und `gs-net` nutzen Duck-Typing.
+
+```gdscript
+var rec := GSReplayRecorder.new()
+rec.configure(GSReplayConfig.new(), 64)                  # 64 ticks per second
+rec.keyframe_fn = func(_tick: int) -> Variant: return game.capture_state()
+var header := GSReplayHeader.make("fc", "dm_box", 64, players)
+rec.start(header, "user://replays/match.dreplay")
+
+# every server tick, before anything of that tick is recorded:
+rec.advance(tick)
+rec.record_value(tick, &"events", {"kill": [attacker, victim]})
+rec.record(tick, &"snapshot", snapshot_bytes)
+
+var evidence: Dictionary = rec.stop().value               # path, final hash, tick range
+```
+
+## Die eine Idee
+
+**Ein Datensatz besteht aus einem Tick, einem Kanal und einer Nutzlast, und die Nutzlast gehört dir.** Rohe Bytes oder ein beliebiger einfacher Wert; gs-replay interpretiert sie nie. Deshalb fasst dasselbe Format einen Shooter, einen Renn-Timer und eine Lobby, und deshalb *sendet* `GSReplayPlayer` Datensätze aus, statt sie anzuwenden. Nur das Spiel, das einen Datensatz geschrieben hat, kann ihn in den Zustand einarbeiten.
+
+Die Lauf-Replays von `gs-timer` bleiben absichtlich getrennt: Ein Rekordlauf braucht quantisierte Bewegung eines einzelnen Körpers in einer Datei, die ein Browser lädt, bevor die Karte geladen ist; eine Match-Demo braucht undurchsichtige Kanäle.
+
+## Was es tut
+
+| | |
+| --- | --- |
+| **Keyframes** | Alle paar Sekunden fragt der Recorder `keyframe_fn` nach dem gesamten Spielzustand. Ein Keyframe beginnt immer einen neuen Block, sodass ein Sprung ein Durchlauf über den Index und eine Dekomprimierung ist. |
+| **Wiedergabe** | `GSReplayPlayer` ist ein Node mit `state_reset`, `record_played`, `seeked` und `finished`. 0,25x bis 8x, Pause, `step_ticks` und `set_channels([...])`, um nur bestimmte Kanäle abzuspielen. |
+| **Springen** | `seek(tick)` springt zum nächsten Keyframe bei oder vor `tick` und spult vor. Er erreicht exakt den Zustand, den das Abspielen von Anfang an erzeugt hätte, geprüft an Dutzenden Ticks, jede Keyframe-Grenze eingeschlossen. |
+| **Abstürze** | In Blöcken geschrieben (standardmäßig eine Sekunde), die jeweils beim Abschluss auf die Platte geschrieben werden, im Web zusätzlich mit IndexedDB synchronisiert. Ein Server, der mitten im Match stirbt, hinterlässt eine Datei, die bis zum letzten vollständigen Block abspielt. |
+| **Integrität** | Der Hash jedes Blocks deckt den vorherigen ab, sodass auch ein aus einer anderen Aufnahme verpflanzter Block zurückgewiesen wird, nicht nur ein bearbeiteter. Gib dem Recorder einen Schlüssel, und jeder Hash wird zum HMAC. |
+| **Größe** | zstd pro Block (ein gleichförmiger Snapshot-Strom schrumpft auf weniger als ein Zehntel), roh gespeichert, wenn Komprimierung ihn vergrößern würde. Obergrenzen pro Datensatz und pro Datei; eine Datei an ihrer Grenze wird sauber abgeschlossen. |
+| **„Save that“** | Ein `GSReplayRing` hält die letzten N Sekunden im Speicher. `rec.save_clip(path, 30.0)` schreibt sie als gewöhnliches Replay, das wie jedes andere abgespielt, angesprungen und verifiziert wird. |
+
+## Wo sich ein Spiel einhängt
+
+<Params>
+  <Param name="keyframe_fn">
+    Gibt den gesamten Zustand des Spiels zurück. Wird von `advance(tick)` am
+    Anfang des Ticks aufgerufen, weil nur in diesem Moment Live-Zustand und
+    Strom übereinstimmen. Ein mitten im Tick genommener Keyframe würde beim
+    Springen doppelt angewandt.
+  </Param>
+  <Param name="GSReplayHeader">
+    Spiel, Karte, Tickrate, Startzeit, die zu Beginn anwesenden Spieler, freies
+    `meta`. Eine gestreamte Datei kann ihren Header nicht neu schreiben, daher
+    sind Beitritte und Abgänge Datensätze auf einem vom Spiel gewählten Kanal.
+  </Param>
+  <Param name="GSReplayEventTap">
+    Zeichnet das `event_fired` eines `gs-server`-Eventbusses auf, abgebrochene
+    Ereignisse eingeschlossen, Objekte durch ihr `describe()` ersetzt.
+  </Param>
+  <Param name="GSReplayNetTap">
+    Umschließt das `send_fn` eines `gs-net`-Managers und zeichnet den
+    ausgehenden Strom **eines** Peers auf. Diese Nutzlasten sind Deltas, sodass
+    eine daraus erstellte Demo nur so gut springt wie die Keyframes, die das
+    Spiel liefert.
+  </Param>
+  <Param name="GSReplayConfig">
+    Verzeichnis, Blocksekunden und -KiB, Keyframe-Sekunden, Komprimierung,
+    Obergrenzen, Ring-Sekunden und -MiB. Geschichtet, sodass
+    `--replay-ring-seconds 300` funktioniert.
+  </Param>
+  <Param name="evidence()">
+    Ein Dictionary in der Form eines Strafeintrags von `gs-moderation`: Pfad,
+    Endhash, Tickbereich.
+  </Param>
+</Params>
+
+## Auf jedem TMC-Server
+
+[Das Server-Tool von TMC](/learn/godot/tooling#tmcs-serverwerkzeug) führt auf jedem Server, den es betreibt, einen Ring, konfiguriert in `cfg/replay.yml` und nie fatal. Er zeichnet den Eventbus des Servers auf (Verbindungen, Spawns, Chat, Befehle, Kicks, Spielwechsel, Abstimmungen, Admin-Aktionen) plus einen Roster-Keyframe: wer da war und was er tat, also genau das, was ein Moderator beim Prüfen einer Meldung fragt. `replay save` in der Konsole schreibt einen Clip, und **zu jedem Kick und Bann wird der Endhash eines Clips abgelegt**. Die Snapshots eines Spiels werden dort bewusst nicht aufgezeichnet: Welche Peer-Sicht behalten wird, entscheidet das Spiel.
+
+<Callout type="warning" title="Eine Kette ohne Schlüssel macht Manipulation sichtbar, aber nicht unmöglich">
+Eine SHA-256-Kette fängt ein Versehen oder eine nachlässige Bearbeitung ab,
+nicht jemanden, der sie neu berechnet. Die Antwort ist ein Schlüssel oder der
+Endhash aus `evidence()`, gespeichert an einem Ort, an den der Besitzer der
+Datei nicht schreiben kann, also genau das, was das Beweisfeld einer Strafe
+ist. Keines von beiden kann eine gekürzte Datei ohne Fußzeile von einem Absturz
+unterscheiden; der anderswo gespeicherte Hash tut das.
+</Callout>
+
+<Callout type="info" title="Noch nicht gegen einen echten Netcode-Strom gelaufen">
+Der Event-Tap läuft im Server-Tool auf echten `gs-server`-Bussen. Der Net-Tap
+wurde nur gegen einen Stellvertreter der richtigen Form geprüft: Das belegt das
+Duck-Typing und das Aufzeichnen, nicht, dass sich die Nutzlasten von `gs-net`
+zu etwas Brauchbarem abspielen lassen.
+</Callout>
+
+<Related>
+- [`gs-spectate`](/learn/godot/addons/gs-spectate)
+- [`gs-moderation`](/learn/godot/addons/gs-moderation)
+- [`gs-timer`](/learn/godot/addons/gs-timer)
+- [`gs-server`](/learn/godot/addons/gs-server)
+</Related>

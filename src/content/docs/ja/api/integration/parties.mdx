@@ -1,0 +1,281 @@
+---
+title: "パーティー"
+description: "パーティーの 5 つのエンドポイント（状態、セッション、マッチ、作成、終了）に加え、メンバー一覧の読み取り、サーバーが予約されたことの把握、それらを制限する行の上限を説明します。"
+order: 10
+source:
+  - docs/api/integration-api.md
+  - src/app/api/integration/v1/party/reservation
+---
+
+すべてのパーティールートは、本文の文字列 `partyId`（読み取りの場合はパス）でパーティーを受け取り、まず認証情報に照らしてパーティーを確認します。
+
+| ステータス | `error` | 理由 |
+| --- | --- | --- |
+| `400` | `Invalid party id.` | その ID はパーティー ID ではありません |
+| `403` | `Party is not on this server.` / `Party does not belong to this app.` | パーティーは認証情報が紐づく項目の範囲外です |
+| `403` | `An integration scoped to a … cannot report party state.` | 認証情報は別の種類の項目に紐づいています |
+| `404` | `Party not found.` | そのようなパーティーはありません |
+| `409` | `Party has ended.` | 終了したパーティーへの報告です。送信をやめてください |
+
+検証に失敗したペイロードは `400` となり、`error: "Invalid payload."` と、失敗したフィールドを最大 5 つ挙げる `detail` が返ります。認証、スコープ、レート制限の失敗は、[エラー](/learn/api/errors#連携の失敗はあえて曖昧にしています)で説明している意図的に曖昧なものです。
+
+### 報告内のプレイヤー
+
+状態、セッション、マッチの報告は、同じ形式でプレイヤーを記述します。必須なのは `name` だけです。
+
+| フィールド | 制限 |
+| --- | --- |
+| `name` | 1～128 文字 |
+| `steamId`、`gameId` | テキスト。それぞれ最大 32 文字、128 文字 |
+| `score` | 正負いずれも 100 万以内の整数 |
+| `kills`、`deaths`、`assist` | 0 から 100 万までの整数 |
+| `seconds` | 0 から 1 年までの整数の秒数 |
+
+`ts` は正の Unix 秒の整数で、`nonce` は[リプレイ対策](/learn/api/authentication#書き込みのリプレイ対策)のために一緒に送ります。**マッチ**の報告では、各プレイヤーは 1 から 1,024 の `place` も持てます。`mapName` は最大 128 文字、`gameMode` は最大 64 文字です。空欄は「分からない」を意味し、保存済みの値は変更されません。
+
+## 状態の報告
+
+<Endpoint method="POST" path="/api/integration/v1/party/state" auth="Integration" scope="PARTY_STATE">
+現在の状況の全体です。10～30 秒ごとにタイマーで無条件に送信してください。
+</Endpoint>
+
+```json
+{
+  "partyId": "4471",
+  "mapName": "de_dust2",
+  "gameMode": "Competitive",
+  "players": [
+    { "name": "Ashley", "steamId": "76561198000000000", "score": 22, "kills": 18, "deaths": 11 },
+    { "name": "Sam", "score": 9 }
+  ],
+  "ts": 1753822800
+}
+```
+
+```json
+{ "ok": true, "matched": 1, "ambiguous": 0, "unmatched": 1 }
+```
+
+`unmatched` は、報告されたプレイヤーのうちパーティーのメンバーでない人数です。サーバーには他の人もいるため、通常は正常です。`matched: 0` が長く続く場合は名前の照合に問題がある兆候です。同じ数値はリクエストログにも記録されるため、計測を仕込まなくても確認できます。
+
+1 回の報告につき `players` に最大 **256 人**まで指定できます。デフォルトは空のリストです（空のリストは全員がゲームにいないと記録します）。
+
+## 正確な参加・退出時刻
+
+<Endpoint method="POST" path="/api/integration/v1/party/session" auth="Integration" scope="PARTY_SESSION">
+1 件の参加または退出です。状態の報告を置き換えるのではなく補完します。
+</Endpoint>
+
+```json
+{
+  "partyId": "4471",
+  "event": "leave",
+  "player": { "name": "Ashley", "steamId": "76561198000000000" },
+  "ts": 1753822812
+}
+```
+
+```json
+{ "ok": true, "applied": true }
+```
+
+`applied: false` は、そのプレイヤーに一致するパーティーメンバーがいなかったことを意味します。これはエラーではなく `200` です。どのプレイヤーがサイトのメンバーかを知る方法はなく、再試行しても意味がないためです。
+
+状態の報告がメンバー一覧を正確に保ちます。セッションは**時刻**を報告間隔の単位ではなく正確なものにします。正しい一覧のためにセッションは必須ではありません。
+
+## ラウンド
+
+<Endpoint method="POST" path="/api/integration/v1/party/match" auth="Integration" scope="PARTY_STATE + PARTY_STATS">
+ラウンドが開始または終了しました。
+</Endpoint>
+
+```json
+{
+  "partyId": "4471",
+  "event": "end",
+  "mapName": "de_dust2",
+  "gameMode": "Competitive",
+  "players": [
+    { "name": "Ashley", "score": 31, "kills": 24, "deaths": 14, "place": 1, "seconds": 1820 }
+  ],
+  "ts": 1753824600
+}
+```
+
+```json
+{ "ok": true, "matchId": "913", "recorded": 1 }
+```
+
+`event` は `start` または `end` で、プレイヤーは最大 256 人まで受け付けます。
+
+`event: "start"` は開いているラウンドを閉じて新しいラウンドを開きます。`event: "end"` は現在のラウンドを閉じて結果を記録します。
+
+**開いているラウンドがない**状態で `end` を送ると、開いてすぐ閉じます。そのため、結果だけを送る報告元でも使える履歴が残ります。
+
+`recorded` は、一致したメンバーに紐づけられた結果の数です。一致しないプレイヤーのスコアは、誰にも紐づけずに保存するのではなく破棄されます。
+
+## パーティーの作成
+
+<Endpoint method="POST" path="/api/integration/v1/party/create" auth="Integration" scope="PARTY_WRITE">
+認証情報に代わってパーティーを作成します。
+</Endpoint>
+
+```json
+{ "name": "Ranked queue", "maxUsers": 10, "type": "PUBLIC" }
+```
+
+```json
+{ "ok": true, "partyId": "4472", "url": "/parties/4472-ranked-queue" }
+```
+
+<Callout type="warning" title="ホストは認証情報の所有者です">
+指定したプレイヤーがホストになることはありません。連携はそれを作成したメンバーとして動作します。責任を問えるのはそのアカウントだけであり、取り消せるのもそのアカウントだけです。
+</Callout>
+
+本文はすべて任意です。`name`（最大 128 文字）、`maxUsers`（2～256、デフォルト 8）、`type`（デフォルト `PUBLIC`）、`serverId`、`categoryId` を指定できます。応答には `partyId` と `url` が含まれます。
+
+`type` は `PUBLIC` または `FRIENDS` に限られます。機械が作成したパスワード付きパーティーは機械しか知らないパスワードになり、プライベートパーティーは誰も管理できない招待リストを持つことになります。
+
+サーバースコープの認証情報は自身のサーバーにパーティーを作成します（`404` はそのサーバーが存在しないことを意味します）。アプリスコープのものは `serverId` を指定できます。その他の種類の認証情報は `403` で拒否されます。
+
+チェックは次の順に行われます。まず不正な本文は `400`、次にすでに稼働中のパーティーをホストしている所有者は `409`（`code` は `conflict` で、認証情報の 1 日の上限は消費しません）、次に上限を使い切った場合は `429`（`code` は `rate_limited`）です。`429` は、拒否に待ち時間がある場合、本文の `retryAfter`（秒）と `Retry-After` ヘッダーを持ちます（認証情報自身の上限は常に持ちます。所有者の 1 日の数値は時間単位のため持ちません）。作成時の `409` や `429` は、すぐに再試行しないことを意味します。
+
+## パーティーの終了
+
+<Endpoint method="POST" path="/api/integration/v1/party/end" auth="Integration" scope="PARTY_WRITE">
+パーティーを終了します。
+</Endpoint>
+
+```json
+{ "partyId": "4471" }
+```
+
+応答は `{ "ok": true, "ended": true, "members": 4, "seconds": 5400 }` で、すでに別の理由で終了していた場合 `ended` は `false` です。終了理由は `HOST` **ではなく** `SERVER` です。パーティーの履歴には実際に起きたことを記録すべきで、「ゲーム側が閉じた」はホストが終了を押したのとは異なります。
+
+## パーティーの読み取り
+
+<Endpoint method="GET" path="/api/integration/v1/party/{id}" auth="Integration" scope="PARTY_READ">
+パーティーとそのメンバー一覧です。
+</Endpoint>
+
+```json
+{
+  "ok": true,
+  "party": {
+    "id": "4471",
+    "name": "Ranked queue",
+    "type": "PUBLIC",
+    "techType": "THIRD_PARTY_SUPPORTED",
+    "maxUsers": 10,
+    "users": 4,
+    "stage": "PLAYING",
+    "startTime": "2026-07-29T20:00:00.000Z",
+    "endTime": null,
+    "mapName": "de_dust2",
+    "gameMode": "Competitive",
+    "hostId": "clx…",
+    "appId": 3,
+    "serverId": 4821
+  },
+  "members": [
+    {
+      "userId": "clx…",
+      "displayName": "Ashley",
+      "gameName": "Ashley",
+      "role": "HOST",
+      "presence": "CONFIRMED",
+      "score": 22,
+      "kills": 18,
+      "deaths": 11,
+      "assist": 0,
+      "joinedAt": "2026-07-29T20:00:00.000Z"
+    }
+  ]
+}
+```
+
+`stage` は `LOBBY`、`SEARCHING`、`READY`（接続して準備する段階）、`PLAYING` のいずれかで、[アプリ API のパーティー](/learn/api/app/social#パーティーオブジェクト)が返すのと同じフィールドです。この形式の他の部分より後に追加されたため、未知のフィールドを無視する古い読み取り側には影響しません。
+
+<Callout type="info" title="ここは匿名化が適用されない唯一の場所です">
+あなたの役割は私たちのメンバー一覧とゲームのプレイヤー一覧を突き合わせることです。あなたから隠されたメンバーは決して照合できず、プレイ時間やスコアが黙って記録されなくなります。同じ理由で、[予約フィード](#サーバーの予約を知る)がもう 1 つの例外です。
+
+サイトの*訪問者*には匿名化された一覧が表示され、メンバーが自ら接続したゲームサーバーには誰がいるかが表示されます。返されるのは表示名と ID だけで、**それ以外は何もありません**。メールアドレスもプロフィールもありません。
+</Callout>
+
+## サーバーの予約を知る
+
+<Endpoint method="GET" path="/api/integration/v1/party/reservation" auth="Integration" scope="PARTY_READ">
+このサーバーに**今**適用されている予約と、その対象です。サーバースコープの認証情報のみ使えます。
+</Endpoint>
+
+プレイセンター経由でサーバーを予約したパーティー（非公開でロックされた予約も含む）がゲームサーバーに届く手段はこれだけです。パーティー用に枠を確保するサーバーは、これで*どの*パーティーかを知ります。[gs-party](/learn/godot/addons/gs-party) は 30 秒ごとに問い合わせます。
+
+リクエストにはサーバーを指定する項目がなく、認証情報自身のサーバーが対象です。予約は 1 つのサーバーに属するため、アプリスコープの認証情報は `400` で拒否されます。
+
+```json
+{
+  "ok": true,
+  "reservation": {
+    "id": "88", "partyId": "4471", "serverId": 4821, "status": "ACTIVE", "private": true,
+    "startsAt": "2026-09-23T20:00:00.000Z", "endsAt": "2026-09-23T22:00:00.000Z",
+    "releasedAt": null, "requestedById": "clx…", "note": null
+  },
+  "party": { "id": "4471", "name": "Scrim", "maxUsers": 10, "hostId": "clx…", "endTime": null },
+  "members": [ { "userId": "clx…", "displayName": "Ashley", "role": "HOST" } ]
+}
+```
+
+予約がない場合は `{ "ok": true, "reservation": null }` です。
+
+<Callout type="warning" title="現在有効な予約のみが返されます">
+時間枠が現在を含む `ACTIVE` な予約です。後の時刻で承認された予約は早めに返されません。そうしないと、パーティーの時刻より前にサーバーが常連を追い返し始めてしまうためです。
+</Callout>
+
+`members` はパーティーに参加したメンバーで、サーバーの役割は彼らを認識することなので**匿名化されません**。`userId` で照合してください（gs-auth 後の gs-server セッションの uid は `backbone:<userId>` です）。`displayName` はサーバー自身のメッセージ用なので、照合に使ってはいけません。名前で照合すると、ホストを名乗る他人が入れてしまいます。
+
+## プレイヤーの検索
+
+<Endpoint method="GET" path="/api/integration/v1/user/lookup" auth="Integration" scope="USER_LOOKUP">
+ゲーム内の名前をメンバーに解決します。
+</Endpoint>
+
+```
+GET /api/integration/v1/user/lookup?partyId=4471&name=Ashley
+```
+
+`partyId` は必須で、`name` か `steamId` の少なくとも一方も必要です（ない場合は `400` で `Provide a name or a steamId.` が返ります）。誰にも一致しない場合は `{ "ok": true, "found": false, "ambiguous": false }` です。
+
+```json
+{
+  "ok": true,
+  "found": true,
+  "ambiguous": false,
+  "via": "steamId",
+  "user": { "id": "clx…", "displayName": "Ashley" }
+}
+```
+
+意図的に可能な限り狭い照会にしています。回答するのは、認証情報に権限があるパーティー内**のみ**で、自らそのパーティーに参加済みのメンバー**のみ**が対象で、返すのは ID と表示名だけです。名前からアカウントを一般に検索できる機能は、攻撃者にとってこの API の他のすべてを合わせたよりも価値があるからです。
+
+`ambiguous: true` は、その名前に該当しうるメンバーが複数いることを意味し、どれかは答えません。
+
+## 行の上限
+
+以下はいずれも、特記がない限り**拒否せず機能を縮小します**。実際の長期運用ではいつか超えるものがあり、それをエラーにすると、誰も見ていないときに動いているソフトウェアが壊れるためです。
+
+| 上限 | デフォルト | 到達した場合 |
+| --- | --- | --- |
+| パーティーごとの記録マッチ数 | 500 | `match start` は何も開きません。応答に `capped: true`、`note`、null の `matchId` が含まれます |
+| 認証情報ごとの 1 日のパーティー作成数 | 200 | `retryAfter`（秒）付きの **`429`**。これは本当にエラーです。以降の操作はすべて存在しないパーティーに対するものになるためです |
+| 所有者ごとの 1 日のパーティー作成数 | 50（ロールごと） | 拒否されます。あなたのパーティーは所有者のパーティーで、所有者自身のアカウントと同じ数値に数えられます。`429` は上記のとおり理由が示されます |
+
+<Callout type="info" title="1 日のパーティー上限がある理由">
+稼働中のパーティーは 1 つというルールで、認証情報が同時に複数持つことはすでに防げます。しかし作成→終了→作成はルールに反せず、毎回 1 行追加されます。
+</Callout>
+
+<Related>
+- [チャット中継](/learn/api/integration/chat)
+- [ゲームの連携](/learn/parties/integration)
+- [パーティーの概念](/learn/parties)
+- [アプリ API のパーティー](/learn/api/app/social) - プレイヤー側
+</Related>

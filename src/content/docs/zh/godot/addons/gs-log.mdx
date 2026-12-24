@@ -1,0 +1,131 @@
+---
+title: "gs-log"
+description: "gs-core 的 GSLog 的接收层——轮转文件、内存环形缓冲、syslog、数据库表或托管收集器；门控、脱敏和批量处理在所有目标之前只做一次。"
+navTitle: "gs-log"
+order: 12
+badge: new
+keywords:
+  - "logging"
+  - "log"
+  - "sink"
+  - "syslog"
+  - "Loki"
+  - "Datadog"
+  - "Seq"
+  - "OpenTelemetry"
+  - "Sentry"
+  - "redaction"
+  - "rate limit"
+source:
+  - dev02:godot/gs-log/README.md
+  - dev02:godot/gs-log/CLAUDE.md
+  - dev02:godot/gs-log/docs/design.md
+  - dev02:godot/gs-log/docs/wiring.md
+---
+
+集合中的其他插件早已在调用 `GSLog`。本插件决定这些记录实际去向何处。
+
+需要 `gs-core`。
+
+```gdscript
+var router := GSLogRouter.new()
+router.set_context({"service": "fc", "env": "prod", "host": "eu-1"})
+
+router.targets.append(GSLogTargetFile.new("user://logs", "fc"))
+router.targets.append(GSLogTargetMemory.new(512))   # the console, and bug reports
+
+add_child(router)                                    # starts on _ready
+```
+
+<Callout type="info" title="`GSLog` 是正门，保持不变">
+整个家族有数百个文件调用 `GSLog.info(...)`，它们都无需改动。gs-log 作为**接收器**挂接，接手问题的另一半：记录发出之后会怎样。没有 autoload——需要时自行放置一个 `GSLogRouter`。
+</Callout>
+
+## 为什么这是插件而不是四行 `FileAccess`
+
+专用服务器的日志是运维产物：管理员用 grep 查它，管理决定以它为依据，在无头机器上它是唯一的界面。一旦运行多台服务器，有用的问题就无法靠单台机器上的文件回答了。
+
+让“发送到别处”变得*安全*而不只是可行的一切，对每个目标都相同，这正是本插件：
+
+<Params>
+  <Param name="日志洪峰不能演变成故障">
+    受攻击的服务器产生的日志与平时不同：一个畸形包在循环中能把每秒一行变成一万行相同内容。gs-log 把它们合并为一行加计数，按频道限速，并明确说出抑制了多少。
+  </Param>
+  <Param name="队列必须有上限">
+    收集器消失，游戏继续写日志，四十分钟后服务器因内存耗尽被杀——被自己的日志害的。每个队列都有记录数*和*字节数上限、丢弃策略，以及丢弃内容的记录。
+  </Param>
+  <Param name="机密不得外泄">
+    管理员自己机器上的文件可以保存会话票据；带网页界面、保留九十天的托管服务不行，有人贴到公开跟踪器的错误报告也不行。脱敏在所有目标之前执行一次。
+  </Param>
+  <Param name="收集器宕机不得影响帧率">
+    同一时间只有一个请求在途，连续失败后断路器打开，永远不会被接受的批次会被丢弃，而不是挡在后面所有记录前无限重试。
+  </Param>
+</Params>
+
+## 级别是承诺，不是音量旋钮
+
+| 级别 | 含义 | 应由谁处理 |
+| --- | --- | --- |
+| `TRACE` | 按帧、按包、按实体的细节 | 无人。你正在调试。 |
+| `DEBUG` | 一个决定或状态转换 | 之后回看的你。 |
+| `INFO` | 管理员想保留的内容 | 无人。这就是记录。 |
+| `WARN` | 可恢复，但终究应有人查看 | 某人，迟早。 |
+| `ERROR` | 操作失败 | 某人，今天。 |
+| `FATAL` | 进程无法继续 | 某人，立刻。 |
+
+`ERROR` 的价值全在于它从未表示过*“玩家输入了一条未知命令”*。
+
+<Callout type="warning" title="`FATAL` 是保留级别，也是一个承诺">
+它表示启动失败、监听器打不开、进程所需状态已丢失——而不是“一个很糟的错误”。承诺是随后会关闭，正因为很少做出才有价值：整个家族中恰好只有**一个** `FATAL`。gs-log 履行自己这一侧，**一旦收到就刷新所有目标**，因为进程结束时仍在缓冲区里的记录永远没人能读到。`log test fatal` 也因同样理由被拒绝。
+</Callout>
+
+级别出现在每一行、每种格式中，始终如此：
+
+```
+2026-09-14T04:59:08.051Z inf server   booting hostname="fc" port=27015 slots=16
+2026-09-14T04:59:09.114Z WRN vote     could not open the vote yet reason=time
+```
+
+固定宽度的三个字符，使消息列在成片日志中对齐，眼睛不用读就能找到大写行。
+
+在数据库中是**两列**——整数 `level` 用于排序和过滤，旁边的 `level_name` 用于阅读。只按名称排序得到 `ERROR < FATAL < INFO < WARN`：按字母顺序，几乎恰好反了。
+
+## 记录可以去哪里
+
+| 目标 | 用途 |
+| --- | --- |
+| `GSLogTargetFile` | 每台专用服务器都有的轮转文件。可读格式或 JSON 行。 |
+| `GSLogTargetMemory` | 环形缓冲：游戏内控制台、`status` 输出、错误报告以及附在崩溃上的面包屑。 |
+| `GSLogTargetSyslog` | 基于 UDP 或 TCP 的 RFC 5424。每台 Linux 主机都已在监听，无需账号。 |
+| `GSLogTargetSql` | 一张表，经任何带 `execute(sql, params)` 的驱动。批量插入、按保留期删除以及尾部查询。 |
+| `GSLogTargetHttp` | 所有托管服务，字节内容由 `GSLogFormat` 决定。 |
+
+## 传输格式
+
+| 格式 | 说明 |
+| --- | --- |
+| `GSLogFormatNdjson` | 每行一个 JSON 对象。任何代理、管道和自写接收端都接受。**从这里开始。** |
+| `GSLogFormatLoki` | Grafana Loki 的 push API，标签有意保持低基数。 |
+| `GSLogFormatElastic` | 经 `_bulk` 的 Elasticsearch 和 OpenSearch——并检查响应体，因为该 API 在全部拒绝时仍返回 `200`。 |
+| `GSLogFormatSplunk` | HTTP Event Collector。 |
+| `GSLogFormatDatadog` | v2 日志接入。 |
+| `GSLogFormatSeq` | CLEF 格式的 Seq。列表中社区一个下午就能自建的那个。 |
+| `GSLogFormatGelf` | 基于 HTTP 的 Graylog GELF。 |
+| `GSLogFormatOtlp` | 基于 OTLP/HTTP 的 OpenTelemetry 日志。指向一个收集器，再从那里分发。 |
+| `GSLogFormatSentry` | 是错误跟踪而非日志收集：只有严重记录成为事件，面包屑由环形缓冲提供。 |
+
+再加一个只需一个小文件——构造请求体、指定路径和请求头、说明成功响应的样子。
+
+## `log` 命令
+
+`GSLogCommands` 的形态符合 [gs-console](/learn/godot/addons/gs-console) 的 `GSConsoleBridge` 鸭子类型要求，因此可接入客户端或服务器控制台，而 gs-log 不依赖其中任何一个：
+
+```gdscript
+console.add_source(GSConsoleBridge.wrap(GSLogCommands.new(router), "log"))
+```
+
+<Related>
+- [gs-core](/learn/godot/addons/gs-core) — `GSLog` 本身所在之处
+- [gs-console](/learn/godot/addons/gs-console)
+- [gs-server](/learn/godot/addons/gs-server) — 唯一一个日志值得实时跟踪的进程
+</Related>

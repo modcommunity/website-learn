@@ -1,0 +1,100 @@
+---
+title: "Cloud-Speicherstände"
+description: "Die Speicherdaten eines angemeldeten Spielers für deine App, auf der Website gespeichert und von deinem Spielserver geschrieben."
+navTitle: "Cloud-Speicherstände"
+order: 56
+keywords:
+  - "cloud save"
+  - "save data"
+  - "progress"
+  - "SAVES_READ"
+  - "SAVES_WRITE"
+  - "if_sha256"
+source:
+  - docs/api/cloud-saves.md
+---
+
+Ein Cloud-Speicherstand ist ein kleines Textdokument, das für einen Spieler in einer App geführt wird. Dein Spielserver liest es, wenn der Spieler beitritt, und schreibt es während des Spielens, sodass sein Fortschritt ihm zum nächsten Besuch und auf andere deiner Server folgt.
+
+Der Server entscheidet, was gespeichert wird. Das eigene Token eines Spielers kann diese Speicherstände weder lesen noch ändern, du kannst also dem vertrauen, was du zurückliest.
+
+## Aus Godot
+
+In einem Spiel auf Basis von [`gs-game`](/learn/godot/addons/gs-game) benennst du einen Slot in deinem Servermodul:
+
+```gdscript
+func _cloud_save_slot() -> String:
+    return "main"
+
+func _cloud_save_loaded(session: GSClientSession, payload: Dictionary) -> void:
+    _gold[session.userid] = int(payload.get("gold", 0))    # {} on a first visit
+
+func _gold_changed(session: GSClientSession) -> void:
+    save_to_cloud(session, {"gold": _gold[session.userid]})
+```
+
+`save_to_cloud` gibt `false` zurück, wenn nichts gespeichert wurde: Der Spieler ist ein Gast oder sein Speicherstand wurde noch nicht gelesen. Bis `_cloud_save_loaded` läuft, behandle den Fortschritt des Spielers als unbekannt, nicht als null.
+
+Ohne `gs-game` nutzt du `GSSaveCloud` aus dem Addon `gs-save`:
+
+```gdscript
+var opened := await cloud.open(scoped_key)    # the key the site gave you for the player
+if opened.ok:
+    var slots: GSSaveSlots = opened.value
+    slots.save("main", {"gold": 120})
+await cloud.close(scoped_key)                 # they left
+```
+
+Schreibzugriffe werden gebündelt und alle paar Sekunden, beim Verlassen des Spielers und beim Beenden des Servers gesendet. Ein abgeschossener Server kann die letzten Sekunden verlieren.
+
+## Über HTTP
+
+Nutze eine Integrations-Zugangsberechtigung mit `SAVES_READ` und `SAVES_WRITE`. Ein Server, der sich [registriert](/learn/api/integration/enrolment), bekommt beide. `player` ist der bereichsgebundene Schlüssel, den die Website diesen Zugangsdaten beim Beitritt des Spielers gegeben hat, wie bei [Profilen](/learn/api/integration/profiles).
+
+<Endpoint method="GET" path="/api/integration/v1/saves" auth="Integration" scope="SAVES_READ">
+`?player=` listet die Speicherstände des Spielers. Füge `&key=` hinzu, um einen zu lesen; `save` ist `null`, wenn es keinen gibt.
+</Endpoint>
+
+<Endpoint method="POST" path="/api/integration/v1/saves" auth="Integration" scope="SAVES_WRITE">
+Speichert `{player, key, text, if_sha256?}`.
+</Endpoint>
+
+<Endpoint method="POST" path="/api/integration/v1/saves/delete" auth="Integration" scope="SAVES_WRITE">
+Löscht `{player, key}`.
+</Endpoint>
+
+```json
+{ "player": "<scoped key>", "key": "main", "text": "{\"gold\":120}", "if_sha256": "" }
+```
+
+`key` hat 1 bis 128 Zeichen aus `A-Za-z0-9._/-`. `text` ist beliebiger Text; binäre Daten als base64 kodieren.
+
+<Callout type="info" title="Sende if_sha256, damit zwei Server sich nicht überschreiben">
+Übergib den zuletzt gelesenen `sha256`. Hat sich der Speicherstand seitdem geändert, bekommst du einen `409` `conflict` und nichts wird geschrieben. Eine leere Zeichenkette heißt „nur wenn es noch keinen Speicherstand gibt“.
+</Callout>
+
+## Wer einen Speicherstand erreicht
+
+- Die App stammt aus den Zugangsdaten, nie aus der Anfrage, sodass niemand die Speicherstände einer anderen App benennen kann.
+- App-Zugangsdaten verwenden die Speicherstände der App.
+- Server-Zugangsdaten verwenden die eigenen Speicherstände dieses Servers. Sie teilen die Speicherstände der App nur, wenn der App-Besitzer gemeinsame Profile erlaubt und der Server teilnimmt.
+- Ein unbekannter Spieler ist ein `404` `unknown_player`. Ein Gast hat keinen bereichsgebundenen Schlüssel, also auch keine Speicherstände.
+
+## Limits
+
+Der Administrator der Website legt jedes Limit fest, und `0` heißt unbegrenzt: die Größe eines Speicherstands, die Anzahl der Speicherstände, die Gesamtgröße pro Spieler sowie Lese- und Schreibzugriffe pro Minute und Spieler.
+
+| Status | `code` |
+| --- | --- |
+| `403` | `server_not_allowed` |
+| `404` | `unknown_player` |
+| `409` | `conflict`, `too_many_saves` |
+| `413` | `payload_too_large`, `quota_exceeded` |
+| `429` | `rate_limited`; warte auf `Retry-After` |
+
+Wiederhole bei einem Netzwerkfehler, einem `5xx` oder einem `429`. Jede andere Ablehnung gibt wieder dieselbe Antwort.
+
+<Related>
+- [Spielerprofile](/learn/api/integration/profiles)
+- [App-Punkte](/learn/api/integration/points)
+</Related>

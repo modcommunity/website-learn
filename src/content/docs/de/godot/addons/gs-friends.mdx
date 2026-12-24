@@ -1,0 +1,100 @@
+---
+title: "gs-friends"
+description: "Die Freundesliste des Spielers und die Präsenz von der TMC-Website — wer online ist, in welchem Spiel, auf welchem Server und in welcher Party — sowie ein „Freund beitreten“, das an den Party- oder Connect-Code des Spiels übergibt, ohne einen davon zu benennen."
+navTitle: "gs-friends"
+order: 192
+badge: new
+keywords:
+  - "friends"
+  - "friends list"
+  - "friend request"
+  - "presence"
+  - "online status"
+  - "rich presence"
+  - "join friend"
+  - "join game"
+  - "heartbeat"
+source:
+  - dev02:godot/gs-friends/README.md
+  - dev02:godot/gs-friends/CLAUDE.md
+  - dev02:godot/gs-friends/docs/design.md
+  - dev02:godot/gs-friends/docs/backbone-contract.md
+  - ../website-city/docs/api/app-social.md
+---
+
+Die Website hat schon lange Freunde, aber nur hinter ihrem Session-Cookie, das ein Spielclient nicht besitzt — und sie hatte **keine Präsenz** im für ein Spiel nötigen Sinn: auf welchem Server jemand ist und ob man ihm beitreten kann. `gs-friends` ist die Spielseite von beidem, über die [App-Routen](/learn/api/app/social) der Website.
+
+Benötigt `gs-core`. Der Client von gs-auth, der Client von [gs-party](/learn/godot/addons/gs-party) und der Connect-Code des Spiels werden per Duck Typing erreicht und nie benannt.
+
+```gdscript
+var friends := GSFriendsClient.new()
+var app := GSFriendsBackendApp.new()
+app.client = auth          # gs-auth's GSAuthClient: it holds the token and refreshes it
+friends.backend = app
+friends.join_party_fn = func(party_id: String, _friend: GSFriend) -> GSResult:
+    return await party.join(party_id)          # a GSPartyClient, if the game has parties
+friends.connect_fn = func(server_id: int, _friend: GSFriend) -> GSResult:
+    return await game.connect_to_server(server_id)
+add_child(friends)
+
+friends.friend_online.connect(func(f: GSFriend): hud.toast("%s is online" % f.display_name))
+party.joined_party.connect(func(p): friends.set_party(p.id))
+```
+
+## Die Website besitzt die Liste
+
+Freundschaften werden auf der Website geschlossen, beantwortet und beendet; das Spiel hält einen Schnappschuss, so frisch wie der letzte Abruf (alle 30 s — die Seite pusht nichts). Jede Änderung wird an ein `GSFriendsBackend` gerichtet:
+
+| | |
+| --- | --- |
+| `GSFriendsBackendApp` | Die Website, als angemeldeter Spieler. |
+| `GSFriendsBackendLocal` | Die Regeln der Website, im Prozess auf einem `GSFriendsLocalHub` ausgeführt — für ein LAN, einen Offline-Build und die Test-Suite. |
+
+Der Hub trägt die Regeln der Seite, aus ihrem Router gelesen statt geraten: **jemanden anzufragen, der dich bereits angefragt hat, nimmt seine Anfrage an**; nach einer Ablehnung wartet nur der abgelehnte Absender sieben Tage; nur der Adressat darf antworten, und nur der Absender darf zurückziehen (was keine Abklingzeit hinterlässt). Eine Ablehnung trägt den Schlüssel der Seite in `GSError.detail` — `friends.request.deny.pending`, `friends.request.deny.cooldown`, `presence.deny.detail` — bei beiden Backends.
+
+`GSFriendsClient` bietet `send_request`, `accept`, `decline`, `cancel_request` (eine gesendete zurückziehen, anhand ihrer `outgoing`-ID) und `remove_friend` und sendet `friend_added`, `friend_removed`, `friend_online`, `friend_offline`, `friend_presence_changed`, `request_received`, `requests_changed`, `friends_changed`, `presence_posted` und `request_failed`.
+
+## Präsenz
+
+Eine Präsenz ist das, was Freunde sehen: ein Status (`offline`, `online`, `in_game`, `away`), welches Spiel, welcher Server, welche Party, ob man beitreten kann, und eine Zeile, die das Spiel schreibt („Runde 3 von 5“). Das Spiel setzt die Teile — `set_status`, `set_server`, `set_party`, `set_joinable`, `set_detail` — und der Client sendet sie:
+
+- **Per Heartbeat**, alle 45 s gegenüber den 120 s Lebensdauer der Seite, sodass zwei Sendungen verloren gehen können, bevor ein Spieler offline flackert. Antwortet die Seite mit einer kürzeren `ttlSec`, verkürzt sich der Heartbeat auf 40 % davon.
+- **Sofort bei einer Änderung, entprellt** ab der ersten Änderung eines Schubs. Einem Server beizutreten setzt den Server, dann die Party, dann „joinable“ — das ist eine Sendung, und ein Schub, der endet, wo er begann, ist keine.
+- **`go_offline()`** sendet sofort und stoppt den Heartbeat. Rufe es beim Beenden auf, sonst sehen Freunde den Spieler bis zu zwei weitere Minuten online — und versuchen, ihm beizutreten. Es wartet auf eine bereits laufende Heartbeat-Sendung, sodass die Offline-Sendung nicht von einer verspäteten „online“-Sendung überholt werden kann.
+
+## Einem Freund beitreten
+
+`join(friend_user_id)` verbraucht zuerst ein frisches `GET presence` für diesen Freund, weil die Liste eine halbe Minute alt sein kann, und dann:
+
+1. tritt es seiner **Party** über `join_party_fn` bei, falls sie beitretbar ist, oder
+2. verbindet es sich über `connect_fn` mit seinem **Server** — auch wenn die Party ablehnt, weil der Spieler dort sein wollte, wo sein Freund ist (die Ablehnung der Party wird im Ergebnis als `partyRefused` behalten, bei Erfolg in `value` und in `error.context`, wenn dann auch die Server-Verbindung scheitert), oder
+3. lehnt mit `friends.join.deny.notFriend`, `.offline`, `.notJoinable` oder `.unsupported` ab — Letzteres, wenn das Spiel weder seine Party noch seinen Server erreichen kann.
+
+Eine `join_party_fn`, die etwas anderes als ein `GSResult` zurückgibt, ist ein Fehler statt eines stillen Erfolgs. Ein nacktes 404 von den App-Routen bedeutet, dass die Seite älter als die Friends-Routen ist (oder eine andere Seite); der Client erkennt es an einem Flag im Kontext des Fehlers, nicht am Wortlaut des Hinweises.
+
+Eine Präsenz trägt die Server-**ID** der Seite; sie in eine Adresse umzuwandeln ist Aufgabe von `connect_fn`, meist über [gs-browser](/learn/godot/addons/gs-browser).
+
+<Callout type="warning" title="Offline ist leer, egal aus welchem Grund">
+Eine abgelaufene Präsenz, ein gesendetes `offline` und ein Spieler, der seine Aktivität auf der Website verbirgt, lesen sich alle gleich: jedes Feld null, nicht beitretbar, kein Zeitstempel. Die Alternative — „offline, zuletzt auf Server 12“ — zeigt den Server eines verborgenen Spielers allen. `GSPresence.has_destination()` ist bei allen dreien false, sodass nichts Nachgelagertes einem folgen kann.
+</Callout>
+
+<Callout type="warning" title="Jede Sendung ersetzt die ganze Präsenz">
+Ein Feld, das in einer Sendung fehlt, wird auf der Seite gelöscht, nicht behalten. Und nur ein **Game**-Token platziert seinen Spieler: Die Sendung eines Device-Tokens behält `status` und `detail`, verwirft aber Server, Party und `joinable`.
+</Callout>
+
+<Callout type="info" title="Der erste Abruf ist leise; Anfragen nicht">
+Ein Spiel, das beim Start für jeden bereits spielenden Freund „ist online gekommen“ einblendet, würde mit einer Wand von Toasts öffnen, daher sendet die erste Liste nur `friends_changed`. Eine offene Anfrage ist ein Posteingang, kein Status, also feuert `request_received` für jede beim ersten Sehen — auch beim Start.
+</Callout>
+
+<Callout type="info" title="Anfrage-IDs sind Ganzzahlen">
+`GSFriendRequest.id` ist ein `int`, weil die Freundschafts-ID der Seite eine ist und ein zurückgeschickter String abgelehnt würde. Party-IDs dagegen sind Strings.
+</Callout>
+
+Nicht enthalten: Blockieren, Freundessuche und Vorschläge sowie jegliche UI — [gs-ui](/learn/godot/addons/gs-ui) zeichnet, dies sendet Signale. Eine Seite ohne die Friends-Routen wird einmal auf INFO protokolliert, nicht als Ausfall.
+
+<Related>
+- [App API: Freunde, Präsenz und Partys](/learn/api/app/social)
+- [`gs-party`](/learn/godot/addons/gs-party)
+- [`gs-chat`](/learn/godot/addons/gs-chat)
+- [`gs-auth`](/learn/godot/addons/gs-auth)
+</Related>

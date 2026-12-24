@@ -1,0 +1,115 @@
+---
+title: "gs-npc"
+description: "NPC とは何か。シーンを読み込まずに検査できるカタログ、個体数予算、ターゲットに固定する知覚、コードで作った地図の定数から生成するナビゲーション。"
+navTitle: "gs-npc"
+order: 320
+badge: new
+keywords:
+  - "npc"
+  - "ai"
+  - "bots"
+  - "navigation"
+  - "navmesh"
+  - "pathfinding"
+  - "perception"
+  - "cover"
+  - "population"
+source:
+  - dev02:godot/gs-npc/README.md
+---
+
+`gs-npc` は NPC 層です。定義のカタログ、個体数予算と種類ごとの上限を持つスポナー、知覚、gs-combat があれば渡す体力、ナビゲーショングラフ。2D ワールドはその XZ 平面なので、感覚、ステアリング、ナビゲーションがそのまま動きます。
+
+`gs-core` が必要です。
+
+## 使い方
+
+```gdscript
+var npcs := GSNpcSpawner.new()
+npcs.authoritative = true                       # on the server only
+npcs.catalogue = catalogue
+npcs.limits = GSNpcLimits.new()
+npcs.world_ref = GSNodeRef.of_path(^"../World")
+add_child(npcs)
+
+npcs.set_nav_data(load("res://maps/pg_lobby.nav.tres"))   # once per map change
+
+# Every simulated tick:
+npcs.set_candidates(players_as_candidates())
+npcs.tick(delta)
+```
+
+<Details title="例：定義とブレイン">
+
+```gdscript
+var zombie := GSNpcDef.make(&"zombie", "res://npcs/zombie.tscn")
+zombie.brain_script_path = "res://npcs/zombie_brain.gd"   # a PATH, never a class name
+zombie.faction = &"hostile"
+zombie.max_health = 100.0
+zombie.sight_range = 30.0
+zombie.hearing_range = 12.0
+zombie.meta = {"speed": 3.4}
+catalogue.add(zombie)
+```
+
+```gdscript
+extends "res://addons/gs_npc/runtime/gs_npc_brain.gd"
+
+func _npc_think(delta: float) -> void:
+    if not npc.has_target():
+        return
+    steer_along_path(target_position(), tune(&"speed", 3.0), delta)
+```
+
+</Details>
+
+<Callout type="warning" title="サーバー権威で、予測しない">
+NPC の位置は経路探索、ステアリング、剛体 NPC では物理ソルバーの出力で、どれもマシン間で再現できません。全 NPC はサーバーの持ち物で、クライアントは指示されたものを数十ミリ秒遅れの補間で描きます。
+</Callout>
+
+## 知覚はターゲットに固定する
+
+毎ティック最寄りの候補を選び直さず、ヒステリシスと猶予期間を使います。常に再評価する NPC は近くに立つ 2 人の間で揺れ、どちらへの攻撃も完了しません。
+
+## ナビゲーション
+
+この機能が想定する地図（NPC を載せるゲームの地図）は定数からコードで作るため、`NavigationMesh` をベイクする元の形状がありません。`GSNpcNavBuilder` は形状と同じ定数から点グラフを生成し、`GSNpcNavData.source_digest` はスイートが比較して、地図が動いてグラフが動いていないことを検出します。
+
+手作りの形状を持つゲームは Godot の `NavigationRegion3D` を使うべきで、ここに妨げるものはありません。ナビデータのないスポナーはどこにでも出現させ、`NavigationAgent3D` を持つブレインはそれで経路を引きます。
+
+A* を超える機能は Recast & Detour と 20 年のナビメッシュの実践から読み取りました：
+
+| | |
+| --- | --- |
+| スムージング | 2 メートルのグリッドは 8 方向にしか曲がれず、広い部屋の経路は階段状に見えます。`find_smooth_path` は世界にない角を取り除きます。既定でオン。 |
+| エリア | 点は水、危険地帯、出入口になれます。`GSNpcNavFilter` がエリアにコストを与え、NPC は池を回り、回る方が悪ければ歩いて渡ります。 |
+| フラグ | しゃがみ、ジャンプ、回避、ドア。`nav_exclude_flags` はある種の NPC が使えないものを示します。這うトンネルは地図の事実、通れるかは NPC の事実です。 |
+| 部分経路 | 到達できない目標には最も近づく経路を返し、`GSNpcPath.partial` がそう示します。たどるのは正しく、着くと信じるのは誤りです。 |
+| 遮蔽 | 壁の位置と向きを生成時に記録するので、ブレインは「あれからどこに隠れるか」を尋ねられます。グラフだけ渡された実行時は元の地図をレイキャストできません。 |
+
+```gdscript
+var filter := GSNpcNavFilter.new()
+filter.set_area_cost(GSNpcNavData.AREA_WATER, 6.0)
+graph.filter = filter
+
+var path := graph.find_smooth_path(from, to, 2.0, true)   # smoothed, may be partial
+var spot := nav.cover_position_from(npc.position(), enemy_position)
+```
+
+ネイティブ探索が既定です。`find_path` は `AStar3D`（フィルター署名ごとに 1 つ、初回使用時に構築）を使い、混んだウェーブの経路探索をティックの大半からミリ秒の数分の一にしました。`use_native_search = false` はスクリプト探索を残し、スイートが基準にします。`can_walk_straight` はグリッド間隔の 4 分の 3 より広く調べないので、スムージングが障害物の角を切らなくなり、`GSNpcSpawner.smooth_horizon` は経路の最初の点だけを滑らかにします（既定の 0 は全部）。追跡者は終点に着くずっと前に経路を引き直すからです。滑らかな経路が引っかけたドア枠に押し付けられた追跡者には `GSNpcPath.go_rough(now, seconds)` を指示できます。数秒間、角を滑らかにせず到着半径を 0.5 メートルにします。
+
+## シードはオブジェクトではなくスポーンごと
+
+各 NPC は `GSNpcInstance.seed`（API 2）を持ち、ブレインが結び付く前にスポナーが設定するので最初の選択から参照できます。`GSNpcSpawner.seed_base`（リプレイが記録時の値を受け取れるようセッションのシードから設定。0 のままなら同じ順のスポーンに全サーバーが同じ選択をする）とスポーン数から、または `seed_source` が返すゲームの番号（通常は NPC のエンティティ id）から作ります。**`get_instance_id()` は返さないでください。** エンジンのオブジェクト id はプロセスが先に作ったオブジェクト数に依存し、同じラウンドの 2 台のサーバーが食い違いました。すべての鍵は `instance_id` のままで、シードは選択専用です。
+
+スポナーは読み込んだシーンとブレインをすべて保持し、`warm()` は地図読み込み時に全種類を読み込みます。以前は種類の初スポーンがプレイ中のスクリプトコンパイルになっていたためです。
+
+## 意図して 3 つのアドオン
+
+**gs-npc** は NPC が何かです。[**gs-npc-ai**](/learn/godot/addons/gs-npc-ai) は判断の仕方、[**gs-npc-ai-director**](/learn/godot/addons/gs-npc-ai-director) は個体数とペース配分です。カタログと予算が欲しいゲームは、使わない判断エンジンを入れません。
+
+<Related>
+- [gs-npc-ai](/learn/godot/addons/gs-npc-ai) · [gs-npc-ai-director](/learn/godot/addons/gs-npc-ai-director)
+- [gs-combat](/learn/godot/addons/gs-combat)：存在すれば NPC のダメージの行き先
+- [gs-spawn](/learn/godot/addons/gs-spawn)：何がどこに現れるかを決めるもう一つのもの
+</Related>

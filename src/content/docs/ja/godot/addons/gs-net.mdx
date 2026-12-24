@@ -1,0 +1,247 @@
+---
+title: gs-net
+description: "Godot 向けのマルチプレイヤーネットコード。ティック同期、ビット単位で詰めたワイヤーフォーマット、宣言的レプリケーション、スナップショット補間、リコンシリエーション付きのクライアント側予測、ラグ補償、インタレストマネジメント。"
+navTitle: gs-net
+order: 140
+badge: updated
+keywords:
+  - "netcode"
+  - "multiplayer"
+  - "replication"
+  - "prediction"
+  - "reconciliation"
+  - "interpolation"
+  - "lag compensation"
+  - "rollback"
+  - "snapshot"
+  - "interest management"
+  - "bandwidth"
+  - "schema"
+  - "protocol version"
+  - "wire id"
+  - "compatibility"
+source:
+  - dev02:godot/gs-net/README.md
+  - dev02:godot/gs-net/CLAUDE.md
+  - dev02:godot/gs-net/docs/prediction.md
+  - dev02:godot/gs-net/docs/timelines.md
+  - dev02:godot/gs-net/docs/replication.md
+  - dev02:godot/gs-net/docs/wire.md
+---
+
+ネットコード一式です。ティック同期、ビット単位で詰めたワイヤーフォーマット、
+レプリケーション、スナップショット補間、クライアント側予測、ラグ補償、
+インタレストマネジメントを備えます。
+[`gs-server`](/learn/godot/addons/gs-server)、Godot 標準のマルチプレイヤー、
+独自のトランスポートのいずれとも使えます。**ソケットを所有することはありません**。
+
+`gs-core` が必要です。
+
+```gdscript
+var net := GSNetManager.new()
+net.is_server = true
+net.config = GSNetConfig.new()
+add_child(net)
+
+net.spawner.register_prefab(&"player", preload("res://player.tscn"))
+net.interest = GSNetInterestGrid.new()
+net.send_fn = func(peer, payload, delivery): my_transport.send(peer, payload)
+
+net.start()
+```
+
+`GSNetIdentity` を追加し、何をレプリケートするかを**宣言する**ことで、ネットワーク
+対応になります。
+
+```gdscript
+class_name PlayerMovement extends GSNetBehaviour
+
+var position: Vector3
+var velocity: Vector3
+var ammo: int
+
+func _register_net_vars() -> void:
+    replicate(&"position", GSNetVar.Type.VECTOR3_POSITION).interpolated()
+    replicate(&"velocity", GSNetVar.Type.VECTOR3_VELOCITY).with_epsilon(0.05)
+    replicate(&"ammo", GSNetVar.Type.UINT).bits(9).to_owner_only()
+
+func _net_simulate(tick: int, delta: float) -> void:
+    position += velocity * delta      # server AND owning client
+```
+
+変更検知、量子化、送信先のフィルタリング、レート制限、補間、予測はすべてこの宣言から
+導かれます。
+
+## 得られるもの
+
+**収まるワイヤーフォーマット。** 4 km の世界でセンチメートル単位に量子化した位置は、
+軸あたり 32 ビットではなく 19 ビットで済みます。回転は smallest-three を使い、
+128 ビットではなく 29 ビットで、誤差は 1 度未満です。ビットパッキング、varint、
+プロパティごとのデッドバンド、そして設定がクライアントごとに毎秒どれだけ消費するかを
+示す `describe_budget()` があります。
+
+**収束する予測。** 所有するクライアントは即座にシミュレーションし、サーバーが補正し、
+クライアントは未確認の入力を補正の上に再実行します。小さな誤差は 10 分の 1 秒ほどで
+なじませ、大きな誤差は一気に飛ばします。テレポートをなじませると、ジオメトリを通り
+抜けて引きずられるからです。
+
+**ジッターを隠す補間。** リモートエンティティは、前後のスナップショットが届いている
+だけの少し過去で描画します。バッファはジッターで素早く広がり、ゆっくり縮みます。
+`interpolation_buffer` は**スナップショット**単位で数え、補間器はティックから引く前に
+一か所 (`delay_ticks()`) でティックに変換します。以前は変換せずにスナップショット数を
+引いていました。128 ティック、毎秒 20 スナップショットでは描画時刻が最新の
+スナップショットより先になり、すべてのリモートエンティティが黙って*外挿*されて
+いました。
+
+**追いつく時計。** 目標ティックより遅れたクライアントは、サーバーがすでにシミュレート
+したティックを全コマンドに刻むため、すべて遅着として捨てられます。そのため、入力
+マージン (`catch_up_threshold_ticks()`) を超えて遅れたクライアントは一気に前へ飛び、
+*進みすぎた*クライアントだけがなじませて戻されます。両方向をなじませていた頃は、初回
+接続時の 0.5 秒の読み込みの引っかかりが、10 秒間操作できないプレイヤーになりました。
+
+**ラグ補償。** サーバーは他のすべてのエンティティを、射手が見ていた位置まで巻き戻し
+(遅延と補間バッファの両方を考慮)、射撃を判定して元に戻します。`max_rewind_sec` で
+上限があるので、クライアントは勝手な巻き戻しを要求できません。
+
+**帯域の予算管理。** クライアントごとのバイト予算と優先度の蓄積器により、重要な
+エンティティは頻繁に、重要でないものもいずれ更新され、何も飢えません。「いずれ」が
+どれだけ長くなり得るかには明示的な上限があります。
+
+**原因を示す統計。** ネットコードは静かに壊れ、プレイヤーはあらゆる不具合を「ラグ」と
+呼びます。補正率が高いのは決定性のバグ、飢餓が多いのは帯域、遅着入力が多いのは時計
+です。それぞれ直し方が違います。
+
+## ゲームが接続する箇所
+
+<Params>
+  <Param name="GSNetBehaviour のサブクラス">
+    ゲームが最も多く継承するクラス。`_register_net_vars`、`_net_ready`、
+    `_net_removed`、`_net_simulate`、`_net_state_applied`、`_net_interpolated`、
+    `_net_read_property`、`_net_write_property`。
+  </Param>
+  <Param name="GSNetInput のサブクラス">
+    ゲームの操作入力。`_write`、`_read`、`_sanitise`、`_equals`。`_sanitise` は
+    フィールド間の*関係*のためのものです。個々の値は量子化ですでに制限されています。
+  </Param>
+  <Param name="GSNetMessage のサブクラス">
+    `_type_name` (名前空間付き。自分のものは `net.` で始めないでください)、
+    `_write`、`_read`、`_validate`。検証はハンドラーではなく `_validate` で
+    行います。検証するハンドラーは、いつか誰かが検証抜きでコピーします。
+  </Param>
+  <Param name="GSNetInterest のサブクラス">
+    `_is_relevant`。ほとんどの戦略ではこれだけをオーバーライドします。加えて、
+    一括フィルター用の `_candidates`、スナップショットごとに 1 回インデックスを
+    作り直す `_prepare`、優先順位付けの `_score` があります。
+    `GSNetInterestAll`、`GSNetInterestDistance`、`GSNetInterestGrid` が付属します。
+
+    これは帯域に対する最大のてこであり、**実際に機能する唯一のチート対策**でも
+    あります。送らないデータはウォールハックでも描けません。
+  </Param>
+  <Param name="GSNetVar.Type.CUSTOM">
+    `write_fn` / `read_fn` の組を使えば、どんな型でもレプリケートできます。
+    `on_change(handler)` はプロパティごとのコールバックを追加します。
+  </Param>
+  <Param name="GSNetSpawner.register_factory(id, callable)">
+    プレハブシーンでは足りないときの、エンティティの生成方法。単純な形は
+    `register_prefab` です。
+  </Param>
+  <Param name="GSNetManager.send_fn" type="Callable">
+    `func(peer_id, payload, delivery)`。トランスポートとの境界はこれがすべてです。
+    受信は `receive(payload, from_peer_id)` です。
+  </Param>
+  <Param name="GSNetConfig">
+    `tick_rate`、`snapshot_rate`、`mtu`、`per_client_budget`、
+    `per_client_packet_rate`、`interpolation_buffer`、`adaptive_interpolation`、
+    `max_extrapolation_sec`、`enable_prediction`、`reconcile_smooth_sec`、
+    `reconcile_snap_distance`、`input_margin_ticks`、`adaptive_input_margin`、
+    `enable_lag_compensation`、`max_rewind_sec`、`history_sec`、
+    `interest_cell_size`、`max_entities_per_snapshot`、
+    `max_tracked_entities`、`world_extent`、`position_step`、`velocity_bits`、
+    `rotation_bits`。
+  </Param>
+  <Param name="シグナル">
+    `ticked`、`snapshot_sent`、`snapshot_applied`、`entity_spawned`、
+    `entity_despawned`、`registered`、`unregistered`、`owner_changed`、
+    `became_owner`、`net_spawned`、`net_despawned`。
+  </Param>
+</Params>
+
+## 決定性は努力目標ではなく要件
+
+`_net_simulate` はマシン間で決定的でなければ、リコンシリエーションは収束しません。
+そのため、厳密な一致が必要なものに Godot の物理演算は使えません。マシンごとに異なる
+ものは読まないでください。実時刻、シードのない乱数、他のプレイヤーの未予測の状態は
+使えません。
+
+<Callout type="warning" title="予測対象のエンティティで `_net_state_applied` はノードを動かしてはいけません">
+`receive_snapshot` はこれを `GSNetPredictor.reconcile` の*前*に呼びます。
+reconcile はまず、補正量を測るためにノードを「クライアントが表示しているもの」として
+記録します。そこで先にサーバーの位置を書き込むと、測定される誤差は再実行の距離全体に
+なります。補正率は 0.9 を示し、毎回スナップが記録され、実はシミュレーションはずっと
+正しかったのです。3 つの別々のゲームがこの一行を出荷しました。
+</Callout>
+
+<Callout type="warning" title="`_net_interpolated` は別のフックで、両方が必要です">
+`_net_state_applied` は*スナップショット*が届いたとき (毎秒数回) に実行され、ゲームが
+権威ある状態を取り込む場所です。`_net_interpolated` はリモートエンティティで、なめらか
+にした値が書き込まれた後、毎*フレーム*実行されます。これがないと、ゲームは
+レプリケートされた状態をスナップショットの頻度でノードにコピーし、補間値は誰も読まない
+プロパティに残ります。見た目は壊れた補間器そのものです。
+</Callout>
+
+## 1 本の回線上の 2 つのビルド
+
+**異なる gs-* ソースからビルドしたサーバーとクライアントは、どちらにも相手が必須とする
+メッセージ型が欠けていない限り、一緒にプレイできます。** これを支えるのは次の 3 点です。
+
+- **メッセージ ID は型の名前から導きます**。SHA-256 の先頭 32 ビットなので、型を 1 つ
+  追加登録しても番号は変わらず、その型を持つすべてのビルドで ID は同じ数値です。
+- **すべての本体はビット長で枠付けされます。** その型を持たない受信側は、バッチの途中
+  でもそのメッセージだけを読み飛ばします。古いバージョンを持つ受信側は、知っている分を
+  読んで残りを飛ばします。
+- **スキーマを交換します。** マネージャーはピアを追加するときや起動時に、`send_fn` で
+  自分のテーブルを送ります。必須 (既定) として登録した型が相手にない場合は、
+  `peer_schema_refused` で言葉による拒否をします (*"This server's game needs a
+  newer game client."*)。gs-net はソケットを持たないので、**ピアを切るのはホスト**
+  です。`gs-game` のネットコードブリッジが代わりに行います。ピアがなくてもよい型は
+  `required = false` で登録してください。
+
+<Callout type="warning" title="フィールドは追加のみ。並べ替え、型や幅の変更、削除は絶対にしないでください">
+導出 ID は、変更されたメッセージからはもう守ってくれません。型の最初の出荷後に追加した
+フィールドは `if reader.has_more()` の場合にだけ読み、古い送信側からのメッセージでは
+既定値が保たれるようにします。追加では表現できない変更は**新しい名前の新しい型**です
+(ID は名前そのものなので、型の改名は新しい型になります)。古いものを誰も送らなく
+なるまで、古い型と並べて登録します。
+</Callout>
+
+これは gs-net のメッセージにおける、足並みをそろえた最後のプロトコル非互換でした。
+2026-09-26 より前にビルドしたクライアントとサーバーは、すべて一度再ビルドが必要です。
+
+## ホストがしなければならず、ここでは代行できない 3 つのこと
+
+- **`GSNetStats.note_rtt` に値を与える。** `receive_snapshot` は時計を進めるために
+  スナップショットのたびに `rtt_percentile(0.5)` を読みますが、gs-net はトランスポート
+  に触れないので、内部でサンプルを書けるものはありません。毎ティック、接続の ping で
+  呼び出してください。game-fatal-contact のブリッジは独自の `rtt_source` callable
+  経由で行っています。
+- **クライアントでサーバーのティックレートを採用する。**
+  `GSNetClock.adopt_tick_rate()` を使います。
+  `Engine.physics_ticks_per_second` も設定し、遅いフレームで黙ってティックが落ちない
+  よう、エンジンの物理ステップ上限も引き上げます。独自のレートで数えるクライアントは、
+  誤ったステップで予測を再実行し、すべてのレプリケート時刻を誤った除数で復元します。
+- **描画フレームごとに 1 回 `GSNetManager.interpolate_frame()` を呼ぶ。**
+  `clock.server_tick()` は int を返し、`advance()` の中でしか進みません。これを
+  サンプリングすると、1 物理ステップ内の全フレームで同じ瞬間が描かれ、リモート
+  エンティティはティックレートでカクつきます。`interpolate_frame()` は
+  `clock.render_alpha()` による小数ティックでサンプリングします。そのためには、
+  物理フレームごとに 1 回時計を進め、エンジンの物理レートをティックレートと一致
+  させる必要があります。
+
+どれも、*シミュレート*された値はすべて正しかったのに起きた実際のバグです。それでも
+呼び出しはホストが行う必要があります。ここには独自のスケジュールで動くものはありません。
+
+<Related>
+- [`gs-server`](/learn/godot/addons/gs-server) — それを包む専用サーバー
+- [`gs-player-controller`](/learn/godot/addons/gs-player-controller) — 予測されることを前提に作られたシミュレーション
+- [リファレンスゲーム](/learn/godot/games) — ブリッジが実装されている場所
+</Related>

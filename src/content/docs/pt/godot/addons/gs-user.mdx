@@ -1,0 +1,98 @@
+---
+title: gs-user
+description: "Perfis de jogador que acompanham uma pessoa entre servidores sem que esses servidores consigam perceber que é a mesma pessoa: um id pseudónimo por âmbito, validação de nomes de apresentação e armazenamento substituível."
+navTitle: gs-user
+order: 100
+keywords:
+  - "profile"
+  - "display name"
+  - "username"
+  - "pseudonymous"
+  - "HMAC"
+  - "scoped id"
+  - "privacy"
+  - "correlation"
+source:
+  - dev02:godot/gs-user/README.md
+  - dev02:godot/gs-user/CLAUDE.md
+  - dev02:godot/gs-user/docs/design.md
+---
+
+Nome de apresentação, referência do avatar, preferências. Resolvidos uma vez à entrada, guardados em cache e nunca relidos no caminho crítico.
+
+Requer `gs-core`.
+
+```gdscript
+var manager := GSUserManager.new()
+manager.server_id = "eu-west-1"
+add_child(manager)
+
+# identity is anything with uid, display_name and is_guest.
+var resolved := await manager.resolve(identity)
+```
+
+Não importa nada e não é um autoload. O `GSUserManager` regista-se como `gs_user_manager`, e é assim que o `gs-server` e o `gs-user-avatar` o encontram.
+
+## O problema da identidade e a solução
+
+A chave natural de um perfil é o id da conta. Entregue-o a todos os servidores geridos pela comunidade e quaisquer dois operadores podem comparar registos e reconstruir por onde uma pessoa andou. Ninguém tem de ser mal-intencionado; é uma propriedade do identificador.
+
+Por isso um servidor nunca vê o id da conta. Vê um **id de âmbito**:
+
+```
+scoped_id = base64url(HMAC-SHA256(key, scope + U+001F + account_id))[:22]
+```
+
+Estável para esse jogador nesse servidor, pelo que banimentos e perfis funcionam. Diferente em todos os outros âmbitos, pelo que os operadores não conseguem correlacionar. Não reversível, porque a chave nunca sai de quem emite as identidades.
+
+Um jogador que *queira* ser reconhecido num conjunto de servidores adere a um âmbito partilhado. Um servidor autónomo sem emissor gera a sua própria chave no primeiro arranque e obtém o mesmo isolamento sem custo.
+
+**Quando o site já emitiu uma, essa é a chave.** Uma chave derivada do segredo do próprio servidor é um bom pseudónimo que o site nunca conseguirá resolver, pelo que as suas rotas de avatar, perfil e estatísticas não conheceriam o jogador. A introspeção por âmbito do [gs-auth](/learn/godot/addons/gs-auth) traz a chave por servidor do site no claim `scoped_key` da identidade, e `key_for` verifica-a contra o formato de chave do backbone e usa-a tal como está; só uma identidade sem ela recebe uma chave derivada localmente.
+
+<Callout type="warning" title="Três propriedades, e sem qualquer uma delas é teatro">
+A chave nunca sai do emissor. A derivação é um **MAC com chave**, não um hash: um hash sem chave de um id numérico reverte-se por enumeração em segundos. E aderir a um âmbito partilhado é **por âmbito**, não global: «reconhece-me nos servidores desta comunidade» não pode significar «reconhece-me em todo o lado».
+</Callout>
+
+## Nomes de apresentação
+
+Um nome de apresentação é a cadeia mais hostil que uma plataforma aceita: é mostrado a todos os outros jogadores e escolhido pela pessoa por quem é mostrado. O `GSUserName` remove substituições bidirecionais, caracteres de largura zero, marcas combinantes empilhadas e caracteres de controlo, junta espaços e recusa nomes vazios, demasiado longos ou feitos só de pontuação.
+
+Não diz nada sobre se um nome é *ofensivo*. Essa é uma questão de política com uma resposta diferente em cada comunidade.
+
+Por predefinição, um jogador autenticado não pode mudar o próprio nome: o nome vem da conta, e um jogador que o possa substituir pode fazer-se passar por outra pessoa. Os convidados não têm nome de conta, por isso podem escolher um.
+
+## Onde um jogo se liga
+
+<Params>
+  <Param name="Subclasse de GSUserStore">
+    `_fetch`, `_store`, `_remove`, `_open`, `_close`, `_writable`, `_store_name`. Incluem-se `Memory`, `Local` (ficheiros JSON) e `Backbone` (HTTP).
+
+    **A ausência não é um erro.** Um jogador novo é o caso comum, e um armazenamento que falhasse com ele faria de cada novo jogador um pedido de suporte. Uma falha significa que o armazenamento não conseguiu *responder*, e o gestor trata isso de outra forma.
+
+    O `Backbone` está em uso: o `GSPlatformIdentity` do [gs-platform](/learn/godot/addons/gs-platform) constrói-o sobre a credencial de integração do servidor e só encaminha chaves que o site lhe emitiu (o claim `scoped_key`). Uma chave derivada localmente é uma à qual o backbone responde 404, por isso fica no armazenamento local. `GSUserStore.open()` executa uma tentativa de cada vez e um segundo chamador espera pelo resultado, pelo que tanto o `_ready` de um gestor como o `setup()` do anfitrião o podem abrir.
+  </Param>
+  <Param name="GSUserManager.name_filter" type="Callable">
+    O gancho de política sobre o que um nome pode ser, além da sanitização estrutural.
+  </Param>
+  <Param name="GSUserScope">
+    A derivação acima, mais verificação e persistência da chave. Aponte-o para a chave do seu próprio emissor.
+  </Param>
+  <Param name="GSUserConfig">
+    Em camadas: predefinições exportadas < JSON < `GS_USER_*` < `--user-*`. Inclui `resolve_timeout_sec`: um armazenamento que nunca responde prenderia o jogador na fase de perfil para sempre.
+  </Param>
+  <Param name="Sinais">
+    `profile_resolved`, `profile_saved`, `name_changed`, `resolve_degraded`.
+  </Param>
+</Params>
+
+## Duas regras de armazenamento, aprendidas da pior forma
+
+**Os carregamentos podem ser lentos; as consultas no caminho de entrada não.** Um perfil resolvido permanece em cache depois de o jogador sair, para que uma mudança de mapa não releia o de todos ao mesmo tempo.
+
+**Uma leitura falhada nunca destrói um perfil.** Se o armazenamento não conseguir responder, o jogador recebe um perfil *apenas de sessão*, marcado por `created_at == 0`, que o `save()` se recusa a persistir. Escrever um novo substituiria o perfil verdadeiro ao desligar, transformando uma falha de rede em perda de dados à *saída* em vez de à entrada.
+
+<Related>
+- [`gs-platform`](/learn/godot/addons/gs-platform): onde a chave de âmbito é derivada
+- [`gs-user-avatar`](/learn/godot/addons/gs-user-avatar)
+- [Definições da conta no site](/learn/account/profile)
+</Related>

@@ -1,0 +1,71 @@
+---
+title: "gs-npc-ai-director"
+description: "Population et rythme : montée, maintien, déclin, répit, pilotés par une estimation de ce que vivent les joueurs plutôt que par un minuteur, avec des apparitions devant eux le long du chemin critique de la carte."
+navTitle: "gs-npc-ai-director"
+order: 340
+badge: new
+keywords:
+  - "director"
+  - "pacing"
+  - "spawning"
+  - "population"
+  - "intensity"
+  - "difficulty"
+  - "critical path"
+source:
+  - dev02:godot/gs-npc-ai-director/README.md
+---
+
+`gs-npc-ai-director` décide combien de PNJ il y a et où ils arrivent, sur un cycle montée / maintien / déclin / répit.
+
+Nécessite `gs-core` et [gs-npc](/learn/godot/addons/gs-npc), et délibérément pas [gs-npc-ai](/learn/godot/addons/gs-npc-ai) : celui-ci décide combien et où ; ce que chacun fait en arrivant est l’affaire d’un cerveau.
+
+## Utilisation
+
+```gdscript
+var director := GSNpcDirector.new()
+director.spawner = npcs                               # a GSNpcSpawner
+director.rules = GSNpcDirectorRules.new()
+director.population = [&"zombie", &"zombie", &"zombie", &"brute"]   # 1 brute in 4
+director.spawn_points = nav.points                    # or the map's own list
+director.flow = GSNpcDirectorFlow.new(map.critical_path)
+add_child(director)
+
+# Every simulated tick:
+for player in players:
+    director.report_player(player.id, player.position, player.health / player.max_health)
+
+director.tick(delta)
+```
+
+La santé arrive sous forme de **fraction**, pas de dégâts : un jeu qui devrait signaler les dégâts devrait y penser sur chaque chemin de dégâts, et celui qu’il oublie est celui qui compte.
+
+## Pourquoi ce n’est pas un minuteur d’apparition
+
+Un minuteur donne à chaque joueur la même partie qu’il gagne ou perde. Ceci est piloté par ce que vivent les joueurs (dégâts subis, ennemis proches, temps sans pause) : une équipe en difficulté a un moment pour se remettre, une équipe à l’aise a de quoi faire. Le rythme n’a pas besoin d’un réglage de difficulté pour cela.
+
+Par-dessus, trois couches optionnelles (API 3, désactivées par défaut dans `GSNpcDirectorRules`) : une estimation de niveau par joueur (`skill_enabled`, lue avec `skill_multiplier(id)`, alimentée par `report_death`, `report_revive` et `report_kill`), un curseur ou préréglage de difficulté (`difficulty_enabled` ; `easy`, `normal`, `hard`, `nightmare`) dont le jeu applique `enemy_accuracy_multiplier()` et `enemy_damage_multiplier()` à ses ennemis, et un budget à temps de recharge pour les types spéciaux (`specials_enabled`). Le director ne connaît aucun addon de combat ; il publie seulement les nombres.
+
+<Callout type="warning" title="Le répit exige une horloge et une distance">
+Le temps seul laisse attaquer à l’heure dite une équipe arrêtée à discuter devant une porte. La distance seule fait attaquer toutes les quelques secondes une équipe qui sprinte. Et la distance est celle du joueur qui a le **moins** avancé, car un éclaireur n’a fait avancer le groupe nulle part.
+</Callout>
+
+## Un planning pour une défense
+
+Le cycle de stress rythme une équipe qui *avance* ; son répit attend une distance qu’une équipe qui tient un lieu ne parcourt jamais. `GSNpcDirectorWaves` (API 2) est l’autre moitié, un planning fixe dans l’un de trois styles choisis par le propriétaire du serveur :
+
+| Style | Forme |
+| --- | --- |
+| `ROUNDS` | Calme, vague 1, calme, vague 2, etc. Chaque vague est un nombre d’ennemis, nettoyée en les tuant, et plus grande que la précédente. |
+| `CYCLE` | Jour, nuit 1, jour, nuit 2. Une nuit est une durée à survivre et non à nettoyer ; `daylight()` donne une rampe pour le ciel. |
+| `CLOCK` | Un seul tronçon, de plus en plus dur ; 0 seconde dure tant que quelqu’un tient. |
+
+Il ne crée rien et ne possède rien. Le jeu appelle `begin(players)` et `tick(delta, alive, players)`, demande avec `take(room)` combien de la vague créer maintenant, rend avec `give_back(n)` les apparitions refusées et lit `strength()` pour la dureté du tronçon. Une vague est libérée par petits lots à `release_rate()`, qui monte avec la vague : la 1 arrive au compte-gouttes, la 10 en déferlante plutôt que cent corps en une image à une porte. Les signaux sont `stage_changed(stage, index)`, `finished()` et, lorsqu’un jeu de vagues (API 4, un profil `waves`) résout chaque vague, `wave_started(spec)`.
+
+Une vague ROUNDS se termine quand tout est libéré et plus rien n’est vivant. Deux garde-fous évitent qu’un corps coincé derrière une caisse bloque le répit pour toujours : elle se termine `overtime_seconds` après la dernière libération, et plus tôt, `straggler_seconds` (30) après, quand il reste au plus `straggler_count` (3). Le changement d’étape le signale par `overtime` ; que faire des traînards revient au jeu.
+
+<Related>
+- [gs-npc](/learn/godot/addons/gs-npc) — le générateur qu’il pilote
+- [gs-npc-ai](/learn/godot/addons/gs-npc-ai) — ce que chacun fait une fois arrivé
+- [gs-map](/learn/godot/addons/gs-map) — d’où vient un chemin critique
+</Related>

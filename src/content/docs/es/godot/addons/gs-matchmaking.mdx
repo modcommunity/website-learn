@@ -1,0 +1,173 @@
+---
+title: gs-matchmaking
+description: "Quién juega contra quién: puntuaciones Glicko-2 por cola, listas de juego cuyas tolerancias empiezan estrictas y se amplían con la espera, grupos colocados enteros, bandos equilibrados, un paso de aceptación que conserva el sitio de todos y puntuaciones que calcula el sitio web."
+navTitle: gs-matchmaking
+order: 196
+badge: new
+keywords:
+  - "matchmaking"
+  - "matchmaker"
+  - "queue"
+  - "playlist"
+  - "skill rating"
+  - "mmr"
+  - "elo"
+  - "glicko"
+  - "glicko-2"
+  - "ranked"
+  - "team balance"
+source:
+  - dev02:godot/gs-matchmaking/README.md
+  - dev02:godot/gs-matchmaking/CLAUDE.md
+  - dev02:godot/gs-matchmaking/docs/design.md
+  - dev02:godot/gs-matchmaking/docs/backbone-contract.md
+  - ../website-city/docs/api/integration-api.md
+---
+
+El [emparejamiento](/learn/parties/matchmaking) del sitio web encuentra un
+**servidor** para un grupo. No tiene cola de jugadores, y no tuvo ninguna
+puntuación de habilidad hasta que se añadieron sus rutas de puntuación para este
+addon, así que `gs-matchmaking` es toda la mitad de la cola de jugadores: quién
+juega contra quién, en qué servidor y cómo el resultado mueve la puntuación de
+todos.
+
+Requiere `gs-core`. [gs-party](/learn/godot/addons/gs-party) no es una
+dependencia (un grupo es simplemente un ticket con varios ids), y al cliente de
+backbone de gs-auth se llega por duck typing.
+
+```gdscript
+var fives := GSMmPlaylist.of(&"ranked5", 2, 5)     # two sides of five
+fives.max_party_size = 3                             # no full five-stacks against strangers
+
+var mm := GSMatchmaker.new()
+mm.playlists = [GSMmPlaylist.of(&"duel", 2, 1), fives]
+mm.allocator = my_servers                            # anything with allocate(match)
+add_child(mm)
+
+mm.enqueue("t-81", &"ranked5", PackedStringArray(["ada", "bo"]),
+        [{"eu": 31, "na": 110}, {"eu": 44}], party_id)
+mm.match_found.connect(func(m, deadline): show_accept_prompt(m, deadline))
+mm.match_ready.connect(func(m): send_everyone_to(m.allocation["address"]))
+```
+
+`GSMatchmaker` no mantiene ningún socket, así que puede ejecutarse en un servidor
+de lobby, un proceso central o cualquier otra cosa que pueda oír a los clientes.
+
+## Puntuaciones: Glicko-2, por cola
+
+Un solo número dice que un recién llegado y un veterano de mil partidas con ese
+número son el mismo jugador. Glicko-2 guarda tres —una **puntuación**, una
+**desviación** (cuánta certeza tenemos) y una **volatilidad**— y la desviación se
+reduce con cada partida y vuelve a crecer con la ausencia, así que los nuevos y
+los que regresan se mueven rápido y los habituales despacio.
+
+- **El algoritmo publicado, paso a paso**, comprobado contra el ejemplo resuelto
+  del artículo de Glickman, con un margen de 0,001 respecto a las cifras exactas
+  (el artículo las imprime a partir de valores intermedios redondeados).
+- **Una puntuación pertenece a una cola.** La habilidad en dos contra dos y en un
+  todos contra todos de doce jugadores son hechos distintos.
+- **Una tabla muestra la puntuación menos dos desviaciones**
+  (`GSMmRating.conservative()`), para que dos victorias de suerte no la encabecen.
+- **Las partidas por equipos desplazan al rival, no al jugador.** Cada jugador se
+  puntúa contra `other_mean - (own_mean - player)`: todos los de un bando ven la
+  expectativa que predicen las dos medias y se mueven según su propia desviación.
+  Un 2000 en un bando de 1000 pierde unos 6 puntos ante una derrota esperada, no
+  los 20 ingenuos.
+- **Quien abandona se puntúa como derrotado**, por completo. Si no, abandonar una
+  partida perdida sería gratis. A un jugador que estuvo menos de un cuarto de la
+  partida no se le puntúa.
+
+## La cola se amplía con la espera
+
+<Params>
+  <Param name="Primero el ticket más antiguo">
+    Cada pasada construye una partida alrededor de quien más ha esperado, el
+    único orden que no puede dejar a nadie sin jugar. Su ventana de habilidad
+    (`skill_window`, `skill_window_growth`, `skill_window_max`) y su calidad
+    mínima (`min_quality`, `min_quality_decay`) son las relajadas.
+  </Param>
+  <Param name="La latencia propia de cada ticket">
+    Un candidato se juzga con **su propio** techo de latencia (`max_latency_ms`,
+    que crece hasta `max_latency_cap_ms`). Una espera larga hace que quien espera
+    acepte una partida peor; no le impone a un recién llegado ochenta
+    milisegundos de más.
+  </Param>
+  <Param name="Los grupos nunca se separan">
+    Un grupo es un ticket. Su latencia a una región es la de su peor miembro, y
+    su puntuación de emparejamiento se inclina de la media hacia su mejor jugador
+    (`party_skill_blend`, `premade_bonus`), porque un jugador fuerte tira del
+    resto.
+  </Param>
+  <Param name="Bandos equilibrados">
+    `GSMmBalance` prueba todos los repartos en dos bandos de hasta dieciséis
+    tickets, y voraz más intercambios a partir de ahí, moviendo siempre grupos
+    enteros. Determinista.
+  </Param>
+  <Param name="El paso de aceptación">
+    Un rechazo o un tiempo agotado penaliza solo a la persona responsable
+    (`decline_cooldown_sec`) y descarta su ticket: el grupo entero, porque volver
+    a encolar al resto lo separaría. **Todos los demás vuelven a la cola con la
+    hora en que entraron por primera vez.** Una partida sin servidor libre se
+    cae sin penalizar a nadie.
+  </Param>
+</Params>
+
+## El sitio web puntúa
+
+Las puntuaciones deciden contra quién se hace jugar a otras personas, así que en
+TMC **las calcula el sitio web, no el servidor de juego**. `GSMmBackbone` envía a
+las [rutas de puntuación de habilidad](/learn/api/integration/ratings) el
+*resultado* (bandos, puestos, participación, abandonos) y guarda las puntuaciones
+que vuelven:
+
+```gdscript
+var bb := GSMmBackbone.new()
+bb.client = backbone     # gs-auth's GSBackboneClient: get_integration / post_integration
+bb.store = mm.store
+await bb.define(mm.playlists, mm.config)               # POST rating/define, once at boot
+await bb.submit(&"ranked5", match_id, sides, placements)  # POST rating/submit, per match
+```
+
+El algoritmo está duplicado en el sitio a propósito, igual que la regla de fusión
+de gs-stats, y ambas mitades prueban las mismas dos cifras. Sin las rutas (y de
+forma permanente en un servidor autoalojado) el emparejador puntúa en local en
+`user://matchmaking/ratings.json`.
+
+<Callout type="warning" title="Las puntuaciones vienen del almacén, nunca de un cliente">
+`enqueue` recibe ids de jugador, no puntuaciones. Un cliente que pudiera enviar su
+propia puntuación podría enviar cualquiera. Por la misma razón, el id de jugador
+que se envía al sitio es un seudónimo por ámbito: un id con la forma
+`backbone:…` se rechaza antes de salir del servidor.
+</Callout>
+
+<Callout type="warning" title="Un resultado que el sitio rechazaría se pierde, así que se rechaza aquí">
+Un cuerpo que el sitio rechaza vuelve como `400`, y un `400` no se reintenta: la
+partida simplemente desaparece. Por eso `GSMmPlaylist.validate()` aplica la regla
+de ids del sitio (de 1 a 64 caracteres de `A-Za-z0-9._:-`, empezando por un
+alfanumérico) antes de que se juegue ninguna partida en esa cola, y `submit`
+comprueba los límites del sitio (de 2 a 64 bandos, un puesto por bando, ningún
+jugador repetido, como máximo 128 jugadores) y falla indicando el motivo.
+`define` envía las colas de 25 en 25 y `refresh` lee 100 jugadores cada vez,
+porque uno de más hace que se rechace la petición entera.
+</Callout>
+
+<Callout type="info" title="El sitio puntúa con las mismas reglas que tú configuras">
+`define(playlists, config)` envía de cada cola τ, el periodo de inactividad, la participación mínima y si abandonar cuenta como derrota (`tau`, `ratingPeriodDays`, `minParticipation`, `leaverTakesLoss`), y rechaza antes de enviar una `GSMatchmakingConfig` fuera de los límites del sitio, así que una cola clasificatoria se puntúa con la misma regla con y sin conexión. Un sitio anterior a ese cambio ignora las cuatro claves.
+</Callout>
+
+Un resultado de una cola de la que el sitio no sabe nada (su `404` «No playlist») vuelve a declarar esa cola y presenta el resultado una vez más. Un resultado que el sitio rechaza por su forma **no se conserva**: `flush` lo suelta con un aviso, lo cuenta en `refused` y sigue, para que un resultado erróneo no se quede a la cabeza de la cola reteniendo todos los que van detrás. Una credencial o una ruta ausentes siguen deteniendo el vaciado y lo conservan todo.
+
+<Callout type="info" title="Todavía no está">
+Relleno de una partida en curso, partidas con menos jugadores tras una espera
+larga, colas por rol y un orquestador que arranque servidores bajo demanda.
+`allocator` es un solo método; `GSMmAllocatorList` es la lista fija de servidores
+que tiene un despliegue pequeño.
+</Callout>
+
+<Related>
+- [Emparejamiento en el sitio web](/learn/parties/matchmaking)
+- [API de integración: puntuaciones](/learn/api/integration/ratings)
+- [`gs-party`](/learn/godot/addons/gs-party)
+- [`gs-stats`](/learn/godot/addons/gs-stats)
+- [`gs-leaderboard`](/learn/godot/addons/gs-leaderboard)
+</Related>

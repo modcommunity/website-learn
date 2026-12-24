@@ -1,0 +1,118 @@
+---
+title: gs-vehicle
+description: "運転し、同乗し、そこから撃てる乗り物。カタログ、階層化した設定としてのハンドリング、データとしての座席、3 種類のシャシー、オートパイロット、そして定数ではなくスイープで決まる降車。"
+navTitle: gs-vehicle
+order: 350
+badge: new
+keywords:
+  - "vehicle"
+  - "vehicles"
+  - "car"
+  - "driving"
+  - "seats"
+  - "hover"
+  - "autopilot"
+  - "handover"
+source:
+  - dev02:godot/gs-vehicle/README.md
+---
+
+`gs-vehicle` は、ゲームで運転し、乗り、そこから撃てる乗り物を扱います。カタログ、階層化した設定としてのハンドリング、データとしての座席、そしてプレイヤー自身のコントローラーと乗り物との間の引き継ぎです。
+
+`gs-core` が必要です。
+
+## 使い方
+
+```gdscript
+var vehicles := GSVehicleSpawner.new()
+vehicles.authoritative = true                  # on the server only
+vehicles.catalogue = catalogue
+vehicles.world_ref = GSNodeRef.of_path(^"../World")
+
+# Where the game stops the player's own controller and moves their camera.
+vehicles.ride.on_seated = _player_got_in
+vehicles.ride.on_unseated = _player_got_out
+
+add_child(vehicles)
+
+var jeep := vehicles.spawn(&"jeep", at, &"alice")
+vehicles.ride.enter(jeep, &"alice", alice_node)
+
+# Every simulated tick:
+vehicles.set_command(jeep.instance_id, &"alice", command)
+vehicles.tick(delta)
+```
+
+<Details title="例：座席が 2 つの定義">
+
+```gdscript
+var jeep := GSVehicleDef.make(&"jeep", "res://vehicles/jeep.tscn")
+
+var driver := GSVehicleSeat.make(&"driver", true)
+driver.seat_offset = Vector3(-0.4, 0.9, -0.4)
+
+var gunner := GSVehicleSeat.make(&"gunner")
+gunner.may_fire = true
+gunner.attach_path = ^"Turret"
+
+jeep.seats = [driver, gunner]
+jeep.tunables = handling          # a GSConfig: retunable in a file
+catalogue.add(jeep)
+```
+
+</Details>
+
+## 難しいのは引き継ぎ
+
+乗り物に乗ったプレイヤーは、コントローラーがシミュレーションを止め、カメラは乗り物のものになり、当たり判定は乗り物のものになり、降りるときには合法な場所に戻さなければならないプレイヤーです。乗り物はひっくり返っていたり、崖に寄っていたり、30 m/s で動いていたりするかもしれません。
+
+<Callout type="warning" title="降車位置は定数ではなく問い合わせ">
+座席は候補位置を優先順に持ち、`GSVehicleRide` はそれぞれの位置で体の大きさのカプセルをスイープし、空いている場所がなければ**降車を拒否します**。拒否するのが正しい答えです。それでもプレイヤーをテレポートさせるゲームでは、プレイヤーがマップの外に出ます。
+</Callout>
+
+剛体シミュレーションはマシン間で再現できないため、乗り物はサーバー権威で、予測しません。プレイヤーが操舵しているものを補正すると、遅延よりずっと悪く感じられるからです。運転者のクライアントは複製された変換を補間するので、物理を作り出すことなくスナップショット間隔を隠せます。
+
+回転は gs-net のクォータニオン型の**1 つ**のプロパティ `net_orientation` として送られ、スナップショット間で slerp され、smallest-three で詰められます。以前は 4 つの整数成分で、補間器は離散値として扱い中間点で切り替えるため、位置は滑らかに動くのに車体はスナップショット間隔でカクッと向きを変えるのがどの観戦者にも見えていました。ゲーム独自の乗り物用ネットスクリプトは `var net_orientation: Quaternion` を宣言します。プロパティは文字列で指定されるので、gs-vehicle は依然として gs-net のクラスに一切言及しません。
+
+## 3 種類のシャシーと、独自のもの
+
+| | |
+| --- | --- |
+| `WHEELED` | Godot の `VehicleBody3D`。調整値は車輪に書き込まれます。 |
+| `HOVER` | 素の `RigidBody3D` の上に載せた、このアドオン独自のレイキャストサスペンション。ホバークラフト、小舟、はしけなど。 |
+| `CUSTOM` | ゲームが駆動し、gs-vehicle は座席と管理情報だけを受け持ちます。 |
+
+それ以外は `GSVehicleChassis` のサブクラスで、マウントされた [gs-cloud](/learn/godot/addons/gs-cloud) のパックが提供できるように**パス**で指定します。
+
+<Callout type="warning" title="Godot の乗り物について実測した 2 つの事実">
+エンジンのソースと実行の両方で確認しました。
+
+- **正の `engine_force` は `VehicleBody3D` を +Z 方向に進めます。** `Node3D` の前方、`look_at`、このファミリーのほかのすべての規約と逆です。素直に作った車は、数値がすべて正しく見えるのに後ろ向きに走ります。
+- **正の `steering` は左に曲がります。**
+
+`GSVehicleCommand` はファミリーの規約を使い、`GSVehicleWheeled` が一度だけ変換するので、ゲーム側で変換する必要はありません。
+</Callout>
+
+## ブレーキは力（API レベル 2）
+
+`GSVehicleTunables` の `brake_force` と `handbrake_force` はニュートンで、各車輪で力と物理ステップの積として適用されます（`GSVehicleWheeled.step_seconds()`）。そのため質量と距離が意味を持ちます。レベル 2 より前は、Godot がステップごとの力積として読んでいました。以前にビルドしたパックはコンパイルも実行もできますが、ブレーキは数値どおりの意味になったので調整し直してください。`linear_damp` は置き換えモードで本体に書き込まれるため、プロジェクトの値に足すのではなく、減衰全体になります。`handbrake_grip_fraction`（既定は 1.0 で変化なし）でハンドブレーキを滑らせられます。`GSVehicleCommand.brake_then_reverse()` は、有効化して使う 1 キー操作で、車が動いている間はブレーキをかけ、その後後退します（`STOPPED_BELOW` 未満で）。
+
+## 人なしで運転する
+
+```gdscript
+var driver := GSVehicleDriver.new()
+driver.target_speed = 16.0
+driver.set_route(PackedVector3Array([checkpoint_a, checkpoint_b, depot]))
+
+jeep.autopilot = driver          # the spawner's tick drives it from here
+```
+
+乗り物自身の座標系で操舵し（バンクしたコーナーの車は傾いているので、ワールドのヨーは問いが違います）、アクセルを戻すだけでなくコーナー手前でブレーキをかけ、最後のウェイポイントに向けて速度を落とし、アクセルを要求しているのに進んでいないことに気づくと、ハンドルを反対に切って後退します。
+
+経路探索はしません。ルートは [gs-npc](/learn/godot/addons/gs-npc) のグラフ、スプライン、または設定ファイルの 4 点から来ます。運転席に人がいれば常に人が優先され、オートパイロットは誰も運転していない乗り物にだけ参照されます。
+
+<Related>
+- [gs-player-controller](/learn/godot/addons/gs-player-controller)：引き継ぎで停止するコントローラー
+- [gs-npc](/learn/godot/addons/gs-npc)：ルートの供給元
+- [gs-physics](/learn/godot/addons/gs-physics)：乗り物が衝突する際のレイアウト
+</Related>

@@ -1,0 +1,85 @@
+---
+title: "gs-achievements"
+description: "O que um jogador conquistou, como regras sobre os seus números: contadores, recordes, níveis, entradas ocultas e secretas, um catálogo que o servidor valida na inicialização, um armazenamento plugável e um relator do backbone em lotes."
+navTitle: "gs-achievements"
+order: 410
+badge: new
+keywords:
+  - "achievements"
+  - "unlocks"
+  - "progress"
+  - "tiers"
+  - "hidden"
+  - "secret"
+  - "stats"
+source:
+  - dev02:godot/gs-achievements/README.md
+---
+
+`gs-achievements` descreve uma conquista como dados (regras sobre números por jogador) em vez de código dentro de quem a concede. Uma condição no código que premia não pode ser listada, ter progresso mostrado nem conferida num save.
+
+Requer `gs-core`. [gs-stats](/learn/godot/addons/gs-stats) é a fonte natural dos números e o [gs-auth](/learn/godot/addons/gs-auth) fornece o cliente do backbone; nenhum é nomeado no código-fonte.
+
+## Uso
+
+```gdscript
+var catalogue := GSAchievementCatalogue.of([
+    GSAchievement.counter(&"k10",  "First Blood", &"kills", 10),
+    GSAchievement.counter(&"k100", "Centurion",   &"kills", 100),
+    GSAchievement.make(&"flawless", "Flawless", [
+        GSAchievementRule.make(&"round_wins", 1),
+        GSAchievementRule.make(&"deaths", 0, GSAchievementRule.Op.AT_MOST),
+    ]),
+])
+
+var tracker := GSAchievementTracker.new()
+tracker.catalogue = catalogue
+tracker.store = GSAchievementStoreFile.new("user://achievements")
+tracker.unlocked.connect(func(player: String, a: GSAchievement) -> void:
+    hud.toast("%s unlocked" % a.display_name))
+add_child(tracker)
+
+await tracker.begin(player_key)         # loads their lifetime numbers
+tracker.record(player_key, &"kills", 1)
+await tracker.end(player_key)           # saves
+```
+
+`record()` mescla conforme o tipo declarado pela regra: um contador soma e um recorde mantém o melhor. Uma chamada serve a toda estatística, e o jogo não consegue fazer ao contrário.
+
+Validar o catálogo não carrega malha, ícone nem cena, então um servidor dedicado pode decidir o que alguém conquistou e relatar: a mesma regra do [gs-loadout](/learn/godot/addons/gs-loadout).
+
+## Com o gs-stats
+
+```gdscript
+var link := GSAchievementStatsLink.new()
+link.tracker = tracker
+link.stats = stats_tracker
+add_child(link)
+```
+
+<Callout type="warning" title="Totais de sessão não são deltas vitalícios">
+O sinal `recorded` do gs-stats leva o total de **sessão** do jogador, e a conquista trata da vida toda. Ligar o sinal direto em `record()` soma o total corrente a cada abate: três após o segundo, seis após o terceiro, dez após o quarto.
+
+O vínculo guarda uma linha de base, regista a diferença e trata um total que diminui como sessão nova, não como delta negativo.
+</Callout>
+
+## Exibindo
+
+```gdscript
+for row in tracker.listing(player_key):
+    print(row["name"], row.get("progress", row.get("unlocked")))
+```
+
+Entradas ocultas ficam ausentes até serem conquistadas e as secretas chegam sem descrição. A filtragem acontece aqui e não na UI, porque uma descrição retida pela interface que a desenhou ainda assim foi enviada ao cliente.
+
+## Relatando ao backbone
+
+Defina `report_to_backbone` e o rastreador conduz o próprio `GSAchievementReporter`: a cada `report_interval` segundos (dez por predefinição) declara o catálogo uma vez (com nova tentativa em atraso dobrado enquanto o backbone estiver inacessível, descartado após recusa) e envia os desbloqueios na fila num lote, de modo que um fim de rodada com uma dúzia vira uma requisição. `report_app` é o id da aplicação enviado com a declaração, e `await tracker.report()` envia sob demanda. Um host prestes a encerrar chama `await tracker.drain()` em vez disso: ele guarda todo jogador alterado e envia tudo o que está na fila, esperando um envio já em andamento, onde `report()` retornaria de imediato. Um lote que falha por um motivo passageiro volta para o início da fila. O rastreador é dono do timer porque é o único nó que o host já coloca; antes, nada na família esvaziava a fila e cada desbloqueio ficava lá até o limite descartá-lo.
+
+O site serve as três rotas que o relator usa (`define`, `unlock` e `player`) no formato enviado. Quando um 200 cita desbloqueios `refused`, conquistas sem definição no site, o relator os regista como ERROR: esses desbloqueios se perderam, e antes nada dizia isso.
+
+<Related>
+- [gs-stats](/learn/godot/addons/gs-stats) — a fonte natural dos números
+- [gs-leaderboard](/learn/godot/addons/gs-leaderboard) — a outra coisa que o backbone armazena
+- [Integration API](/learn/api/integration) — a ponta do backbone do relator
+</Related>

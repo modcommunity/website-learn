@@ -1,0 +1,186 @@
+---
+title: gs-game
+description: "合集中每个游戏都在重复的服务端接线——网络代码、身份、服务、名册、一个权威 tick 以及按相反顺序的拆除——只抽取了一次。"
+navTitle: gs-game
+order: 156
+badge: new
+keywords:
+  - "game module"
+  - "server"
+  - "bridge"
+  - "netcode"
+  - "roster"
+  - "tick"
+  - "teardown"
+source:
+  - dev02:godot/gs-game/README.md
+  - dev02:godot/gs-game/CLAUDE.md
+  - dev02:godot/gs-game/docs/services.md
+---
+
+这个系列中的游戏就是服务器加载的一个 `GSModule`。在这个插件出现之前，每个游戏都包含着相同的两百行代码。
+
+依赖 `gs-core`、[`gs-server`](/learn/godot/addons/gs-server) 和
+[`gs-net`](/learn/godot/addons/gs-net)——三者都需要，并且可以放心地按名称引用它们。
+
+## 只写一次的流程
+
+找到游戏对象，用同样四个并不显而易见的设置构建 `GSNetManager`，构造桥接，挂接它，在服务器节点下打开它的链路，
+封存消息 schema，构建身份层并等待它，按路径加载平台模块，构建服务层并把链路交给它，跟踪谁真正在玩，
+驱动一个权威 tick，再按相反的顺序全部拆掉。
+
+五个游戏之间真正不同的只有类名和少数几个数字。`GSGameModule` 就是这套流程；游戏需要写的只剩下真正属于自己的部分：
+
+```gdscript
+extends GSGameModule
+
+const MyBridge := preload("net/my_bridge.gd")
+
+func _module_name() -> String: return "mygame"
+func _game_service() -> StringName: return MyGame.SERVICE
+
+func _net_config() -> GSNetConfig:
+    var config := GSNetConfig.new()
+    config.tick_rate = game.tick_rate
+    config.snapshot_rate = 32
+    return config
+
+func _make_bridge() -> Node: return MyBridge.new()
+func _make_identity() -> Node: return MyIdentity.new()
+func _make_services() -> Node: return MyServices.new()
+
+func _game_load() -> GSResult:
+    add_command("mygame_status", _cmd_status, "Show the match state")
+    return GSResult.success(null)
+```
+
+## 包含什么
+
+| | |
+| --- | --- |
+| `GSGameModule` | 流程、tick、拆除。继承它。 |
+| `GSGameNetcode` | 构建 `GSNetManager` 并挂接游戏的桥接。可单独使用。 |
+| `GSGameRoster` | 区别于“谁已连接”的“谁在游戏中”，以及当它变化时需要通知的一切——包括让跟随者忘记离开的玩家。 |
+| `GSGameServices` | 聊天、中继、管理和语音，按唯一可行的顺序构建。继承它来定义游戏的频道、规则和语音范围。 |
+
+`_make_identity()` 返回的身份层**不属于**本插件：它是 [gs-platform](/learn/godot/addons/gs-platform) 的 `GSPlatformIdentity`，因为它构建的每个类型都是 gs-platform 的依赖，没有一个是本插件的依赖。游戏返回一个按自身头像 schema 配置好的实例，启用后模块会在旁边加载 gs-platform 自己的模块。
+
+**谁在使用：**每个小游戏（mg-buses-from-hell 是第一个）、hide-n-seek、murder-mystery、zombie-zone 以及 game-template 中的起步游戏都同时继承 `GSGameModule` 和 `GSGameServices`。game-playlot 目前只继承 `GSGameServices`。hungario 只继承 `GSGameModule`。fatal-contact 和 airdrift 尚未迁移，仍然各自携带两者的副本。
+
+## 服务层
+
+五个游戏各有一个五百到七百行的服务层，区别在于频道、规则和语音范围。中继在五个游戏中完全相同，连注释都一样；
+准入检查、向各个对端的分发、处罚对象也是如此——还有**顺序**，而这部分背后藏着一个 bug。`GSGameServices`
+构建聊天、中继、管理和语音，子类只回答属于自己的部分。
+
+<Callout type="warning" title="管理必须先于聊天构建，否则任何禁言都不会生效">
+[gs-moderation](/learn/godot/addons/gs-moderation) 发布
+`gs_mute_source`，聊天路由和语音路由都**在启动时**查找这个名字。先构建的聊天路由什么也找不到，
+警告一次，然后在服务器整个生命周期内都不执行任何禁言。所以这个顺序在这里写一次，而不是交给每个游戏自己处理。
+</Callout>
+
+**它还会构建 gs-moderation 的实时工具**——穿墙、冻结、击杀、致盲等等——并把它们的命令绑定到服务器控制台，
+游戏只需用一个 callable 表回答 `_mod_abilities`，就能获得社区管理员的整套功能。拒绝的理由、传送指令，
+以及目标是否存活或在某个队伍中，也都是虚方法。当该层离开场景树时命令会解除绑定，因为控制台比它活得更久。
+
+**gs-chat、gs-voice 和 gs-moderation 不是依赖项**，也绝不能变成依赖：没有聊天的游戏是合理的游戏，
+没有语音的游戏更是占多数。每一层都按路径加载并通过 `set()` 和 `call()` 驱动，所以缺少某个插件只是
+跳过该层并输出一行日志，而不是服务器无法启动。子类返回的东西——频道、规则、语音配置——可以放心地点名引用，
+因为配置聊天的游戏必然带有 gs-chat。
+
+### 钩子，默认行为均与原来一致
+
+把第一个手写游戏迁移到这两个基类时，发现有五处基类没有提供任何可询问的接口：
+
+| 钩子 | 用途 |
+| --- | --- |
+| `GSGameServices.setup(null, …)` | 离线游玩。只跳过与服务器绑定的部分——工具命令、通知客户端的中继、管理员与审计的接缝。 |
+| `_can_hear(listener, speaker, listener_at, speaker_at)` | 一条规则决定谁能听到谁，同时接到聊天和语音的 `can_hear_fn` 上。只对已处于就近频道范围内的听者询问。 |
+| `_mod_configure_tools(tools)` | 在处理函数设置好之后、进入场景树或绑定命令之前调整实时工具。 |
+| `_peer_can_receive(peer)` 和 `send_backlog(peer)` | 对那些在落座*之后*才构建场景的客户端暂缓发送聊天记录——在此之前发送的消息会得到 "Node not found"。 |
+| `GSGameModule._can_tick()` | 跳过本次 tick，在 tick 计数器前进之前询问——例如切换游戏时世界已被释放。 |
+
+### 告诉服务器你在哪张地图上
+
+服务器列表——A2S、DQP 以及 backbone 的统计上报——都会显示地图。只有游戏知道它怎么称呼地图（一条赛道、轮换中的一个竞技场、某回合的布局），所以由模块来告知：地图变化时调用 `report_map("surf_mesa")`，用 `report_map("")` 清除。从不调用它的游戏会以自己的显示名称列出，对只有一张地图的游戏这正合适。每当游戏卸载时服务器就会忘记地图，所以每次变化都要上报，而不是只在加载时上报一次。在过旧、无法接收地图的服务器上，该调用返回 `false` 并记录一行日志；不会出任何问题。
+
+同一次抽取的客户端部分是 `GSGameClient`：参见[将客户端迁移到 GSGameClient](/learn/godot/client-migration)。
+
+## 云功能
+
+在持有站点凭据的服务器上，这些功能通过模块和客户端到达站点。没有凭据时游戏照常运行，不发送任何内容。
+
+| 功能 | 游戏如何使用 |
+| --- | --- |
+| 统计、成就、排行榜 | 用 [gs-stats](/learn/godot/addons/gs-stats) 记录。默认开启的 cvar `stats_report` 控制是否发送。 |
+| 应用积分 | 模块上的 `report_points(session, event_key, count, meta)`。参见[应用积分](/learn/api/integration/points)。 |
+| 商店页面 | 当存在商店插件时添加到 Escape 菜单。`GSGameClient` 上的 `use_store_page = false` 可移除它。 |
+| 云存档 | 在模块上重写 `_cloud_save_slot()` 和 `_cloud_save_loaded()`。 |
+| 表情、姿势和手势 | 见下文。 |
+
+[构建游戏](/learn/godot/build-a-game) 展示了模板在哪里接入每一项。
+
+### 头像形象动作
+
+已登录玩家的表情、姿势和手势来自其站点头像；其他人会得到一套起步动作。用 `GSGameNetcode` 构建网络代码的
+`GSGameModule` 已经会转发它们。在客户端：
+
+1. 在消息 schema 封存之前，于客户端桥接中调用
+   `GSGameAvatarActionMessage.register(net)`。
+2. 在 `setup()` 之后调用 `GSGameClient` 上的 `add_avatar_actions(net, figure_fn)`。
+   `figure_fn` 接收对端 id，返回播放该动作的角色形象。
+
+默认按键是：表情 `,`，姿势 `'`，手势 `/`。玩家可以重新绑定，每按一次播放下一个已装备的动作。
+如需拒绝某个动作，例如玩家死亡期间，在模块上重写 `_avatar_action_veto(peer, id)`。
+
+## 有意不包含的内容
+
+**没有规则。**一个回合是否结束、什么是队伍、目标是什么、谁赢了——这些属于
+[gs-match](/learn/godot/addons/gs-match) 和
+[gs-objective](/learn/godot/addons/gs-objective)，并留在那里。游戏完全可以两者都不用，仍然使用本插件。
+
+判断某样东西是否该放在这里，要看**每个**游戏是否都会用同样的方式写它、只换类名。地图轮换就不是：
+有些游戏有，有些没有，有的游戏接线方式也各不相同。所以 `GSGameRoster` 只会通过鸭子类型的 `follow()`
+告诉轮换有人离开了——而本插件并不知道轮换是什么。
+
+## 四个网络代码设置，以及为什么它们不是默认值
+
+`GSGameNetcode` 固定了四件事，其余留给游戏：
+
+<Params>
+  <Param name="auto_tick = false">
+    游戏的 tick 发生在网络代码 tick *内部*，介于应用各对端输入与构建快照之间，这正是桥接所安排的。
+    如果管理器自己也跑 tick，每个玩家就会移动两次——表现为游戏**只有在有人连接时**以两倍速运行。
+  </Param>
+  <Param name="config_file = &quot;&quot;">
+    管理器默认读取一个 JSON 文件，因此 `user://` 中过期的文件会设置游戏并未选择的 tick rate，
+    而且没有任何提示。
+  </Param>
+  <Param name="local_peer_id = 1">
+    权威端在 Godot 多人系统中的 id，桥接按它进行路由。
+  </Param>
+  <Param name="messages.seal() 放在最后">
+    线上 id 来自对已注册类型名的排序，因此在封存之后注册的类型会让它之上的所有 id 重新编号，
+    并悄无声息地错误解读每一条消息。
+  </Param>
+</Params>
+
+**消息 schema 与本服务器无法兼容的客户端会被踢出。**gs-net 拒绝这一配对，但它不持有任何套接字，
+所以 `GSGameNetcode` 把它的 `peer_schema_refused` 连接到服务器的拒绝处理上，客户端会带着 gs-net 的提示语
+被踢出，而不是在第一条读错的消息上才失败。
+
+tick rate、快照频率和世界范围在这里**没有**默认值，因为不存在对两个不同游戏都正确的默认值——
+而游戏以自己没有选择的频率运行，正是那种没有任何东西会报告的错误。
+
+<Callout type="info" title="一切可选功能都在不点名的情况下访问">
+地图导演和投票使用鸭子类型；gs-platform 的模块以及服务层的聊天、语音和管理按路径加载。在 GDScript 中，
+只要脚本提到了项目中不存在的 `class_name`，就会解析失败，并拖垮所有引用它的东西，所以*点名*可选依赖的插件
+会让该依赖变成必需。参见
+[约定](/learn/godot/conventions#用-gsregistry不用自动加载)。
+</Callout>
+
+<Related>
+- [gs-server](/learn/godot/addons/gs-server)——加载模块的一方
+- [gs-net](/learn/godot/addons/gs-net)——底层的复制
+- [参考游戏](/learn/godot/games)——这一接缝的五个完整示例
+</Related>

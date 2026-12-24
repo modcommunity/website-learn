@@ -1,0 +1,106 @@
+---
+title: "Очки приложения"
+description: "Собственная валюта игры: зарабатывается подписанными событиями от выделенных серверов и тратится только в магазине этой игры."
+navTitle: "Очки приложения"
+order: 61
+keywords:
+  - "app points"
+  - "points"
+  - "currency"
+  - "POINTS_WRITE"
+  - "signed events"
+source:
+  - docs/app-points.md
+---
+
+`APP_POINTS` — это валюта одного приложения. Игроки зарабатывают её за события, о которых сообщают выделенные серверы приложения, тратят только в [магазине](/learn/api/integration/store) этого приложения, и она никогда не конвертируется во что-то другое. Собственный магазин сервера списывать её не может.
+
+Сервер сообщает, **что произошло**; сколько это стоит, решает сайт. Поля суммы нет.
+
+## Настройка
+
+1. Администратор сайта включает очки, а правила начисления приложения перечисляют каждый ключ события и сумму. За ключ не из списка ничего не начисляется.
+2. Каждый сервер получает учётные данные с `POINTS_WRITE`; у зарегистрированного сервера они есть.
+3. Каждый сервер регистрирует открытый ключ, чтобы его пакеты можно было проверить. Владелец приложения управляет ключами в **Dashboard → Apps → Points** или через `/api/app/v1/apps/<id>/points/keys`. Новый ключ отзывает предыдущий ключ сервера.
+
+<Callout type="warning" title="Регистрация сервера не регистрирует ключ">
+Учётные данные, которые сервер получает при [регистрации](/learn/api/integration/enrolment), имеют `POINTS_WRITE`, но не имеют открытого ключа. Зарегистрируйте его вручную. По умолчанию сервер также должен быть одобрен для игры.
+</Callout>
+
+## Отправка событий
+
+<Endpoint method="POST" path="/api/integration/v1/points/events" auth="Integration" scope="POINTS_WRITE">
+Подписанный пакет от выделенного сервера.
+</Endpoint>
+
+Тело — `{batch, sig, ts?, nonce?}`. `batch` — это **строка** с этим JSON, а `sig` — подпись в base64 (Ed25519 или RSA-SHA256 не менее 2048 бит) ровно по этим байтам:
+
+```json
+{
+  "v": 1,
+  "app": 3,
+  "server": 4821,
+  "events": [
+    {
+      "eventId": "r42-kill-7",
+      "eventKey": "kill",
+      "player": "<scoped key>",
+      "at": 1766400000,
+      "count": 1,
+      "meta": { "humans": 6, "vsBot": false }
+    }
+  ]
+}
+```
+
+`eventKey` — от 1 до 64 символов из `a-z0-9._:-`. `count` по умолчанию 1. Подписывайте ту строку, которую отправляете; повторная сериализация меняет байты.
+
+Ответ — `{ok: true, accepted, duplicate, refused, results}`, по одному результату на событие:
+
+```json
+{ "eventId": "r42-kill-7", "status": "accepted", "amount": 10, "ledgerId": "…" }
+```
+
+У отклонённого события есть `status: "refused"`, `code` и `detail`. Среди кодов: `unknown_event`, `rule_disabled`, `too_old`, `in_future`, `bot_match`, `player_unknown`, `player_excluded`, `overflow` и семейство `cap_*`.
+
+<Callout type="info" title="Отправить пакет дважды безопасно">
+События уникальны по приложению, серверу и `eventId`. Повтор возвращается как `duplicate` и ничего не начисляет.
+</Callout>
+
+### Отклонённые пакеты
+
+Весь запрос завершается ошибкой `{ok: false, error, detail}`:
+
+| Статус | `error` |
+| --- | --- |
+| `400` | `bad_batch` |
+| `401` | `bad_signature` |
+| `403` | `server_only`, `points_disabled`, `wrong_target`, `no_key`, `not_dedicated`, `excluded`, `pending`, `not_approved` |
+| `404` | `not_found` |
+| `413` | `batch_too_large` |
+| `429` | `rate_limited` |
+
+Повторяйте только после сетевой ошибки, `5xx` или `429`, теми же байтами.
+
+## Ограничения
+
+По умолчанию события старше суток отклоняются. Лимиты на событие, на игрока в день, на игрока всего и на сервер в час — настройки сайта, при `0` без ограничений. По умолчанию событие с заданным `meta.vsBot` или с одним человеком и меньше ничего не приносит.
+
+## Из Godot
+
+`GSPointsReporter` из `gs-achievements` за вас собирает пакеты, подписывает и повторяет отправку. Для подписи нужен [`gs-cloud`](/learn/godot/addons/gs-cloud).
+
+```gdscript
+var reporter := GSPointsReporter.new()
+add_child(reporter)
+# set `reporter.client` to your GSBackboneClient, then:
+reporter.configure(config)        # GSPointsReporterConfig; test-signs at boot
+reporter.report(player_key, "kill", 1, {"humans": 6, "vsBot": false})
+```
+
+Он читает `app_id`, `server_id` и одно из `private_key_path` или `private_key_pem` (PEM из окружения или командной строки отклоняется) из JSON-файла, `GS_POINTS_*` или `--points-<key>=`. Неотправленные события журналируются на диск, по одной очереди на процесс сервера. Пакет, отклонённый с любым другим `4xx`, отбрасывается, записывается в журнал как ошибка и объявляется сигналом `batch_dropped`.
+
+<Related>
+- [API магазина](/learn/api/integration/store)
+- [Регистрация серверов](/learn/api/integration/enrolment)
+</Related>

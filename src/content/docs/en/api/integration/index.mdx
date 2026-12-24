@@ -22,6 +22,16 @@ is JSON. The apex address is proxied to the same service and still works — see
 
 Manage your credentials under **Dashboard → Integrations**.
 
+![The New integration form with Name, Acts for, Item, Authentication and Permissions](/learn/img/api/integrations.webp)
+
+| Field | What to enter |
+| --- | --- |
+| **Name** | A label for you, for example the server it runs on |
+| **Acts for** | The kind of item: app, server, mod, asset, article, community, collection, group or server map |
+| **Item** | Search by name. Only items you own, or have full access to, can be picked |
+| **Authentication** | **Bearer token** or **Signed assertion (Ed25519)** |
+| **Permissions** | The [scopes](#scopes) it holds. Give it only what it needs |
+
 <Cards>
   <Card title="Parties" href="/learn/api/integration/parties">
     State, sessions, matches, create and end, and reading a party's roster.
@@ -159,6 +169,9 @@ in practice — and to a set of scopes:
 | `POINTS_WRITE` | File signed app points events, from a dedicated server |
 | `MODERATION_READ` | Read the game's and server's bans and mutes, and active site-wide penalties on players it has a key for |
 | `MODERATION_WRITE` | File and lift the item's own bans and mutes |
+| `MAP_DATA_READ` | Read the game's map data bundles |
+| `MAP_DATA_WRITE` | Publish map data bundles |
+| `LISTING_WRITE` | Import the game's listing, from a game credential |
 
 A server-scoped credential may only touch parties **on that server**. An
 app-scoped one may only touch parties **for that app**. Anything else — a
@@ -237,6 +250,78 @@ first call when wiring a plugin up.
 
 `serverTime` is there so you can check your clock against ours **before** you
 start sending timestamps.
+
+## Other routes
+
+Paths are under the base URL above.
+
+### Settings
+
+`GET /settings` needs a valid credential and no scope. It answers `appId` and the
+public settings of each section with its version. It sends an `ETag`; send it back
+as `If-None-Match` to get a `304`.
+
+### Player sign-in check
+
+`POST /player/introspect` with `{ "access_token" }` (8 to 512 characters) needs
+`USER_LOOKUP`. It accepts a join token or a game access token and answers
+`{ "user": { "key", "name", "username" } }`. An expired token is a `401` with
+`code: "token_expired"`; a token for another audience or app is a `403`.
+
+### Party reservations
+
+`GET /party/reservation` (`PARTY_READ`) answers `{ ok, reservation }`, where
+`reservation` can be `null`. `POST /party/reservation/release` with
+`{ "reservationId" }` (`PARTY_WRITE`) answers `{ ok, released }`; `404` means no
+such reservation and `409` that it is not active yet. Both need a server
+credential.
+
+### Map data
+
+| Route | Scope | Input |
+| --- | --- | --- |
+| `GET /map-data` | `MAP_DATA_READ` | `game`, `map`, `offset`, `limit` (default 50) |
+| `GET /map-data/bundle` | `MAP_DATA_READ` | `game`, `map`, `version` |
+| `PUT /map-data/bundle` | `MAP_DATA_WRITE` | `format`, `schema`, `game`, `map: {id, version, digest}`, `sections`, `meta` |
+
+A bundle is at most 4 MiB. Publishing a new one answers `201`, otherwise `200`.
+
+### Imports
+
+`POST` or `PUT` with `{ "doc", "apply" }`, where `apply` defaults to `true`. The
+answer is `{ ok, applied, plan }`, and `apply: false` shows the plan without
+changing anything. All three need a game credential, not a server one.
+
+| Route | Scope |
+| --- | --- |
+| `/listing/import` | `LISTING_WRITE` |
+| `/achievements/defs-import` | `ACHIEVEMENTS_WRITE` |
+| `/leaderboard/defs-import` | `LEADERBOARD_WRITE` |
+
+`GET /stats/defs-export` (`STATS_READ`) returns the statistic definitions.
+
+### Statistics batches
+
+`POST /stats/v2/submit` (`STATS_WRITE`) takes `v: 2`, an optional `batch` UUID,
+`sessions`, `kills` and a required `players` list. One request holds at most 50
+players, 200 sessions and 200 kills. A `409` means the same batch is still being
+applied, so retry shortly.
+
+### Server self-registration
+
+These take no credential and are limited per source address. They list a server
+that has not been added by hand.
+
+| Route | Body | Answer |
+| --- | --- | --- |
+| `POST /server/register` | `protocol: 1`, `app`, `port`, optionally `query_port`, `enet_port`, `version`, `name`, `map`, `players`, `bots`, `max_players`, `password` | `201` with `registration`, `challenge`, `query_address`, `expires_in` (600 seconds) |
+| `POST /server/register/complete` | `registration` | `200` with `server_id`, `token`, `port`, `heartbeat_sec`; `202` means ask again |
+| `POST /server/register/heartbeat` | `token`, `name`, `map`, `players`, `bots`, `max_players`, `password` | `200` with `heartbeat_sec` (60) |
+| `POST /server/register/remove` | `token` | `200` |
+
+Between the first two calls, publish `challenge` in the A2S rules answered on the
+query port. The listing stays live for 180 seconds after a heartbeat, and the
+token only works from the address that registered.
 
 ## There are no Discord endpoints
 

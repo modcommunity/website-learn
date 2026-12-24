@@ -1,0 +1,306 @@
+---
+title: gs-server
+description: "由控制台驱动的 Godot 专用服务器——控制台变量与命令、RCON、带豁免权的管理员权限、封禁、投票、可热加载的模块、供查询资源填充的钩子，以及在玩家在线时切换游戏。"
+navTitle: gs-server
+badge: updated
+order: 150
+keywords:
+  - "dedicated server"
+  - "srcds"
+  - "console"
+  - "cvar"
+  - "rcon"
+  - "A2S"
+  - "server query"
+  - "admin"
+  - "permissions"
+  - "immunity"
+  - "module"
+  - "plugin"
+  - "changelevel"
+  - "server.cfg"
+source:
+  - dev02:godot/gs-server/README.md
+  - dev02:godot/gs-server/CLAUDE.md
+  - dev02:godot/gs-server/docs/console.md
+  - dev02:godot/gs-server/docs/game-switching.md
+  - dev02:godot/gs-server/docs/game-facing.md
+  - dev02:godot/gs-server/docs/signon.md
+---
+
+**它是什么。** 专用服务器框架：一个供玩家连接的无头 Godot 进程，具备运维者所期望的一切。也就是控制台（命令和称为 cvar 的设置）、RCON（远程管理）、权限、管理处罚、投票、用于添加功能的模块，以及运行中在游戏之间切换。
+
+**何时使用。** 你的游戏是多人游戏，需要一个别人能够托管的服务器。如果想不写任何代码就*运行*一个，请使用 [`gsserve`](/learn/godot/tooling) 或 TMC 的服务器工具（[托管服务器](/learn/godot/hosting)）；本页讲的是在该框架之上构建游戏的服务器。每个游戏都要重复的服务器端接线已经打包在 [gs-game](/learn/godot/addons/gs-game) 中。
+
+需要 `gs-core`。[`gs-auth`](/learn/godot/addons/gs-auth)、
+[`gs-cloud`](/learn/godot/addons/gs-cloud)、
+[`gs-moderation`](/learn/godot/addons/gs-moderation)、
+[`gs-server-query`](/learn/godot/addons/gs-server-query) 和
+[`gs-server-security`](/learn/godot/addons/gs-server-security) 都是可选的，
+在运行时发现，且不被任何代码导入。
+
+```gdscript
+var server := GSServer.new()
+server.config = GSServerConfig.new()
+server.config.hostname = "My Server"
+server.config.port = 27015
+server.config.rcon_password = "something-long"
+add_child(server)
+```
+
+```bash
+godot --headless --path . res://server.tscn -- \
+    --sv-port 27015 --sv-hostname "My Server" +sv_maxplayers 24 +changelevel dm_arena
+```
+
+`--sv-*` 设置配置项；`+command` 运行控制台命令；`GS_SERVER_*` 环境变量同样有效，
+这正是 systemd 单元或容器需要的方式。或者全部跳过，直接使用
+[`gsserve`](/learn/godot/tooling)。
+
+## 它提供什么
+
+**一个真正的控制台。** 带有运维者熟悉的标志语义的 `GSConVar`：`FLAG_CHEAT` 受
+`sv_cheats` 限制，`FLAG_PROTECTED` 在任何地方（包括日志）都不会打印，
+`FLAG_STARTUP_ONLY` 一旦开始监听即锁定，`FLAG_ARCHIVE` 由 `writeconfig` 持久化。
+支持按搜索路径执行配置文件、支持 `wait` 的命令缓冲区、别名、Tab 补全，以及输错时的
+"did you mean" 提示。
+
+**现有工具可直接使用的 RCON。** 采用经典的 RCON 线路协议，运维者可以继续使用自己的
+客户端和面板。恒定时间的密码比较、按地址锁定、可选的允许列表，以及一个 WebSocket
+变体，让浏览器管理面板也能访问。
+
+**服务器查询接入的钩子。** 回答查询现在是
+[`gs-server-query`](/learn/godot/addons/gs-server-query) 的工作——面向二十年来只会说
+这一种协议的追踪器、聊天机器人和在线监控的完整 A2S，以及与之并列的 GS 查询协议。
+本服务器只保留一个钩子 `attach_query_host`，并且**不引用该插件中的任何名称**：安装它
+并添加一个 `GSQueryHost`，或者不装，服务器就只是在查询端口上什么都不回应。
+
+**适合真实社区的权限。** 使用字符串标志而非固定角色，因为对于什么是"版主"没有人能
+达成一致。数值豁免权使管理员不能互相循环踢出。管理员可以来自 JSON 文件、gs-auth 的
+站点用户组或你自己的来源——全部合并。`slay` 和 `teleport` 与 `cheats` 一样是标准标志，
+因为 [gs-moderation](/learn/godot/addons/gs-moderation) 的实时工具在每个游戏中都会使用
+它们，而每个游戏共享的标志，组文件必须能直接写出，且启动时不出现 "unknown flag" 警告。
+
+**有据可查的管理处罚。** 按账号和按地址封禁，可设时长（`30m`、`2h`、`7d`），支持
+mute 和 gag，并有只追加的 JSONL 审计日志，每条记录即时刷写，因此崩溃也不会丢失有人
+正在追问的那次操作。
+
+**在游戏内进行管理。** `/ban`、`/kick`、`/banip`、`/unban`、`/mute`、`/gag`、
+`/banlist` 和 `/whois` 都可以用发言者自己的权限从聊天中执行——相同的命令、相同的
+标志、相同的审计记录——因为需要 Alt-Tab 切到终端的版主会管得更少。用你手头有的任何
+方式指定玩家：`#12`、名字、名字的一部分、用户名、账号 id、表示某地址上所有人的
+`ip:203.0.113.9`，或 `@me`。
+
+**服务器自身终端上的控制台。** `GSStdinConsole` 读取在启动服务器处键入的命令——但仅当
+stdin 是终端或文件时。只有设置了 `stdin_console_pipes`
+（`--sv-stdin-console-pipes`、`GS_SERVER_STDIN_CONSOLE_PIPES`；默认关闭）才会读取
+管道。
+
+<Callout type="warning" title="没人关闭的管道会让服务器在退出时挂起">
+阻塞在 stdin 上的读取无法取消，而如果管道的写入端永远不关闭，Godot 会在自身退出过程中
+挂起。在控制台学会区分管道和终端之前，每个在 CI runner 管道下启动服务器的测试套件都是
+这样挂住的——因此只有当确实有程序向该管道写入并会关闭它时，才开启
+`stdin_console_pipes`。
+</Callout>
+
+**单个地址可占用客户端数量的上限。** `sv_max_connections_per_ip`，默认关闭。无论封禁
+还是连接速率限制器都覆盖不了这种情况：缓慢到来、且并非来自任何被封禁者的连接，仍能让
+一台机器占满小服务器的所有位置。回环地址永不受限，因此它不会把你锁在自己的服务器之外。
+
+**在玩家在线时更换游戏。** 宣布、等待所有人下载新内容、切换、重新生成。切换失败时会
+恢复之前的游戏，而不是让服务器空着。
+
+游戏的 id 可以写明所有者——`gamemann/game-fatal-contact`——因此分支与原版，或两个人重名的游戏，可以并存；在不产生歧义的地方，裸名称依然有效。游戏还可以列出它依赖的其他包（共享资源集），服务器会在切换前获取它们，并在同一次同步中把整套内容发给每个客户端。`server_dependencies` 只挂载在服务器上，绝不发送给客户端（机器人数据、规则集）；`maps` 是游戏交付的地图，以固定版本的 `<owner>/<map>@<version>` 键表示，在服务器切换到某张地图时才获取，而不是在加载时。`GSGameManager.current_server_dependencies()` 和 `current_maps()` 可将其读回；[`gs-map`](/learn/godot/addons/gs-map) 会把后者变成目录。
+
+**游戏说明自己在哪张地图上。** 地图每次变化时，游戏调用 `GSGameManager.set_current_map("surf_mesa")`，而 `reported_map()` 就是 A2S、GS 查询协议和 backbone 上报中列出的地图：游戏指定了地图时用游戏自己的地图，否则用游戏的显示名称而非内容 id。游戏卸载时它会被清除，上报地图会丢弃查询缓存，使服务器列表不会继续显示上一张地图。基于 [`gs-game`](/learn/godot/addons/gs-game) 构建的游戏用 `report_map` 完成这一点。
+
+**跨平台联机，所有者可选择退出。** 所有客户端使用同一个 WebSocket 协议，因此浏览器、桌面和移动端玩家默认共享服务器。`sv_allow_web`、`sv_allow_desktop` 和 `sv_allow_mobile` 用于关闭某个平台：客户端会在密码和身份验证之前被拒绝，并附带一句话说明应从哪里加入。这三项会复制到 A2S 规则中，站点正是据此知道要隐藏已关闭的 Play 模式。
+
+## signon 状态机
+
+```
+CONNECTING → AUTHENTICATING → PROFILE → DOWNLOADING → LOADING → SPAWNED
+```
+
+每个阶段都刻意设有自己的超时：卡在下载的玩家与卡在身份验证的玩家遇到的是*不同的*问题，
+运维者必须能不靠猜测就分清是哪一个。
+
+`PROFILE` 是一个模块可以在任何东西生成之前扣住会话、并可从中拒绝它的阶段：玩家必须先拥有的档案存储或虚拟形象。模块调用 `GSServer.hold_profile(session, holder)`，就绪时调用 `release_profile(session, holder)`，或用 `refuse_profile(session, reason)` 带原因地踢掉玩家；`GSServerConfig.profile_timeout_sec` 会丢弃扣留者从未释放的会话。线路上没有增加任何内容：客户端是在自己的身份验证阶段内等待的，因此所有已发布的客户端仍能加入。
+
+## 客户端可以请求什么
+
+- **复制的 cvar。** 注册为复制的 cvar 会送达每个客户端（`GSEnvelope.CVARS`）。`GSClientLink.replicated_cvar(name, fallback)` 读取单个值，`replicated_cvars` 是整张表，`replicated_cvar_changed` 在变化时触发。它在线路上是可选的：旧客户端不会收到任何内容，继续使用默认值。
+- **单个记分板。** `GSClientLink.request_scoreboard()` 请求一次记分板而不订阅它。每行带有 `key`（`GSServer.player_key()`，按服务器加盐的账号摘要，使客户端无需得知账号即可维护屏蔽列表）和 `peer`。
+- **加入公共主机和端口。** 原生 WebSocket 加入裸的公共 `host:port` 时会先尝试 `wss://`，因为列表中服务器的游戏端口是 TLS 端口；`GSClientLink.tls_connect_timeout_sec` 限定这次尝试的时长，超时后回退。
+- **同一场比赛中的 WebSocket 玩家和 ENet 玩家**见 `mixed_transports` 示例。
+
+该插件的 API 级别为 10（`gs_server_api.gd` 中的 `LEVEL`）。
+
+## 线路：六个 RPC，其余一切都是种类
+
+`GSServer` 和 `GSClientLink` 恰好声明六个 `@rpc` 方法——每个方向每条通道一个（可靠
+控制、不可靠控制、可靠事件）——插件中其他任何地方都不声明。每个方法携带一个命名的
+**种类**（kind）和一个 Dictionary。握手、内容同步、加载、心跳、可见性、通知和聊天全都
+是种类：`signon.challenge`、`content.sync`、`heartbeat`、`notice`、`chat.line` 等。
+
+**为什么冻结。** Godot 会对节点的 RPC 方法*名称*计算校验和，并拒绝两个不一致节点之间的
+所有 RPC——报出的信息是 "The rpc node checksum failed"，之后客户端停在
+`AUTHENTICATING` 直到超时。没有人会把它读成"版本不匹配"。因此过去每个以新 RPC 对形式
+到来的功能，都会把所有已发布的客户端挡在此后构建的每一台服务器之外。接口面冻结后，
+服务器可以领先于客户端：目标是只要 API 一致，版本不同的 GameSpice 插件就能一起游玩。
+
+**两端各自声明所知内容，由服务器决定。** 质询携带服务器的种类以及其中哪些是必需的；
+凭据以客户端的种类作答。对方不认识的种类干脆不发送；到达时没有处理器的会被丢弃并记
+一行 DEBUG。只有加入所需的核心种类是必需的——通知、聊天、ping、可见性和进度都是可选的，
+所以较旧的一端只会失去功能而保住游戏。任一端缺少必需种类时，会在凭据环节、查看密码
+之前拒绝加入，**并附带一句话**：*"This server needs a newer game client."* 或
+*"This server is older than this game client and cannot host it."* —— 以
+`CODE_VERSION` 返回，使外壳能将其与踢出区分开。
+
+添加功能就是 `server.envelope.register(&"mything", handler, required)` 加上
+`server.send_kind(peer, &"mything", {...}, lane)`，并在 `link.envelope` 上做同样的事。
+载荷只能通过添加字段来改变，处理器通过 `GSEnvelope.number` / `text` / `flag` 读取，
+对较旧一端未发送的内容给出默认值。无法以新增方式实现的改动，就是一个新种类。
+
+**`signon_revision` 使冻结可被检查。** `GSSignon.revision` 对排序后的 `@rpc` 名称做哈希
+——与引擎计算校验和所用的是同一份声明——`signon_revision` 自测会在添加第七个 RPC 的
+那次提交上失败，指出它的名字并提示"请添加一个种类"，而不是等到部署时才出错。
+
+<Callout type="warning" title="冻结之前导出的外壳必须重新构建一次">
+这是最后一次协同的协议破坏（`GSSignon.PROTOCOL` 为 2）。在此之前导出的网页或原生外壳
+会在它从未声明过的 RPC 上收到种类，最终触发自己的 signon 看门狗。请将所有外壳与服务器
+一起重新导出一次；此后新的 gs-server 功能应该不再需要这样做。
+</Callout>
+
+一个相关修复：从 RPC 处理器之外发出的断开原因——模块的踢出、游戏网络代码拒绝某个
+客户端——过去会丢失，因为客户端在一次 poll 中同时读到数据和关闭。现在关闭会在 flush
+之后等待四分之一秒，且 `kick` 携带它所对应的 `GSError`，因此因版本不匹配而被断开的
+客户端读到的是 `CODE_VERSION`，而不是版主的踢出。
+
+## 向 HUD 传达非聊天内容：`GSNotice`
+
+`GSServer.broadcast_notice(notice)` 和 `send_notice(session, notice)` 在正在游戏的
+客户端 HUD 上放置一行文字、一个倒计时和一个声音；客户端在
+`GSClientLink.notice_received` 处接收。`GSNotice` 包含一个 cue id（通常是
+[gs-audio](/learn/godot/addons/gs-audio) 的 id）、一行可选文字、一个由客户端自行运行的
+可选倒计时，以及一个可选的 **topic**，用于指明它替换哪一行 HUD——因此 "10… 9… 8…" 是
+同一行在变化而不是十行，只带 topic 的通知会撤掉那一行。
+
+**它为什么存在。** 由*服务器*运行的东西——下一个游戏的投票、重启警告——比它所覆盖显示的游戏存活得更久，也不引用游戏的任何类，因此游戏自己的线路无法承载它。在 `GSNotice` 出现之前，这类内容只能作为聊天记录送达玩家。它刻意保持通用：cue、秒数、文字和 topic 就能覆盖所有这些情况，而一个投票形状的消息只会是若干消息中的第一个。
+
+**文字按聊天的规则清洗。** 两者由同一个客户端绘制，因此通知会拒绝
+[gs-chat](/learn/godot/addons/gs-chat) 拒绝的一切——控制字符、零宽字符和 bidi 覆盖
+字符——并且 `to_wire` 会再次限制每个字段，因为这些字段是公开的，直接赋值文字的主机
+否则会将其原样发出。BBCode 刻意*不*在线路上转义：外壳用普通的 `Label` 绘制通知。
+`GSNotice.bbcode_text()` 是供将其作为富文本绘制的客户端使用的一次性转义。
+
+通知只送达正在游戏的会话，走事件通道——绝不排在内容同步之后。倒计时为零仍然是倒计时；
+"没有倒计时"是 -1。
+
+## 游戏接入点
+
+<Params>
+  <Param name="GSModule 子类">
+    插件接口。`_module_name`、`_module_version`、`_module_description`、
+    `_module_author`、`_module_load`、`_module_unload`、`_module_game_changed`。
+    通过辅助方法注册——`add_command`、`add_cvar`、`hook_pre`、`hook_post`、
+    `add_query_provider`——`module_unload` 会干净地撤销全部内容。只有辅助方法未覆盖
+    的部分（计时器、文件、套接字）才需要重写 `_module_unload`。
+
+    无法工作的模块必须在 `_module_load` 中失败，而不是带病加载。连编译都通不过的
+    模块——例如扩展了一个无人注册的类——会从 `load_module` 返回**失败结果**，而不是
+    脚本错误：无论解析结果如何，`load()` 都会交回一个脚本，过去等待它的调用者会从
+    null 上读取 `.ok` 并一并中止，于是健康检查对一个从未加载的模块打印出 "ok"。
+  </Param>
+  <Param name="GSEventBus.hook_pre / hook_post">
+    对任何事情作出响应，或将其**否决**。`player_chat`、`player_command` 和
+    `game_changing` 可以取消；执行取消的钩子会阻止其余 pre 钩子。
+    `declare(name, description)` 注册你自己的事件，使其出现在 `event_list` 中。
+  </Param>
+  <Param name="GSQueryProvider 子类">
+    `_provider_name()` 和 `_contribute(snapshot)`——游戏将自身状态发布到服务器查询的
+    方式。该类属于 [`gs-server-query`](/learn/godot/addons/gs-server-query)；
+    `GSModule.add_query_provider` 是其模块形式，采用鸭子类型，因此在没有查询主机的
+    服务器上注册提供者的模块只是什么都不做，而不会报错。
+  </Param>
+  <Param name="GSBanStore 子类">
+    `_store_name`、`_load`、`_put`、`_remove`、`_refresh`、`_writable`。将它指向共享
+    数据库或 HTTP 服务，一组服务器即可共用一份封禁列表。自带一个 `FileStore`。
+
+    **失败的 `_load` 绝不能当作"没有封禁"处理。** `GSBanManager` 会保留已有内容并
+    大声记录日志，因为悄悄以空列表启动会让所有被移除过的人重新进来。
+  </Param>
+  <Param name="gs_ban_source" type="registry">
+    任何带有 `check_admission(uid, address) -> GSResult` 的对象，每次加入时都会询问。
+    `GSModerationManager` 以它发布自身。
+  </Param>
+  <Param name="GSConsole.command / GSConVar">
+    无需整个模块的命令或变量。`GSConVar.validator` 是一个 `Callable`；
+    `GSConCommand.completer` 驱动 Tab 补全。
+  </Param>
+  <Param name="管理员来源">
+    任何带有 `lookup()` 和 `source_name()` 的对象。
+    [`GSAuthAdminSource`](/learn/godot/addons/gs-auth) 是自带的实现；所有已注册来源
+    会合并。
+  </Param>
+  <Param name="GSGameDescriptor">
+    描述一个游戏是什么：id、场景、客户端场景、内容 id，以及游戏加载时应用的
+    `cvars` 块。
+  </Param>
+  <Param name="信号">
+    `client_state_changed`、`client_spawned`、`client_disconnected`、
+    `permissions_resolved`、`message_sent`、`message_blocked`、`event_fired`、
+    `module_loaded`、`module_unloaded`、`game_changing`、`game_loaded`、
+    `game_load_failed`、`cvar_changed`、`command_executed`、`command_refused`、
+    `ban_added`、`ban_removed`、`action_recorded`、`vote_started`、`vote_ended`。
+    查询信号位于查询主机上，见
+    [`gs-server-query`](/learn/godot/addons/gs-server-query)。
+  </Param>
+</Params>
+
+## 连接客户端
+
+```gdscript
+var link := GSClientLink.new()
+add_child(link)
+link.player_name = "Ada"
+link.phase_changed.connect(func(_p, text): status.text = text)
+link.spawned.connect(func(): ui.show_game())
+
+await link.connect_to_server("wss://play.example.com/game")
+```
+
+客户端下载当前游戏所需的内容（通过 `gs-cloud`），加载服务器指定的场景，然后报告就绪。
+
+<Callout type="warning" title="`client_spawn` 携带的是 `userid`，而不是 `peer_id`">
+按 `peer_id` 查找会话的模块每次都得到 null，于是悄无声息地谁也不添加，因为找到 null
+会话是合理的结果。有两个不同的游戏带着这个问题发布，都没有报错——其中一个游戏里，从该
+模块存在起就没有任何人能加入专用服务器。
+</Callout>
+
+<Callout type="warning" title="在对端表示可以接收之前，不得向其发送任何内容">
+signon 结束，*然后*客户端才构建场景。期间发送的任何内容都落在一个不存在的节点上并丢失，
+每次调用产生一条 "Node not found"。
+</Callout>
+
+## 可选项，运行时发现
+
+| | |
+| --- | --- |
+| [gs-auth](/learn/godot/addons/gs-auth) | 真实的玩家身份，使封禁有意义，站点用户组也能授予权限。没有它，所有人都是 `GSGuestIdentity`。 |
+| [gs-cloud](/learn/godot/addons/gs-cloud) | 可下载的游戏内容：服务器在一次 `content.sync` 中向每个客户端发送即将切换到的游戏的包，以及该游戏依赖的任何包。没有它，游戏随构建一起发布。TMC 的服务器工具对每个游戏都使用它。 |
+| [gs-moderation](/learn/godot/addons/gs-moderation) | 封禁、mute 和 gag 作为持久记录保存在你各服务器共享的存储中。注册为 `gs_ban_source` 后，其封禁在连接时执行。 |
+| [gs-server-query](/learn/godot/addons/gs-server-query) | 通过 `attach_query_host` 钩子回答 A2S 和 DQP。没有它服务器无法被列出——没有任何东西能向它提问。 |
+| [gs-server-security](/learn/godot/addons/gs-server-security) | 针对聊天、连接、身份验证和 RCON 且会自动升级处置的规则、反作弊检测器，以及串接到 `gs_ban_source` 的外部封禁源。默认以 dry run 发布。 |
+
+只选一份封禁列表。`GSBanManager` 和 `GSModerationManager` 都能独立工作，一套部署应
+运行其中一个而不是两个。
+
+<Related>
+- [`gs-server-query`](/learn/godot/addons/gs-server-query) —— 回答查询的组件
+- [`gs-server-security`](/learn/godot/addons/gs-server-security) —— 守护端口的组件
+- [`gs-serve` 和 TMC 的服务器工具](/learn/godot/tooling)
+- [`gs-vote`](/learn/godot/addons/gs-vote) —— 让玩家选择接下来玩什么
+- [`gs-moderation`](/learn/godot/addons/gs-moderation)
+- [站点上的服务器列表](/learn/servers)
+</Related>

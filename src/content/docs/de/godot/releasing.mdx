@@ -1,0 +1,79 @@
+---
+title: "Releases veröffentlichen"
+description: "Die Reihenfolge, in der ein Addon, ein Spiel und eine Web-Shell veröffentlicht werden — Addon taggen, die Website das Pack veröffentlichen lassen, den Lock anheben, die CI die Shell bauen und taggen lassen, dann das Spiel taggen — und warum jeder Schritt vor dem nächsten kommt."
+navTitle: "Releases"
+order: 17
+badge: new
+keywords:
+  - "release"
+  - "tag"
+  - "addons.lock"
+  - "lock"
+  - "web shell"
+  - "shell-build"
+  - "gs-ci"
+  - "v1"
+  - "sv_web_build"
+  - "pack"
+source:
+  - dev02:godot/gs-server-deploy/docs/releases.md
+  - dev02:godot/gs-server-deploy/docs/addon-packs.md
+  - dev02:godot/gs-ci/README.md
+  - dev02:CLAUDE.md
+---
+
+Ein Release in dieser Familie besteht aus drei Dingen, die in der richtigen Reihenfolge zusammentreffen müssen: den **Addons** (per Tag versioniert), dem **Lock** in `server-deploy`, der den Tag nennt, den jeder Server installiert, und der **Web-Shell**, dem Client, der ein Spiel im Browser einrahmt. Stimmt die Reihenfolge nicht, ist das Ergebnis entweder ein CI-Fehler oder, schlimmer, ein Spieler auf einem Client, der nicht laden kann, was der Server ausführt.
+
+## Die Reihenfolgen
+
+| Veröffentlicht wird | Reihenfolge |
+| --- | --- |
+| ein Addon | Addon taggen → die Website veröffentlicht sein Pack (stündlich oder über „Pull now“) → `addons.lock` in server-deploy anheben und pushen → die Server neu starten |
+| ein Spiel | jedes benötigte Addon taggen → locken und pushen → auf den Tag des Web-Shell-Workflows warten → das Spiel taggen |
+| eine neue Shell | nichts von Hand: den Lock (oder eine Änderung in `client/`) pushen, und der Web-Shell-Workflow exportiert, lädt hoch, pinnt und taggt |
+
+- **Pushe den Lock erst, wenn die Packs auf dem Origin liegen.** Ein Client, der ein Addon-Pack nicht laden kann, tritt mit seinen eigenen Addons bei und versucht es in dieser Sitzung bei diesem Server nicht erneut. Prüfe mit `curl <origin>/<owner>/<repo>/<version>/manifest.json`.
+- **Veröffentliche Inhalte vor dem Build, der sie braucht.** Ein ohne seine Packs veröffentlichter Build ist ein Client, der kein Spiel mounten kann.
+- **Jeder übersprungene Schritt scheitert in der CI**, nicht auf dem Rechner eines Spielers: Die CI von server-deploy parst jedes Skript gegen den Lock an den gelockten Refs, und das Release eines Spiels lehnt ein Pack ab, das kein veröffentlichtes Server-Tool ausführen kann.
+
+## Taggen, und was die CI mit dem Tag macht
+
+Jedes Repository ruft die gemeinsamen [`ci`](/learn/godot/tooling#ci)-Workflows auf, an den Major-Tag gepinnt. Die aktuelle Linie ist **`v1`** (zum Zeitpunkt des Schreibens `v1.3.5`), `@v1` folgt also kompatiblen Fixes, ohne dass du jedes Repository bearbeitest.
+
+- Bei jedem Push führt `validate` die zweistufige Prüfung aus [Installation](/learn/godot/installing#die-zweistufige-prüfung) aus.
+- Bei einem `v*`-Tag hängt `release` das Artefakt und eine `SHA256SUMS`-Datei an und baut bei einem Spiel dessen Content-Pack. Er signiert nichts: Die Signatur erstellt die Website, wenn sie das Pack veröffentlicht.
+- Das Pack wird als `<site username>/<repository>` veröffentlicht, und das Owner-Segment ist der Benutzername auf der Website, nicht der GitHub-Owner.
+
+## `addons.lock`
+
+Der Lock nennt pro Addon-Repository einen Release-Tag. `setup.sh` klont auf diesem Stand und setzt seine eigenen Klone bei `--update` dorthin. Vor dem Lock nahm jede Installation das neueste `main` jedes Addons, während Shells irgendwann exportiert wurden, und ein Server, der der Shell voraus war, lehnte den Beitritt ab.
+
+- `tools/addons-lock.sh check` vor einem Export: Eine Shell, die aus einem Baum exportiert wurde, der nicht auf dem Lock steht, passt zu keinem gelockten Server.
+- `tools/addons-lock.sh write` lockt jedes Repository auf seinen neuesten `v*`-Tag (nach Versionsreihenfolge, nicht nach Datum), oder `write v0.1.3` auf einen Tag. Ein Lock mit Lücke wird abgelehnt, weil ein fehlender Eintrag dieses Addon auf `main` installieren würde.
+- Verschoben werden nur Klone, die `setup.sh` gehören. Der daneben liegende Checkout eines Entwicklers wird nie auf einen Tag abgehängt.
+
+## Was eine neue Shell braucht
+
+Ein Addon-Release erreicht Spieler durch einen Serverneustart. Eine **neue Shell** ist nötig bei einer Änderung der Engine-Version, der Boot-Stufe, des eigenen `client/`-Codes der Shell (Admin-Menü, Ladebildschirm, Hinweise, Party- und Freunde-UI), der Signon-Revision (eine ältere Shell wird mit „This server needs a different build of the game client“ abgewiesen), bei Dateien, die ein Addon außerhalb seines eigenen Ordners ablegt, oder bei der Seite, in der die Engine läuft.
+
+## Die Shell veröffentlicht sich selbst
+
+Niemand exportiert, lädt hoch oder pinnt eine Shell von Hand. Ein Push auf `main`, der eine Shell-Eingabe berührt, startet den **Web-Shell-Workflow**, der:
+
+1. den Fingerabdruck des Baums mit dem für die gepinnte Shell gespeicherten vergleicht und bei Übereinstimmung aufhört;
+2. andernfalls frische Addon-Klone auf dem Lock einrichtet und den Web-Build exportiert;
+3. ihn hochlädt, `web/shell-build` schreibt, „Pin the web shell“ committet, den nächsten `v0.1.x` taggt und beides zusammen pusht;
+4. den Release-Workflow für diesen Tag auslöst.
+
+Die Server übernehmen die neue Shell beim nächsten Start, und die Website registriert den Build, sobald ihn erstmals einer meldet. Ein Release weigert sich, mit einer Shell hinauszugehen, die nicht seine eigene ist. Deshalb **taggst du eine Lock-Anhebung nicht von Hand**: pushe sie und veröffentliche den Tag des Workflows.
+
+<Callout type="warning" title="Prüfe die ausgelieferten Bytes, nicht den Export">
+Ein Export, der nie veröffentlicht wurde, sieht genauso aus wie ein Fix, der nicht funktioniert hat, weil der Browser den vorherigen Build ausführt und die alten Fehler Byte für Byte ausgibt. Glaube nichts über das Client-Verhalten, bevor du geprüft hast, was die Seite tatsächlich geladen hat.
+</Callout>
+
+<Related>
+- [Betriebshandbuch](/learn/godot/operator-guide)
+- [Tooling: ci](/learn/godot/tooling#ci)
+- [gs-cloud](/learn/godot/addons/gs-cloud)
+- [Baue dein erstes Spiel](/learn/godot/build-a-game)
+</Related>

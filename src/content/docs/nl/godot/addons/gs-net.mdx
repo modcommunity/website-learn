@@ -1,0 +1,261 @@
+---
+title: gs-net
+description: "Multiplayer-netcode voor Godot — ticksynchronisatie, een bit-gepakt wireformaat, declaratieve replicatie, snapshotinterpolatie, client-side prediction met reconciliation, lagcompensatie en interest management."
+navTitle: gs-net
+order: 140
+badge: updated
+keywords:
+  - "netcode"
+  - "multiplayer"
+  - "replication"
+  - "prediction"
+  - "reconciliation"
+  - "interpolation"
+  - "lag compensation"
+  - "rollback"
+  - "snapshot"
+  - "interest management"
+  - "bandwidth"
+  - "schema"
+  - "protocol version"
+  - "wire id"
+  - "compatibility"
+source:
+  - dev02:godot/gs-net/README.md
+  - dev02:godot/gs-net/CLAUDE.md
+  - dev02:godot/gs-net/docs/prediction.md
+  - dev02:godot/gs-net/docs/timelines.md
+  - dev02:godot/gs-net/docs/replication.md
+  - dev02:godot/gs-net/docs/wire.md
+---
+
+Netcode: ticksynchronisatie, een bit-gepakt wireformaat, replicatie,
+snapshotinterpolatie, client-side prediction, lagcompensatie en interest
+management. Gebruik het met [`gs-server`](/learn/godot/addons/gs-server), met
+Godots kale multiplayer of met je eigen transport — **het bezit nooit een
+socket**.
+
+Vereist `gs-core`.
+
+```gdscript
+var net := GSNetManager.new()
+net.is_server = true
+net.config = GSNetConfig.new()
+add_child(net)
+
+net.spawner.register_prefab(&"player", preload("res://player.tscn"))
+net.interest = GSNetInterestGrid.new()
+net.send_fn = func(peer, payload, delivery): my_transport.send(peer, payload)
+
+net.start()
+```
+
+Maak iets genetwerkt door een `GSNetIdentity` toe te voegen en te **declareren**
+wat er repliceert:
+
+```gdscript
+class_name PlayerMovement extends GSNetBehaviour
+
+var position: Vector3
+var velocity: Vector3
+var ammo: int
+
+func _register_net_vars() -> void:
+    replicate(&"position", GSNetVar.Type.VECTOR3_POSITION).interpolated()
+    replicate(&"velocity", GSNetVar.Type.VECTOR3_VELOCITY).with_epsilon(0.05)
+    replicate(&"ammo", GSNetVar.Type.UINT).bits(9).to_owner_only()
+
+func _net_simulate(tick: int, delta: float) -> void:
+    position += velocity * delta      # server AND owning client
+```
+
+Dirty tracking, kwantisatie, publieksfiltering, snelheidsbegrenzing, interpolatie
+en prediction volgen allemaal uit die declaratie.
+
+## Wat je krijgt
+
+**Een wireformaat dat past.** Posities gekwantiseerd op een centimeter in een
+wereld van 4 km kosten 19 bits per as in plaats van 32. Rotaties gebruiken
+smallest-three: 29 bits in plaats van 128, nauwkeurig tot minder dan een graad.
+Bit packing, varints, deadbands per property en een `describe_budget()` die zegt
+wat je instellingen per client per seconde kosten.
+
+**Prediction die convergeert.** De bezittende client simuleert meteen, de server
+corrigeert, en de client speelt zijn nog niet bevestigde invoer opnieuw af bovenop
+de correctie. Kleine fouten vloeien in een tiende seconde weg; grote springen,
+omdat een teleport uitsmeren je door geometrie sleept.
+
+**Interpolatie die jitter verbergt.** Externe entiteiten worden iets in het
+verleden gerenderd, ver genoeg dat de omsluitende snapshots zijn aangekomen. De
+buffer groeit snel bij jitter en krimpt langzaam. `interpolation_buffer` wordt in
+**snapshots** geteld, en de interpolator rekent hem op één plek (`delay_ticks()`)
+om naar ticks voordat hij van een tick wordt afgetrokken. Vroeger werd het aantal
+snapshots onomgerekend afgetrokken — bij 128 ticks en 20 snapshots per seconde lag
+het rendermoment voorbij de nieuwste snapshot, dus werd elke externe entiteit
+stilletjes *geëxtrapoleerd*.
+
+**Een klok die bijbeent.** Een client die achterloopt op zijn doeltick stempelt elk commando voor een tick die de server al heeft gesimuleerd, en elk ervan wordt als te laat weggegooid — daarom springt een client die meer dan de invoermarge (`catch_up_threshold_ticks()`) achterloopt in één keer vooruit, en wordt alleen een client die *voorloopt* geleidelijk teruggehaald. Aan beide kanten geleidelijk betekende een laadhapering van een halve seconde bij de eerste verbinding tien seconden van een speler die niet kon sturen.
+
+**Lagcompensatie.** De server spoelt elke andere entiteit terug naar waar de
+schutter die zag — rekening houdend met zowel zijn latency als zijn
+interpolatiebuffer —, test het schot en herstelt. Begrensd door `max_rewind_sec`,
+dus een client kan geen willekeurige terugspoeling claimen.
+
+**Bandbreedtebudget.** Een bytebudget per client met een prioriteitsaccumulator,
+zodat belangrijke entiteiten vaak worden bijgewerkt, onbelangrijke uiteindelijk, en
+niets wordt uitgehongerd — met een expliciete bovengrens voor hoe lang
+‘uiteindelijk’ mag zijn.
+
+**Statistieken die de oorzaak benoemen.** Netcode faalt stil en spelers noemen
+elk falen ‘lag’. Een hoge correctiefrequentie is een determinismebug; veel
+uithongering is bandbreedte; veel te late invoer is de klok. Verschillende
+oplossingen.
+
+## Waar een game inplugt
+
+<Params>
+  <Param name="Subklasse van GSNetBehaviour">
+    De klasse die een game het vaakst subklasst. `_register_net_vars`,
+    `_net_ready`, `_net_removed`, `_net_simulate`, `_net_state_applied`,
+    `_net_interpolated`, `_net_read_property`, `_net_write_property`.
+  </Param>
+  <Param name="Subklasse van GSNetInput">
+    De besturing van je game. `_write`, `_read`, `_sanitise`, `_equals`.
+    `_sanitise` is voor de *verbanden* tussen velden — kwantisatie begrenst elk
+    afzonderlijk al.
+  </Param>
+  <Param name="Subklasse van GSNetMessage">
+    `_type_name` (met namespace; de jouwe hoort niet met `net.` te beginnen),
+    `_write`, `_read`, `_validate`. Valideer in `_validate`, niet in de handler:
+    een handler die valideert, is een handler die iemand zonder de validatie
+    kopieert.
+  </Param>
+  <Param name="Subklasse van GSNetInterest">
+    `_is_relevant` — voor de meeste strategieën override je dit en verder niets.
+    Plus `_candidates` voor een bulkfilter, `_prepare` om eens per snapshot een
+    index opnieuw op te bouwen, en `_score` voor prioritering.
+    `GSNetInterestAll`, `GSNetInterestDistance` en `GSNetInterestGrid` worden
+    meegeleverd.
+
+    Dit is de grootste hendel op bandbreedte **en de enige anti-cheat die echt
+    werkt**: data die nooit wordt verzonden, kan niet op een wallhack worden
+    getekend.
+  </Param>
+  <Param name="GSNetVar.Type.CUSTOM">
+    Met een paar `write_fn` / `read_fn` repliceert het elk willekeurig type.
+    `on_change(handler)` voegt een callback per property toe.
+  </Param>
+  <Param name="GSNetSpawner.register_factory(id, callable)">
+    Hoe entiteiten worden geconstrueerd wanneer een prefabscène niet genoeg is.
+    `register_prefab` is de eenvoudige vorm.
+  </Param>
+  <Param name="GSNetManager.send_fn" type="Callable">
+    `func(peer_id, payload, delivery)`. De hele transportgrens. Ontvangen gaat
+    via `receive(payload, from_peer_id)`.
+  </Param>
+  <Param name="GSNetConfig">
+    `tick_rate`, `snapshot_rate`, `mtu`, `per_client_budget`,
+    `per_client_packet_rate`, `interpolation_buffer`, `adaptive_interpolation`,
+    `max_extrapolation_sec`, `enable_prediction`, `reconcile_smooth_sec`,
+    `reconcile_snap_distance`, `input_margin_ticks`, `adaptive_input_margin`,
+    `enable_lag_compensation`, `max_rewind_sec`, `history_sec`,
+    `interest_cell_size`, `max_entities_per_snapshot`,
+    `max_tracked_entities`, `world_extent`, `position_step`, `velocity_bits`,
+    `rotation_bits`.
+  </Param>
+  <Param name="Signalen">
+    `ticked`, `snapshot_sent`, `snapshot_applied`, `entity_spawned`,
+    `entity_despawned`, `registered`, `unregistered`, `owner_changed`,
+    `became_owner`, `net_spawned`, `net_despawned`.
+  </Param>
+</Params>
+
+## Determinisme is een eis, geen streven
+
+`_net_simulate` moet op alle machines deterministisch zijn, anders convergeert de
+reconciliation niet — wat Godots fysica uitsluit voor alles wat exacte
+overeenstemming vraagt. Lees niets dat per machine verschilt: geen wandklok, geen
+niet-geseede willekeur, geen niet-voorspelde toestand van andere spelers.
+
+<Callout type="warning" title="`_net_state_applied` mag de node op een voorspelde entiteit niet verplaatsen">
+`receive_snapshot` roept het *vóór* `GSNetPredictor.reconcile` aan, en het eerste
+wat reconcile doet, is de node vastleggen als ‘wat de client toont’ om de correctie
+te meten. Schrijf je daar eerst de positie van de server, dan wordt de gemeten fout
+de hele replayafstand: de correctiefrequentie staat op 0,9, elke reconciliation
+logt een sprong, terwijl de simulatie al die tijd klopte. Drie verschillende games
+hebben deze regel uitgebracht.
+</Callout>
+
+<Callout type="warning" title="`_net_interpolated` is een andere hook, en je hebt beide nodig">
+`_net_state_applied` draait wanneer een *snapshot* aankomt — een paar keer per
+seconde — en daar neemt een game de gezaghebbende toestand over.
+`_net_interpolated` draait elk *frame* op een externe entiteit, nadat de
+vloeiende waarde is weggeschreven. Zonder die hook kopieert een game de
+gerepliceerde toestand met de snapshotfrequentie naar zijn nodes terwijl de
+geïnterpoleerde waarde in een property blijft staan die niemand leest, en het
+ziet eruit als een kapotte interpolator.
+</Callout>
+
+## Twee builds op één lijn
+
+**Een server en een client die uit verschillende gs-*-bronnen zijn gebouwd, kunnen
+samen spelen, zolang geen van beide een berichttype mist dat de ander eist.** Drie
+dingen maken dat waar:
+
+- **Bericht-id’s worden afgeleid van de naam van het type** — de eerste 32 bits
+  van de SHA-256 ervan — dus een extra type registreren hernummert niets, en de id
+  is hetzelfde getal in elke build die het type heeft.
+- **Elke body is ingekaderd met zijn lengte in bits.** Een ontvanger zonder het
+  type slaat precies dat bericht over, ook midden in een batch; een ontvanger met
+  een oudere versie van het type leest wat hij kent en slaat de rest over.
+- **Het schema wordt uitgewisseld.** De manager stuurt zijn tabel via `send_fn`
+  wanneer hij een peer toevoegt of start. Een als verplicht geregistreerd type
+  (standaard) dat de andere kant mist, weigert het paar in woorden — *‘This
+  server's game needs a newer game client.’* — op `peer_schema_refused`. gs-net
+  bezit geen socket, dus **de host verbreekt de peer**; de netcodebridge van
+  `gs-game` doet dat voor je. Registreer een type met `required = false` als een
+  peer zonder kan.
+
+<Callout type="warning" title="Voeg velden achteraan toe; herorden, hertypeer, wijzig de breedte of verwijder er nooit een">
+Afgeleide id’s beschermen je niet meer tegen een gewijzigd bericht. Lees een veld
+dat na de eerste release van het type is toegevoegd alleen
+`if reader.has_more()`, zodat een bericht van een oudere afzender de
+standaardwaarde van het veld houdt. Een wijziging die geen toevoeging kan zijn, is
+een **nieuw type met een nieuwe naam** — een type hernoemen maakt een nieuw type,
+want de id is de naam — geregistreerd naast het oude tot niets het oude meer
+verzendt.
+</Callout>
+
+Dit was de laatste gecoördineerde protocolbreuk voor gs-net-berichten: elke
+client en server die vóór 2026-09-26 is gebouwd, moet één keer opnieuw worden
+gebouwd.
+
+## Drie dingen die een host moet doen en die hier niets voor je kan
+
+- **Voed `GSNetStats.note_rtt`.** `receive_snapshot` leest bij elke snapshot
+  `rtt_percentile(0.5)` om de klok aan te sturen, en gs-net raakt nooit een
+  transport aan — dus niets daarbinnen kan een sample schrijven. Roep het elke
+  tick aan met de ping van je verbinding; de bridge van game-fatal-contact doet dat
+  via een eigen `rtt_source`-callable.
+- **Neem de tickrate van de server over op de client** met
+  `GSNetClock.adopt_tick_rate()`, dat ook `Engine.physics_ticks_per_second` zet
+  en de fysicastaplimiet van de engine verhoogt, zodat een traag frame niet
+  stilletjes ticks laat vallen. Een client die op zijn eigen tempo telt, speelt
+  prediction met de verkeerde stap af en reconstrueert elke gerepliceerde tijd met
+  de verkeerde deler.
+- **Roep `GSNetManager.interpolate_frame()` één keer per gerenderd frame aan.**
+  `clock.server_tick()` geeft een int en beweegt alleen binnen `advance()`, dus
+  wie dat bemonstert, tekent op elk frame binnen één fysicastap hetzelfde moment,
+  en externe entiteiten stappen op de tickrate. `interpolate_frame()` bemonstert op
+  een fractionele tick uit `clock.render_alpha()`, wat vereist dat de klok één
+  keer per fysicaframe wordt opgeschoven met de fysicafrequentie van de engine
+  gelijk aan de tickrate.
+
+Elk daarvan was een echte bug waarbij alle *gesimuleerde* waarden correct waren.
+De host moet de aanroepen nog steeds doen: niets hier draait op eigen schema.
+
+<Related>
+- [`gs-server`](/learn/godot/addons/gs-server) — de dedicated server eromheen
+- [`gs-player-controller`](/learn/godot/addons/gs-player-controller) — een simulatie gebouwd om voorspeld te worden
+- [Referentiegames](/learn/godot/games) — waar de bridges zijn geschreven
+</Related>

@@ -1,0 +1,102 @@
+---
+title: gs-team
+description: "Seiten, die das Match überdauern: Definitionen mit Farbe und Friendly-Fire-Regeln, eine Richtlinie für Beitritt, Wechsel und Sperre, ein deterministisches und erklärbares Autobalancing und die Zuschauerseite über ein per Duck-Typing angebundenes gs-spectate."
+navTitle: gs-team
+order: 80
+badge: new
+keywords:
+  - "team"
+  - "teams"
+  - "sides"
+  - "autobalance"
+  - "balance"
+  - "friendly fire"
+  - "spectator"
+  - "switch"
+source:
+  - dev02:godot/gs-team/README.md
+---
+
+`gs-team` hält die Seiten, die ein Server hat, nicht die Seiten, die ein Match hat. Die Teams von [gs-match](/learn/godot/addons/gs-match) gelten pro Match und werden mit ihm zurückgesetzt. Das ist richtig für ein Deathmatch und falsch für einen Server, auf dem jemand Blau beitritt, vier Karten spielt und erwartet, immer noch Blau zu sein.
+
+Benötigt `gs-core`. [gs-spectate](/learn/godot/addons/gs-spectate) ist optional und wird im Quelltext nie namentlich genannt.
+
+## Verwendung
+
+```gdscript
+var teams := GSTeamRoster.new()
+teams.teams  = GSTeamSet.standard_pair()        # blue, red, unassigned, spectator
+teams.policy = GSTeamPolicy.competitive()
+teams.alive_fn = func(key): return roster.get_record(key).alive
+add_child(teams)
+teams.setup()
+
+teams.add("ada")                                  # onto the smaller side
+teams.request_switch("ada", &"red", tick)         # enforces the whole policy
+teams.rebalance(tick)                             # between rounds
+
+if teams.are_enemies(shooter, victim):
+    apply_damage()
+```
+
+Jede Ablehnung trägt einen Satz und löst `switch_refused` aus („You switched recently. 22 seconds to go.“), denn „beim Klicken ist nichts passiert“ ist die schlechteste mögliche Antwort.
+
+## Vier Einträge, nicht zwei
+
+`standard_pair()` ist Blau, Rot, **nicht zugewiesen und Zuschauer**. Ein Spieler, der verbunden ist und noch nicht gewählt hat, ist weder in einem Team noch Zuschauer, und ein Satz ohne ID für diesen Zustand stellt ihn als leeren String dar, der dann auf nichts oder alles passt, je nachdem, welcher Vergleich läuft.
+
+Jeder-gegen-jeden ist ein Team mit aktiviertem Friendly Fire, nicht „keine Teams“: Modelliert man es als keine Teams, muss jeder Nutzer verzweigen, ob es Teams gibt.
+
+<Callout type="warning" title="`are_enemies` wird genau einmal geschrieben, hier">
+gs-combat, gs-chat und gs-spectate fragen alle danach, und die naheliegende Schreibweise („ist ihr Team nicht mein Team“) macht einen **Zuschauer zum Feind aller**.
+</Callout>
+
+## Autobalancing ist deterministisch und erklärbar
+
+Verschoben zu werden heißt, für die Rechnung des Servers bestraft zu werden. Deshalb ist jede Funktion in `GSTeamBalance` statisch und nimmt Anzahlen statt einer Spielerliste:
+
+```gdscript
+GSTeamBalance.moves_to_balance({&"blue": 6, &"red": 2}, order, 1)
+# [ {from: blue, to: red}, {from: blue, to: red}, {from: blue, to: red} ]
+
+GSTeamBalance.explain(&"blue", &"red", "ada", 6)
+# "ada moved from blue to red: the sides were 6 apart"
+```
+
+Eine Entscheidung, die aus einem Dictionary berechnet wird, lässt sich ausgeben, protokollieren, wiederholen und diskutieren. Wer verschoben wird, ist eine Richtlinienfrage (`newest`, `lowest_score`, `random`, `oldest`), und `newest` ist der Standard, weil wer zuletzt beigetreten ist, am wenigsten in seine Seite investiert hat. Niemand, der lebt, wird verschoben, außer der Server sagt es.
+
+## Es steuert gs-match, statt mit ihm zu konkurrieren
+
+```gdscript
+teams.bind_match(match_node.teams)
+```
+
+Duck-Typing: Es ruft `assign(key, index)` auf, wenn das Objekt eine solche Methode hat, und tut sonst nichts. **Die Richtung ist wichtig**: Hier liegt die Autorität, und das Match wird informiert. Spätes Binden überträgt alle bereits Zugewiesenen, es ist also keine stille halbe Konfiguration.
+
+## Die Zuschauerseite
+
+`GSTeamSpectate` verbindet benannte Seiten mit den nummerierten von [gs-spectate](/learn/godot/addons/gs-spectate) und hält die Zuschauerrichtlinie in Runden und Teams.
+
+| | |
+| --- | --- |
+| `spectators_see_everybody` | An. Wer absichtlich zum Zuschauen gegangen ist, kommt in dieser Runde nicht zurück. |
+| `dead_see_enemies` | Aus. Ein toter Spieler, der Positionen ansagt, ist das älteste Problem im kompetitiven Mehrspieler. |
+| `open_after_round` | An. Die Runde ist entschieden; es gibt nichts mehr zu verraten. |
+| `fall_back_when_team_gone` | An. Eine Kamera ohne Ziel wirkt, als wäre das Spiel eingefroren. |
+
+Der Index ist nullbasiert über die *spielenden* Seiten, sodass die Zuschauerseite und der Wartebereich der Nichtzugewiesenen beide als null herauskommen und die Force-Camera-Regel funktioniert, ohne dass eines der Addons vom anderen weiß. Ein Off-by-one stürzt hier nicht ab: Er kehrt um, wer wem zuschauen darf.
+
+Das eigene `force_camera` von gs-spectate wird zuerst angewandt, und dies kann es nicht lockern: Ein darübergelegtes Addon überstimmt den Betreiber nicht. `join_spectators` verschiebt den Spieler **und** lässt ihn zuschauen, denn ein Zuschauer, der auf einen schwarzen Bildschirm starrt, ist von einem Absturz nicht zu unterscheiden.
+
+## Wer in dieser Runde eine Rolle übernimmt
+
+`GSTeamRotation.pick(keys, want, mode, history, seed_value, wishes, may_repeat, rest_first)` wählt, wer eine Rolle übernimmt (die Jäger, die Aktivierer, die Fahrer), und gibt zurück, wer und warum, sodass eine Konsole „warum bin ich schon wieder Jäger“ beantworten kann. Die Funktion ist rein und statisch. `RANDOM` ist eine Ziehung mit Seed, die die Inhaber der letzten Runde übergeht, `QUEUE` gibt allen einen gleichen Anteil an den gespielten Runden, und `SWAP` reicht die Rolle an den weiter, der sie nicht hatte. Ein Wunsch kommt in jedem Modus zuerst: Wer die Rolle angefragt hat, steht vor allen anderen; wer außen vor bleiben wollte, wird nur gewählt, wenn die Runde sonst unterbesetzt wäre.
+
+`rest_first` ändert das für `RANDOM`: Die Inhaber der letzten Runde pausieren sogar vor ihrem Wunsch und kehren nur zurück, wenn die Runde sonst unterbesetzt ist. Ein Fallenparcours will das, denn ein Aktivierer, der sich jede Runde freiwillig meldet, würde sonst nie jemand anderen einen Knopf drücken lassen. Die Ziehung kommt aus `GSRandomStream` von gs-core (ein nach dem Schlüssel benannter Kind-Stream), nicht aus einem Hash des Schlüssels, sodass derselbe Seed über Engine-Versionen hinweg dieselbe Seite ergibt.
+
+<Related>
+- [gs-match](/learn/godot/addons/gs-match): die matchbezogenen Seiten, die hiermit gesteuert werden
+- [gs-spectate](/learn/godot/addons/gs-spectate): die Kameras
+- [gs-player](/learn/godot/addons/gs-player) · [gs-player-class](/learn/godot/addons/gs-player-class)
+- [gs-chat](/learn/godot/addons/gs-chat): die Zielgruppenregel eines Teamkanals
+</Related>

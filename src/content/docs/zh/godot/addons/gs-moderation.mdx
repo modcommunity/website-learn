@@ -1,0 +1,207 @@
+---
+title: gs-moderation
+description: "把封禁、踢出、聊天禁言、语音静音和警告作为一条持久记录保存，存储可插拔 —— 让静音在重连后依然有效，让运行多台服务器的社区共享一份名单。"
+navTitle: gs-moderation
+badge: updated
+order: 180
+keywords:
+  - "moderation"
+  - "ban"
+  - "kick"
+  - "mute"
+  - "gag"
+  - "warning"
+  - "punishment"
+  - "immunity"
+  - "SQL"
+  - "sqlite"
+  - "postgres"
+  - "teleport"
+source:
+  - dev02:godot/gs-moderation/README.md
+  - dev02:godot/gs-moderation/CLAUDE.md
+  - dev02:godot/gs-moderation/docs/mod-tools.md
+  - dev02:godot/gs-moderation/docs/records.md
+  - dev02:godot/gs-moderation/docs/storage.md
+---
+
+`gs-moderation` 把封禁、踢出、聊天禁言、语音静音和警告作为一条持久记录保存 ——
+可存储、会过期、有作用域、可撤销，针对某个人或某个地址。
+
+需要 `gs-core`。它发布 `gs_mute_source` 和 `gs_ban_source`，
+[`gs-voice`](/learn/godot/addons/gs-voice) 的路由器、
+[`gs-chat`](/learn/godot/addons/gs-chat) 的路由器以及
+[`gs-server`](/learn/godot/addons/gs-server) 的准入检查都会查询它们，而它们彼此之间
+没有任何导入关系。
+
+## 服务器本来就能封禁，为什么还需要它
+
+[`gs-server`](/learn/godot/addons/gs-server) 有封禁、踢出、带免疫级别的管理员标志和
+审计日志。它没有的是**能跨会话的静音**：`GSClientSession.silence()` 在会话对象上设置
+静音标志、禁言标志和到期时间，而玩家断开时会话就被销毁。于是被静音的玩家重连后又能
+说话了 —— 这是每个被静音者首先尝试的事。封禁能持续而静音不能，并不是设计，只是状态
+恰好放在哪里造成的意外。
+
+## 模型
+
+`GSPunishment` 包含类型、对象、原因、发起者、发起时间和到期时间。`BAN`、`KICK`、
+`VOICE_MUTE`、`GAG` 和 `WARN` 是类型不同的同一种记录，因为服务器对每一种问的都是
+同样四个问题。
+
+- **对象是一个不透明的持久键，绝不是 peer id。** peer id 几分钟内就会被复用，断开
+  之后毫无意义。
+- **是否过期在读取时判断，从不靠定时器清扫。** 否则停机一夜的服务器启动时会带着
+  昨天的静音。
+- **撤销保留记录。** 历史正是意义所在；它让下一次决定站得住脚。
+- **踢出和警告永远不是“生效中”。** 它们已经发生过了，不会持续发生。
+- **对象是一个人或一台机器**，由 `GSPunishmentSubject` 决定各自如何书写：
+  `uid:backbone:abc` 和 `ip:203.0.113.9`，去掉端口和所有修饰。不透明是对的 —— 但
+  “不透明”和“每个调用方想怎么拼就怎么拼”不是一回事。针对 `1.2.3.4` 的封禁和对
+  `1.2.3.4:51234` 的检查是两个永远对不上的字符串，而且什么错误都不会报。
+
+## 让它生效
+
+这里没有任何东西能拒绝连接：既没有会话列表，也没有套接字。因此管理器把自己发布为
+**`gs_ban_source`**，`gs-server` 在每次加入时询问它：
+
+```gdscript
+check_admission(uid: String, address: String) -> GSResult
+```
+
+形式与 [`gs-voice`](/learn/godot/addons/gs-voice) 早已查找的 `gs_mute_source` 名称
+相同 —— 一个注册表名称、一个方法，两个插件谁也不点名对方。**如果什么都没注册，这里
+记下的 `BAN` 只是文件里的一行，拦不住任何人**，`describe_lines()` 会在运营者查看的
+地方说明这一点。
+
+## 存储
+
+表结构只在 `GSPunishmentSchema` 中定义一次，每个后端都保存同样的十四列。
+
+| 后端 | 类 | 状态 |
+| --- | --- | --- |
+| **JSON 文件** | `GSPunishmentStoreFile` | 开箱即用。适合单台服务器。 |
+| **REST API** | `GSPunishmentStoreRest` | 开箱即用。四个端点；保留你自己的封禁系统。 |
+| **SQLite** | `GSPunishmentStoreSql` + `GSSqlDriverSqlite` | 需要 godot-sqlite GDExtension。 |
+| **PostgreSQL / MySQL** | `GSPunishmentStoreSql` + `GSSqlDriverGateway` | 需要在数据库旁部署 gs-sql 的 HTTP 网关（`GSSqlDriverGateway`）；不附带 PostgreSQL 或 MySQL 的线协议客户端。 |
+
+**要清楚 Godot 没有什么。** 引擎没有 `SQLite`、`PostgreSQLClient` 或 `MySQL` 类，
+而且不实现认证握手、二进制格式和连接池，就无法从 GDScript 说任何一种线协议。那是一个
+项目，不是一个文件，做到一半的版本不是缺功能，而是安全问题。
+
+所以 SQL 部分做了这里*能*做的一切 —— 各方言的 DDL、绑定参数、行映射、upsert、
+索引 —— 然后把执行交给一个 [gs-sql](/learn/godot/addons/gs-sql) 驱动，以鸭子类型
+持有，使本插件不依赖它。**把数据库放在 HTTP 后面本来就是大多数部署应该做的：** 持有
+Postgres 密码的游戏服务器一旦被攻破，数据库也就被攻破了。
+
+语句**始终使用参数化**。封禁原因由管理员手打，常常引用违规者的名字，所以它恰恰是
+绝不能靠拼接进入 SQL 的那种字符串。
+
+### REST 约定
+
+```
+GET    {base}/punishments                  -> {"punishments": [ {...}, ... ]}
+GET    {base}/punishments?subject=uid:123  -> the same, filtered
+PUT    {base}/punishments/{id}             <- one record   -> {"ok": true}
+DELETE {base}/punishments/{id}                             -> {"ok": true}
+```
+
+一条记录就是 `GSPunishment.to_dictionary()` 生成的 JSON，也就是文件存储写入的内容。
+所有后端用同一种格式，因此在它们之间切换只需一行。
+
+<Callout type="warning" title="读取失败绝不等于空列表">
+把 API 宕机读成“没人被封禁”，会悄无声息地让所有人回来。每条错误路径都返回失败，
+管理器保留已有的内容。
+</Callout>
+
+## 管理工具
+
+`GSModTools` 是管理员对面前玩家做的事：`teleport`、`bring`、`goto`、`send` 和
+**`return_player`**。
+
+`return_player` 让其余功能可以放心使用。没有撤销，“bring”就是管理员在回合中途会犹豫
+的操作，而犹豫的管理员就不管事了。每次移动都会先记录位置，`goto` 也是。
+
+它对你的世界一无所知：位置来自 `position_fn`，移动通过 `teleport_fn`，两者都由你
+提供。位置是 `Variant`，所以 **2D 是一等用户**，不需要绕来绕去。
+
+### 实时工具：社区管理员工具集
+
+noclip、god、buddha、freeze、slay、slap、重生、生命值、速度、重力、给予、缴械、
+改名、点燃、致盲和信标 —— 是一张**由游戏填充的处理函数表**，每项能力一个：
+
+```gdscript
+tools.handlers[GSModTools.ACTION_GOD] = func(id: StringName, args: Dictionary) -> GSResult:
+    world.player(id).health.invulnerable = args["on"]
+    return GSResult.success(args["on"])
+tools.unsupported_reasons[GSModTools.ACTION_NOCLIP] = "A 2D arena has no walls to pass through."
+```
+
+为什么用表：“god”是什么意思由游戏决定，但它*周围*的一切处处相同，而这正是插件负责的
+部分 —— 免疫检查、操作的审计记录、谁开着哪个开关以及是谁开的、重生时关闭 noclip 和
+freeze 但保留 god 和 buddha（`persist_on_respawn`）、玩家离开时清除一切，以及定时解除
+（`release_after`），解除前会确认仍是同一次授予。没有处理函数的能力会以
+`CODE_UNSUPPORTED` 和游戏给出的理由被拒绝，`describe_lines()` 列出游戏支持什么、
+拒绝什么。
+
+`GSModToolCommands.install(host, tools, server)` 把它们全部放到 gs-server 控制台上 ——
+`noclip`、`god`、`buddha`、`freeze`、`unfreeze`、`slay`、`slap`、`respawn`、
+`rename`、`burn`、`blind`、`beacon`、`hp`、`speed`、`gravity`、`give`、`strip`、
+`bring`、`goto`、`send`、`return` 和 `modtools` —— 可在聊天中以 `!noclip` 形式输入，
+支持玩家名补全。目标由服务器自身的 `resolve_target` 解析，另支持 `@me`、`@all`、
+`@others`，以及在游戏说明谁存活、属于哪一方时的 `@alive`、`@dead` 和
+`@team:<name>`。`freeze` 和 `blind` 接受秒数 —— 致盲是一个法术而不是一种状态，不给
+时长就会持续到“有人记得解除它”。权限标志是 gs-server 的标准标志 `slay`（处置某个
+人）、`cheats`（改变游戏）和 `teleport`（移动他人）；`permissions` 可覆盖任意一个。
+这一切靠鸭子类型实现，所以本插件仍不依赖 gs-server ——
+[gs-game](/learn/godot/addons/gs-game) 的服务层会替你构建并绑定。
+
+**实时工具的记录会针对具体的人写入存储。** 每个操作都经由管理器归档，证据在写入存储
+*之前*设置 —— 若之后设置，SQL 或 REST 存储永远看不到做了什么 —— 并使用管理器自己的
+peer 映射，而不是每次启动都从头开始的会话 id，因此“管理员把我冻住了”到下周仍有据
+可查。
+
+<Callout type="warning" title="你自己不是漏洞">
+对自己操作会跳过免疫检查，这使得对自己使用 `respawn`、`slap`、`send` 和 `return`
+成了免费优势。对别人用是管理；对自己用则需要 `cheats`。数值设上限也是同一原因：无限
+时长就是永不触发的定时器，足够大的 slap 还能穿透 god。
+</Callout>
+
+## 游戏接入点
+
+| 要改什么 | 在哪里 |
+| --- | --- |
+| 处罚记录存在哪里 | 继承 `GSPunishmentStore` |
+| 用哪个数据库 | 继承 `GSSqlDriver`，或用 `GSPunishmentStoreRest` |
+| 玩家在哪里以及如何移动 | `GSModTools.position_fn` / `teleport_fn` |
+| noclip、god、slay 等在你的游戏里是什么意思 | `GSModTools.handlers`，每项能力一个 Callable；被拒绝的用 `unsupported_reasons` |
+| 命令叫什么、各需要哪个标志 | `GSModToolCommands.names` / `prefix` / `permissions` / `skip` |
+| 谁算存活、谁在哪个队伍 | `GSModToolCommands.alive_fn` / `team_fn` |
+| peer 如何映射到人 | `GSModerationManager.key_for_peer` |
+| 一条处罚覆盖哪些服务器 | `GSModerationManager.server_scope` |
+| gs-server 是否执行这些封禁 | `GSModerationManager.register_ban_source` |
+| 允许的最长处罚 | `GSModerationManager.max_duration_sec` |
+| 同级之间能否互相操作 | `GSModerationManager.equal_immunity_may_act` |
+
+信号：管理器上的 `punished`、`revoked`、`expired`；`GSModTools` 上的 `acted`、`refused`、`toggled`。
+
+<Callout type="warning" title="零免疫意味着“没有需要尊重的免疫”，而不是“最高级别”">
+如果撤销路径无条件要求严格更高的免疫级别，那么 0 就无法对 0 操作 —— 也就是在完全没有
+配置免疫的服务器上，每一次普通的 `unmute` 都会失败。
+</Callout>
+
+<Callout type="info" title="没有作用域的服务器仍须看到自己的处罚">
+未配置的情况是单服务器社区唯一会遇到的情况，而它恰恰曾经悄无声息地什么都不执行。
+</Callout>
+
+## 有意不做的事
+
+处罚的控制台命令（`mute`、`gag` 和 `ban` 属于 `gs-server` 的控制台，那里已有权限检查
+和审计记录；只有实时工具自带命令）、`GSBanManager` 之外的第二份封禁名单、按地址的连接
+数限制（那是准入的事）、踢任何人（这里没有套接字），以及申诉流程 —— `evidence` 里放
+工单号，流程本身是一个网站。
+
+<Related>
+- [`gs-server`](/learn/godot/addons/gs-server)
+- [`gs-voice`](/learn/godot/addons/gs-voice)
+- [网站上的社区管理](/learn/community/moderation)
+</Related>

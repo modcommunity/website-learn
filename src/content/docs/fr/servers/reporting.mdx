@@ -1,0 +1,225 @@
+---
+title: Déclarer vos propres statistiques
+description: Pourquoi vous ne pouvez pas saisir vous-même votre nombre de joueurs, les deux façons d'être de confiance pour le faire et les points de terminaison qu'utilise un plugin de serveur.
+navTitle: Déclarer des statistiques
+order: 30
+source:
+  - prisma/models/spy-info-override.prisma
+  - docs/api/integration-api.md
+---
+
+Le nombre de joueurs, l'indicateur en ligne, la carte actuelle, le mode de jeu, la version et
+les indicateurs de plateforme sont des choses que nous **mesurons**, pas des choses qu'un propriétaire peut affirmer.
+
+L'API de contenu publique refuse de les écrire pour **tout le monde**, y compris le
+propriétaire et l'équipe. Un serveur capable de saisir son propre `curUsers` se retrouverait en
+tête de toutes les listes « les plus populaires » pour rien.
+
+## Les deux façons d'être de confiance pour un champ
+
+### 1. Une surcharge de requête
+
+Le formulaire de modification du serveur a une section **Query overrides**. En activer une fait deux
+choses à la fois, car c'est une seule décision :
+
+1. le scanner **cesse d'écrire** ce champ, et
+2. l'API de contenu **commence à l'accepter**.
+
+Vous avez pris la responsabilité de la valeur. Si le scanner et l'API n'étaient pas d'accord sur le
+propriétaire d'une colonne, le champ clignoterait entre deux sources à chaque scan, d'où
+un interrupteur unique.
+
+| Surcharge | Couvre |
+| --- | --- |
+| `LIVE_STATS` | `online`, `curUsers`, `maxUsers`, `bots` |
+| `MAP` | La carte actuelle |
+| `GAME_MODE` | Le mode de jeu déclaré |
+| `VERSION` | La version déclarée |
+| `PLATFORM` | `password`, `secure`, `os`, `dedicated` |
+| `PLAYERS` | La liste des joueurs en jeu |
+| `NAME`, `APP`, `QUERY_PORT`, `CATEGORY`, `TAGS`, `LOCATION` | Les champs éditoriaux que le scanner remplit aussi |
+
+### 2. Une intégration
+
+Un plugin **sur la machine**, qui déclare de première main, révocable et avec piste
+d'audit. Créez-en une sous **Tableau de bord → Intégrations**, limitée au serveur, avec
+`SERVER_STATS` et/ou `SERVER_USERS`.
+
+C'est la meilleure option si vous avez un plugin, car il déclare en continu
+et honnêtement au lieu de vous rendre responsable d'un champ qu'il vous faut ensuite
+tenir à jour à la main.
+
+#### Obtenir l'identifiant sans le coller (inscription)
+
+Un serveur que le site liste déjà et que quelqu'un a [revendiqué](/learn/servers/listing)
+peut récupérer lui-même son identifiant d'intégration, sans que personne copie un jeton sur la machine :
+
+1. `POST /api/integration/v1/server/enroll` (sans identifiant ; n'importe qui peut en ouvrir
+   une) avec `{ "host", "ports": [1 to 4 ports] }` ; `host` est facultatif et limité à 253 caractères. La réponse contient un
+   `challenge` public, un `enrollment` secret, `rule` (`tmc_enroll`), `server_id`,
+   `query_address` et `expires_at` (valable dix minutes).
+2. Le serveur publie le défi sous la règle A2S `tmc_enroll`.
+3. `POST /api/integration/v1/server/enroll/complete` avec `{ "enrollment" }`.
+   Le site interroge l'adresse **qu'il a déjà enregistrée** pour ce serveur, jamais
+   une adresse désignée par la requête, et ne répond avec `token`, `scopes` et `server_id`
+   que si le défi s'y trouve. Un `202` signifie qu'il n'a pas encore vu la règle :
+   redemandez sous peu.
+
+Répondre à l'adresse enregistrée prouve que vous contrôlez le serveur, et détenir le
+secret prouve que vous êtes le processus qui a demandé ; aucun des deux seul ne suffit. Un serveur
+que personne n'a revendiqué ne peut pas s'inscrire. L'identifiant détient les scopes qu'appelle un serveur de jeu
+GameSpice, et pas davantage : `SERVER_STATS`, `SERVER_USERS`, `USER_LOOKUP`, `AVATAR_READ`, `PARTY_READ`, `PARTY_STATE`, `PARTY_SESSION`, `PARTY_STATS`, `STATS_READ`, `STATS_WRITE`, `LEADERBOARD_WRITE`, `RATING_READ`, `RATING_WRITE`, `ACHIEVEMENTS_WRITE`, `PROFILE_READ`, `PROFILE_WRITE`, `SAVES_READ`, `SAVES_WRITE`, `STORE_READ`, `CHAT_READ`, `CHAT_WRITE`, `POINTS_WRITE`, `MODERATION_READ`, `MODERATION_WRITE` et `MAP_DATA_READ`. Terminer à nouveau **renouvelle** : l'identifiant créé par l'inscription précédente de ce serveur est révoqué, et celui que vous avez créé à la main reste intact.
+
+Aucune des deux routes ne prend d'identifiant ; chacune est donc limitée par adresse source, et le décompte est persistant : `enroll` 10 par minute et `enroll/complete` 30. Au-delà, c'est un `429` avec `code: "rate_limited"` et un en-tête `Retry-After`. Un corps de plus de 4 Ko donne un `413`, et un corps qui n'est pas du JSON ou n'a pas la bonne forme un `400`. Chaque échec porte un `code` lisible par machine :
+
+| Statut | `code` | Signification |
+| --- | --- | --- |
+| `400` | `no_port` | La requête n'indiquait aucun port |
+| `403` | `foreign_listing` | La requête ne venait pas de l'adresse interrogée par la fiche |
+| `404` | `unknown_server` | Le site n'a aucun serveur à cette adresse ; ajoutez-le et laissez-le être scanné d'abord |
+| `409` | `unclaimed` | Personne n'a revendiqué le serveur (aussi renvoyé par `complete` si la revendication a été abandonnée entre-temps) |
+| `409` | `no_address` | Le site n'a aucune adresse à interroger pour ce serveur |
+| `404` | `unknown_enrollment` | `complete` a reçu un `enrollment` qui n'existe pas |
+| `409` | `already_completed` | Cette inscription a déjà produit son identifiant ; commencez-en une nouvelle |
+| `410` | `expired` | Les dix minutes sont écoulées |
+| `202` | `challenge_not_seen` ou `no_answer` | Pas une erreur : le site n'a pas encore vu la règle, `pending` vaut `true` ; redemandez sous peu |
+
+Les deux routes sont des **actes délibérés enregistrés au titre du serveur**, ce qui fait de
+« ce serveur a déclaré de faux chiffres » une question à laquelle on peut répondre.
+
+## Les deux points de terminaison
+
+Ils se trouvent **en dehors** de `/api/integration/v1` (à
+`/api/content/server/integration/*`) car c'est ainsi qu'un serveur déclare des choses sur
+**lui-même** et non sur une party qui s'y déroule. L'authentification, les scopes,
+la protection contre le rejeu et la limitation de débit sont identiques au reste de l'[API
+d'intégration](/learn/api/integration).
+
+Les deux acceptent `POST` et `PUT`, avec le même sens : l'opération est
+idempotente, et le verbe que le client HTTP d'un serveur de jeu sait envoyer ne
+devrait pas décider s'il peut déclarer.
+
+L'identifiant est lié à **un** serveur, donc **aucune charge utile ne nomme de serveur**. Un
+jeton divulgué ne peut pas être pointé sur la fiche d'autrui. Un identifiant lié à autre chose donne un `400`, et un identifiant dont le serveur a été supprimé un `404`. Toute autre méthode donne un `405` avec un en-tête `Allow: POST, PUT`. Les échecs d'authentification sont les habituels `401` et `403` vagues de l'API d'intégration ; un corps fait au plus 512 Ko et tout champ inconnu est ignoré plutôt que refusé.
+
+### Statistiques
+
+<Endpoint method="POST" path="/api/content/server/integration/stats" auth="Integration" scope="SERVER_STATS">
+Un **patch** : les champs absents restent inchangés, ce qui permet à un plugin d'envoyer les deux nombres
+qui changent à chaque tick sans renvoyer les autres.
+</Endpoint>
+
+```json
+{
+  "online": true,
+  "curUsers": 18,
+  "maxUsers": 32,
+  "bots": 2,
+  "map": "de_dust2",
+  "gameMode": "competitive",
+  "version": "1.39.5.4",
+  "password": false,
+  "secure": true,
+  "dedicated": true,
+  "os": "LINUX",
+  "vars": { "sv_gravity": "800" },
+  "ts": 1767225600,
+  "nonce": "b6f1c2"
+}
+```
+
+- `map` est résolue en (ou créée comme) une ligne de carte de l'application de ce serveur, comme le
+  fait un scan, de sorte qu'une carte autodéclarée apparaît dans le navigateur de cartes comme les autres.
+- `vars` remplace l'ensemble des règles. `{}` le vide ; l'omettre le laisse
+  intact.
+- `online: true` actualise aussi `lastOnline`, de sorte qu'un serveur dont la seule source est
+  son propre plugin n'est pas considéré comme mort par les filtres « en ligne récemment ».
+- `lastScanned` n'est **volontairement pas** modifié. C'est le curseur de la file de scan :
+  l'écrire d'ici repousserait le prochain scan, et un déclarant devenu muet ensuite
+  laisserait un serveur que plus rien ne vérifie.
+
+Une charge utile qui ne définit aucun champ déclarable est un `400`, pas un no-op silencieux.
+
+Bornes : `curUsers`, `maxUsers` et `bots` sont des entiers de 0 à 10 000 (un chiffre au-delà est manifestement faux et refusé avec un `400` plutôt que plafonné) ; `map` compte 1 à 128 caractères ; `gameMode` et `version` au plus 64 ; `os` vaut `WINDOWS`, `LINUX` ou `MAC` ; `vars` contient au plus 1 000 règles, chaque clé au plus 128 caractères et chaque valeur au plus 1 024.
+
+```json
+{ "ok": true, "applied": ["curUsers", "maxUsers"] }
+```
+
+### La liste des joueurs
+
+<Endpoint method="POST" path="/api/content/server/integration/users" auth="Integration" scope="SERVER_USERS">
+La **liste actuelle complète**, absolue et non incrémentale.
+</Endpoint>
+
+```json
+{
+  "users": [
+    { "name": "Player One", "steamId": "76561198000000000", "score": 24, "seconds": 930 },
+    { "name": "Player Two", "score": 11, "seconds": 300 }
+  ],
+  "setCount": true,
+  "ts": 1767225600,
+  "nonce": "9ad3e1"
+}
+```
+
+<Callout type="warning" title="Une liste vide signifie que le serveur est vide">
+Quiconque manque dans la liste est déconnecté. Si vous ne connaissez pas actuellement votre
+liste, **n'appelez pas ce point de terminaison** : « je ne sais pas » et « il n'y a personne » sont
+deux réponses différentes, et les confondre déconnecte tout un serveur puis le
+reconnecte.
+</Callout>
+
+Contrairement au scan, il n'y a **pas de délai de grâce**. Un scan tolère un joueur
+manquant parce que le protocole de requête les perd sur un serveur chargé ; un plugin
+qui énumère la vraie liste n'a pas ce mode de défaillance.
+
+Une liste contient au plus **512** joueurs par déclaration. Chacun doit avoir un `name` (1 à 128 caractères) et peut porter `steamId` (au plus 32), `score` (dans un million d'un côté ou de l'autre) et `seconds` (secondes entières, jusqu'à un an). La réponse est `{ "ok": true, "users": 2, "applied": true }`, où `users` est le nombre de joueurs enregistrés, et une déclaration bridée ou plafonnée la modifie comme l'indique le tableau ci-dessous.
+
+`setCount` définit aussi `curUsers` d'après la longueur de la liste. Il est **désactivé par défaut**,
+car un protocole qui tronque sa liste de joueurs sous-estimerait sinon le compte à
+chaque tick.
+
+`SERVER_USERS` est volontairement un scope distinct de `SERVER_STATS` : une liste de joueurs
+est une donnée personnelle concernant des tiers, et un plugin qui déclare un *nombre* de joueurs
+ne devrait pas pouvoir les nommer par effet de bord.
+
+## Budgets de lignes
+
+Ils bornent ce que chaque déclaration laisse derrière elle, et **chacun se dégrade
+au lieu de refuser** : un vrai serveur à longue durée de vie finit par en franchir
+certains, et en faire une erreur casserait un déploiement qui fonctionne au moment
+précis où personne ne regarde.
+
+| Limite | Par défaut | Au plafond |
+| --- | --- | --- |
+| Joueurs suivis par serveur | 100 000 pour un serveur revendiqué (réglé par rôle du propriétaire), 50 000 pour un serveur non revendiqué | Les joueurs déjà enregistrés continuent d'être mis à jour ; les **nouveaux** noms ne sont pas enregistrés. La réponse porte `dropped` |
+| Cartes par jeu | 2 000 | Une déclaration nommant une carte inconnue laisse le serveur sur la carte où il était ; elle n'est **pas** effacée. La réponse porte `mapSkipped: true` |
+| Intervalle entre déclarations de liste | 5s | Acceptée (`200`) et appliquée à rien : `applied: false`, `throttled: true`, `retryAfter`, `users: 0` |
+
+<Callout type="info" title="L'intervalle de liste n'est pas une limitation de débit">
+Chaque déclaration de liste ouvre et ferme des lignes de session, si bien qu'un déclarant qui alterne sa
+liste de joueurs toutes les 100 ms écrit des dizaines de milliers de lignes par minute en n'utilisant qu'une
+fraction de son budget de requêtes. Le budget compte les requêtes ; ceci borne
+ce qu'une requête coûte.
+
+**Envoyez votre liste toutes les quelques secondes, pas à chaque tick.**
+</Callout>
+
+Les **vars** du serveur n'ont pas besoin de plafond : elles sont rapprochées de l'ensemble déclaré à chaque
+écriture, leur nombre est donc borné par la limite de la charge utile et ne peut pas croître.
+
+<Callout type="danger" title="Déclarez honnêtement">
+Ces chiffres alimentent des classements publics. Si nous constatons qu'une intégration a
+déclaré des statistiques fausses ou gonflées, nous révoquerons l'identifiant et pénaliserons
+l'élément : pour un serveur de jeu, être signalé, retiré de la liste des serveurs et
+exclu des statistiques pour une durée que nous fixons, pouvant aller jusqu'à définitive.
+Voir les conditions d'utilisation.
+</Callout>
+
+<Related>
+- [API d'intégration](/learn/api/integration)
+- [Comment fonctionne le scan](/learn/servers/scanning)
+- [Sanctions](/learn/community/penalties)
+</Related>

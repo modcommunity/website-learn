@@ -1,0 +1,112 @@
+---
+title: "关联"
+description: "将标签、媒体、版本、链接、来源和合集条目作为子资源管理，以及服务器写入前究竟检查什么。"
+order: 30
+source:
+  - docs/api/public-content-api.md
+---
+
+关联可以直接内联写在条目请求体中，**也可以**在各自的子资源上管理。通常应使用子资源，因为内联数组始终表示*完整*集合——内联方式无法表达“添加一个”。
+
+## 接口
+
+```
+GET    /api/content/{type}/{id}/{relation}    read the current set
+PUT    /api/content/{type}/{id}/{relation}    replace the set with the body
+POST   /api/content/{type}/{id}/{relation}    add or merge a batch, keep the rest
+DELETE /api/content/{type}/{id}/{relation}    remove listed members (or all)
+```
+
+请求体为 JSON 数组或 `{ "data": [ … ] }`。每个请求最多 **200 个成员**。响应始终是关联的最新状态，因此无需重新读取。
+
+## 支持情况
+
+| 关联 | asset | mod | server | community | article | collection | group |
+| --- | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
+| `tags` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `media` | ✓ | ✓ | ✓ | ✓ | ✓ | | |
+| `releases` | ✓ | ✓ | ✓ | | | | |
+| `links` | | ✓ | ✓ | ✓ | | | |
+| `sources` | ✓ | ✓ | | | | | |
+| `items` | | | | | | ✓ | |
+
+请求某类型不具备的关联会返回 `404`，**并列出它具备的关联**。
+
+## 成员格式
+
+| 关联 | 成员 |
+| --- | --- |
+| `tags` | 纯字符串。名称不区分大小写且唯一，并会被规范化；无效名称会被丢弃 |
+| `media` | `{ id?, type?: "IMAGE" \| "VIDEO", fileId?, externalUrl?, title?, description? }` |
+| `releases` | `{ id?, version, title?, description?, content?, hidden?, files?: string[] }`——`files` 是文件 id（最多 200 个） |
+| `links` | `{ id?, type?, url }` |
+| `sources` | `{ id?, sourceId, path, externalId?, externalFileId?, externalAdditional? }` |
+| `items` | `{ id?, title?, description?, externalUrl?, bannerId?, assetId?, articleId?, modId?, serverId? }` |
+
+对于 `sources`，`path` 是条目在该来源网站上的路径——绝对 URL 会在服务器端缩减为路径。外部值用于填充来源的安装模板（`[id]`、`[file_id]`、`[additional]`），仅当来源定义了模板时才有意义。
+
+## `id` 用于区分更新和创建
+
+**带** `id` 的成员更新现有行；**不带**的成员创建新行。
+
+| 方法 | 行为 |
+| --- | --- |
+| `PUT` | 未列出的任何现有行都会被**删除** |
+| `POST` | 成员按标识合并——`id`、来源用 `sourceId`、标签用折叠后的名称——其余保持不变 |
+| `DELETE` | 请求体指定要移除的成员。**不带请求体则清空该关联** |
+
+```
+DELETE /api/content/asset/10/media    { "ids": [11, 12] }
+DELETE /api/content/asset/10/tags     ["tooling"]
+DELETE /api/content/asset/10/tags     (no body → clears the relation)
+```
+
+## 示例
+
+```bash
+# Add two screenshots without disturbing the existing gallery.
+curl -X POST https://api.moddingcommunity.com/api/content/mod/5/media \
+  -H "Authorization: Bearer $TMC_TOKEN" -H "Content-Type: application/json" \
+  -d '[{ "externalUrl": "https://example.com/a.png", "title": "A" },
+       { "externalUrl": "https://example.com/b.png", "title": "B" }]'
+
+# Declare the gallery to be exactly these two, deleting anything else.
+curl -X PUT https://api.moddingcommunity.com/api/content/mod/5/media \
+  -H "Authorization: Bearer $TMC_TOKEN" -H "Content-Type: application/json" \
+  -d '[{ "id": 8, "title": "Renamed" }, { "externalUrl": "https://example.com/c.png" }]'
+
+# Cut a release with two uploaded files attached.
+curl -X PUT https://api.moddingcommunity.com/api/content/mod/5/releases \
+  -H "Authorization: Bearer $TMC_TOKEN" -H "Content-Type: application/json" \
+  -d '[{ "version": "1.2.0", "title": "Bug fixes", "files": ["<file-id>", "<file-id>"] }]'
+```
+
+## 服务器检查什么
+
+关联数据在写入任何内容之前都会经过检查：
+
+<Params>
+  <Param name="成员的 id 必须已属于此条目">
+    你无法通过猜测整数来认领——或借替换步骤悄悄删除——其他条目的行。
+  </Param>
+  <Param name="创建时携带 id 会被直接拒绝">
+    此时还没有父条目，因此它只可能指向他人的行。
+  </Param>
+  <Param name="每个文件 id 都必须是你拥有的文件">
+    适用于 `fileId`、`files[]` 和每个图片 id。
+  </Param>
+  <Param name="合集中的条目必须存在且对你可见">
+    你无法用他人的草稿组建合集来探查它们的内容。
+  </Param>
+  <Param name="来源必须支持此条目的类型">
+    `sources[].sourceId` 必须是声明收录 mod（或相应地 asset）的可见来源。仅限 mod 的网站会拒绝 asset。
+  </Param>
+</Params>
+
+独立的 `/api/content/media` 和 `/api/content/release` 接口从另一个方向应用同一规则：拥有该行还不够——你还必须对其指向的内容条目拥有写权限。
+
+<Related>
+- [条目](/learn/api/content/items)
+- [文件](/learn/api/content/files)
+- [关联概念](/learn/content/relations)
+</Related>

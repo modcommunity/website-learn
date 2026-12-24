@@ -1,0 +1,86 @@
+---
+title: "gs-console"
+description: "玩家控制台：一个物理按键、一行输入、历史、补全和有上限的滚动缓冲，使用命令源而非命令系统，因此服务器的控制台可通过鸭子类型成为一个源。"
+navTitle: "gs-console"
+order: 440
+badge: new
+keywords:
+  - "console"
+  - "developer console"
+  - "commands"
+  - "rcon"
+  - "scrollback"
+  - "completion"
+  - "keybind"
+source:
+  - dev02:godot/gs-console/README.md
+---
+
+`gs-console` 是玩家按键打开的控制台：行编辑、历史、补全、滚动缓冲和绘制。它**不是**命令系统。[gs-server](/learn/godot/addons/gs-server) 已经有一个（命令、cvar、权限、别名、配置执行、参数补全），再做一个就是同一东西的两份副本，而指名 gs-server 的系统会使它成为硬依赖。
+
+需要 `gs-core`。不需要通过鸭子类型桥接的 gs-server，也不需要 gs-ui。
+
+## 由源执行输入行
+
+按顺序询问各源，第一个认领该名称的源处理它，因此本地 `quit` 退出的是客户端而不是专用服务器。
+
+| | |
+| --- | --- |
+| `GSConsoleLocal` | 属于玩家本机的东西：音量、按键绑定、截图、`quit`。进程中没有服务器也能用。 |
+| `GSConsoleBridge` | 包装任何带 `execute` 的对象（有 `complete` 则使用），使服务器控制台成为源，而本插件无需引用其中的任何类型。 |
+| `GSConsoleRemote` | 一个把输入行发到线路上的 `send_fn`，用于 RCON 或聊天命令。 |
+
+`GSConsoleKit` 在 `GSConsoleLocal` 上放置一组现成命令，自 API 级别 3 起包括 `sm`，即玩家自己的屏蔽列表：`sm` 列出在场者，`sm <number|name|#userid>` 只在本客户端屏蔽或解除该玩家的聊天和语音。它与聊天框的 `!sm` 是同一列表；当构建中没有 [gs-chat](/learn/godot/addons/gs-chat) 时，`GSConsoleKit.add_self_mute(local)` 返回 false 且不添加任何内容。
+
+## 用法
+
+```gdscript
+var console := GSConsoleController.new()
+add_child(console)
+console.setup()
+
+var local := GSConsoleLocal.new()
+local.add_command(&"quit", "Quit", func(_a): get_tree().quit())
+local.bind_setting(&"sensitivity", settings)      # duck-typed; one copy of the value
+console.add_source(local)
+console.add_source(GSConsoleBridge.wrap(server.console))   # when there is a server
+
+var panel := GSConsolePanel.new()
+panel.controller = console
+canvas_layer.add_child(panel)
+```
+
+还有每个带控制台的游戏都会忘记的一行：
+
+```gdscript
+if panel.has_keyboard_focus():
+    return      # otherwise typing `noclip` walks the player forward
+```
+
+## 三个不显而易见的细节
+
+<Params>
+  <Param name="按键按位置绑定，而不是按字符">
+    控制台键是 Escape 下面那个键，英式键盘上产生 `` ` ``，德式产生 `^`，法式产生 `²`。绑定字符意味着在欧洲大部分地区根本打不开控制台，玩家唯一的线索是什么也没发生。`open_physical_key` 是物理键码；`open_action` 优先，以便可以重新绑定。
+  </Param>
+  <Param name="回滚记录是环形缓冲区">
+    无上限的控制台缓冲是一种名字听着合理的内存泄漏：每个 tick 记一行日志的专用服务器一个下午就能把它填满，而控制台正是你想打开来查进程为何增长的东西。
+  </Param>
+  <Param name="在控制台输入的密码等于已经公开">
+    它会进入滚动缓冲、进入历史（下一次按上方向键就重新显示），也会出现在某人为询问服务器为何无法启动而发布的截图里。`GSConsoleLine.redact` 保留命令名，把其余部分替换为**固定**数量的星号，因为密码长度也是信息。它检查每条 `;` 语句的首词或转发前缀后的词，因此 `say hi; rcon_password x` 和 `rcon rcon_password x` 也会被捕获（仅提及密码的聊天不处理），历史保留去除密钥后的行。
+  </Param>
+</Params>
+
+## 控制器什么也不画
+
+`GSConsoleController` 是一个不含任何 `Control` 的 `Node`；`GSConsolePanel` 是绘制其内容的 `Control`。这使得无头测试套件成为可能。
+
+<Callout type="warning" title="面板刻意不使用 gs-ui">
+控制台必须在界面失灵时仍然可用。它一半的用途是查明屏幕栈为何卡住或鼠标模式为何错误，而建立在被调试对象之上的控制台，恰在需要时就坏了。
+</Callout>
+
+<Related>
+- [gs-server](/learn/godot/addons/gs-server) — 它桥接的命令系统
+- [gs-settings](/learn/godot/addons/gs-settings) — `bind_setting` 绑定的对象
+- [gs-ui](/learn/godot/addons/gs-ui) — 本插件刻意不使用
+</Related>

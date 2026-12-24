@@ -1,0 +1,93 @@
+---
+title: "gs-procedural-generation"
+description: "Gegenereerde levels als een geordende reeks deterministische stappen over een document: kamers, grotten, gangen met opzettelijke lussen, markeringen en een validator die een map weigert die niemand kan uitspelen."
+navTitle: "gs-procedural-generation"
+order: 470
+badge: new
+keywords:
+  - "procedural"
+  - "generation"
+  - "levels"
+  - "rooms"
+  - "caves"
+  - "corridors"
+  - "seed"
+  - "validator"
+  - "flood fill"
+source:
+  - dev02:godot/gs-procedural-generation/README.md
+---
+
+`gs-procedural-generation` genereert een level als een **document** (een raster, een lijst kamers, een lijst verbindingen en een lijst markeringen) en laat het bouwen aan de game over.
+
+Vereist `gs-core`.
+
+## Waarom een document in plaats van een scene tree
+
+Een generator die onderweg nodes instantieert, kan niet tussen twee machines worden vergeleken, niet door een suite worden getoetst, niet door een 2D- en een 3D-game worden gedeeld en niet halverwege worden gepauzeerd. Werken op `GSProcGenDoc` levert in plaats daarvan vier dingen op, in volgorde van belang:
+
+- **Twee peers zijn het eens door een hash te vergelijken.** Een seed en een `fingerprint()`, geen map.
+- **"Is het uit te spelen?" is een vraag die je kunt stellen.** Het is een flood fill over een raster.
+- **Eén generator, twee dimensies.** Een game in bovenaanzicht leest het raster als tegels; een first-person-game extrudeert het.
+- **Het kan over meerdere frames worden gegenereerd** zonder dat iemand een halfgebouwde wereld binnenloopt.
+
+## Gebruik
+
+```gdscript
+var p := GSProcGenPipeline.new()
+p.width = 64
+p.height = 64
+p.add(rooms).add(corridors).add(spawns).add(validate)
+p.seed_source = rng                       # optional; takes the session's seed
+
+var res := p.generate(seed)
+if res.ok:
+    build(res.value as GSProcGenDoc)
+```
+
+Of verdeeld over frames, stap voor stap op de hoofdthread, want een webtemplate zonder threads is de meerderheid. De verdeelde en de blokkerende run leveren precies dezelfde map op, en dat maakt het verdelen tot een implementatiedetail.
+
+<Details title="Voorbeeld: de verdeelde runner">
+
+```gdscript
+runner.pipeline = p
+runner.finished.connect(_build)
+runner.begin(seed)
+```
+
+</Details>
+
+## De validator
+
+Genereren is makkelijk. Het probleem is genereren dat geen onspeelbare ronde kan opleveren. Een grot uit een cellulaire automaat heeft *door de constructie* afgesloten holtes; een kamerplaatser kan een start dichtmetselen die hij eerder heeft uitgehakt; een verspreid doel belandt bij ongeveer één op de dertig seeds in een kamer zonder deur. Elk daarvan is onzichtbaar voor elke andere controle: de map is goed gevormd, de aantallen kloppen, de kamers hebben de juiste grootte, en een speler loopt naar binnen en kan niet afmaken.
+
+```gdscript
+var check := GSProcGenValidate.new()
+check.from_kind = &"spawn"
+check.min_connected_fraction = 0.6     # connected AND not mostly wasted
+check.fill_unreachable = true          # usually better than failing
+```
+
+<Callout type="info" title="Een mislukking probeert opnieuw met een gemengde seed, niet de volgende">
+`seed + 1` is de wereld van iemand anders, dus een mislukking bij seed 41 zou een speler stilletjes de map geven die seed 42 had moeten opleveren.
+</Callout>
+
+## Elke stap trekt uit zijn eigen stroom
+
+Met één gedeelde generator verschuift het invoegen van een stap elk later willekeurig getal, zodat een extra ronde "wat puin strooien" de kamerindeling verandert. `GSProcGenRandom` leidt een kindstroom af door een naam te hashen, en twee kinderen verstoren elkaar nooit.
+
+`GSProcGenRandom` bestaat uit de namen van deze add-on (`stream(name)`, `at(index)`) bovenop de `GSRandomStream` van [gs-core](/learn/godot/addons/gs-core#reproduceerbare-willekeur), die elk getal trekt; `core()` bereikt de onderliggende stroom. Vroeger had het een eigen kopie van de mixer. Een vergelijking van beide over meerdere seeds liet zien dat ze identiek waren, dus geen enkele map veranderde toen het een wrapper werd, en het mag niet opnieuw een eigen mixer krijgen. Wat een aanroeper levert is de **seed**, via een duck-typed `seed_source` met één methode `seed_for(name)`.
+
+## Een opspannende boom is een slecht level
+
+`GSProcGenConnect` bouwt een minimale opspannende boom (de goedkoopste gangen die één geheel garanderen) en voegt er dan `extra_loops` aan toe. Een boom heeft precies één route tussen twee willekeurige kamers, dus elk gevecht is een gang, elke terugtocht is de weg die je kwam, en de map voelt als een volgorde in plaats van als een plek.
+
+<Callout type="info" title="`to_ascii()` is meer waard dan het lijkt">
+Elke generatorfout die dit soort code heeft, is zichtbaar in tien regels tekst en onzichtbaar in elke assertie die er geen afdrukt. Druk de map af wanneer een controle faalt.
+</Callout>
+
+<Related>
+- [gs-core](/learn/godot/addons/gs-core#reproduceerbare-willekeur) — de geseede stromen van de collectie, en een van de dingen die `seed_source` kan zijn
+- [gs-map](/learn/godot/addons/gs-map) — maps als content, de handgemaakte helft
+- [gs-npc](/learn/godot/addons/gs-npc) — navigatie over een door code gebouwde map
+</Related>

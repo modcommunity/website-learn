@@ -1,0 +1,210 @@
+---
+title: gs-game
+description: "コレクション内のすべてのゲームが繰り返していたサーバー側の配線 — ネットコード、ID、サービス、ロスター、権威あるティック1つ、逆順の後片付け — を一度だけ切り出したもの。"
+navTitle: gs-game
+order: 156
+badge: new
+keywords:
+  - "game module"
+  - "server"
+  - "bridge"
+  - "netcode"
+  - "roster"
+  - "tick"
+  - "teardown"
+source:
+  - dev02:godot/gs-game/README.md
+  - dev02:godot/gs-game/CLAUDE.md
+  - dev02:godot/gs-game/docs/services.md
+---
+
+このファミリーのゲームは、サーバーが読み込む `GSModule` です。このアドオンができる前は、
+どのゲームにも同じ200行が含まれていました。
+
+`gs-core`、[`gs-server`](/learn/godot/addons/gs-server)、
+[`gs-net`](/learn/godot/addons/gs-net) の3つすべてが必要で、3つとも自由に名前で参照します。
+
+## 一度だけ書かれた手順
+
+ゲームオブジェクトを見つけ、同じ4つの分かりにくい設定で `GSNetManager` を組み立て、
+ブリッジを構築して取り付け、サーバーノードの下でリンクを開き、メッセージスキーマを封印し、
+ID レイヤーを組み立てて待機し、プラットフォームモジュールをパスで読み込み、サービスレイヤーを
+組み立ててリンクを渡し、実際に誰がプレイしているかを追跡し、権威あるティックを1つ駆動し、
+すべてを逆の順序で取り壊します。
+
+5つのゲームで本当に違っていたのは、クラス名と一握りの数値だけでした。`GSGameModule` が
+その手順です。ゲームに残る記述は、本当にそのゲーム固有のものだけです。
+
+```gdscript
+extends GSGameModule
+
+const MyBridge := preload("net/my_bridge.gd")
+
+func _module_name() -> String: return "mygame"
+func _game_service() -> StringName: return MyGame.SERVICE
+
+func _net_config() -> GSNetConfig:
+    var config := GSNetConfig.new()
+    config.tick_rate = game.tick_rate
+    config.snapshot_rate = 32
+    return config
+
+func _make_bridge() -> Node: return MyBridge.new()
+func _make_identity() -> Node: return MyIdentity.new()
+func _make_services() -> Node: return MyServices.new()
+
+func _game_load() -> GSResult:
+    add_command("mygame_status", _cmd_status, "Show the match state")
+    return GSResult.success(null)
+```
+
+## 中身
+
+| | |
+| --- | --- |
+| `GSGameModule` | 手順、ティック、後片付け。これを継承します。 |
+| `GSGameNetcode` | `GSNetManager` を組み立て、ゲームのブリッジを取り付けます。単体でも使えます。 |
+| `GSGameRoster` | 接続している人ではなくゲームに参加している人、そしてそれが変わったときに知らせる必要があるすべて — 退出するプレイヤーをフォロワーに忘れさせることも含みます。 |
+| `GSGameServices` | チャット、リレー、モデレーション、ボイスを、正しく動く唯一の順序で構築します。ゲームのチャンネル、ルール、ボイスの届く範囲はサブクラスで指定します。 |
+
+`_make_identity()` が返す ID レイヤーは、このアドオンのものでは **ありません**。[gs-platform](/learn/godot/addons/gs-platform) の `GSPlatformIdentity` です。それが組み立てる型はすべて gs-platform の依存であり、このアドオンの依存は1つもないからです。ゲームはアバタースキーマを設定したものを返し、それが有効だとモジュールは隣に gs-platform 自身のモジュールを読み込みます。
+
+**利用しているもの:** すべてのミニゲーム（最初は mg-buses-from-hell）、hide-n-seek、murder-mystery、zombie-zone、game-template のスターターゲームは、`GSGameModule` と `GSGameServices` の両方を継承しています。game-playlot は今のところ `GSGameServices` のみを継承しています。hungario は `GSGameModule` のみを継承しています。fatal-contact と airdrift はまだ移行しておらず、両方の独自コピーを持っています。
+
+## サービスレイヤー
+
+5つのゲームには、それぞれ500～700行のサービスレイヤーがあり、違いはチャンネル、ルール、
+ボイスの届く範囲でした。リレーはコメントまで含めて5つとも同一で、参加チェック、ピアへの
+ファンアウト、処罰の対象も同じでした — そして **順序** も同じで、ここには背後にバグがあります。
+`GSGameServices` はチャット、リレー、モデレーション、ボイスを組み立て、サブクラスは自分固有の
+部分にだけ答えます。
+
+<Callout type="warning" title="モデレーションはチャットより先に構築する。さもないとミュートは一切適用されない">
+[gs-moderation](/learn/godot/addons/gs-moderation) は `gs_mute_source` を公開し、
+チャットルーターもボイスルーターも **起動時に** その名前を検索します。先に作られた
+チャットルーターは何も見つけられず、一度だけ警告し、その後サーバーが生きている間ずっと
+ミュートを適用しません。だからこそ、この順序は各ゲームに任せず、ここに一度だけ
+書かれています。
+</Callout>
+
+**gs-moderation のライブツールも組み立てます** — noclip、フリーズ、スレイ、目くらましなど —
+そしてそのコマンドをサーバーのコンソールに結び付けます。そのためゲームは `_mod_abilities` に
+callable の表を返すだけで、コミュニティの管理者向けセットを手に入れます。拒否する理由、
+テレポート系の操作、対象が生きているかチームに所属しているかも virtual です。コンソールは
+レイヤーより長生きするため、レイヤーがツリーから外れるとコマンドは解除されます。
+
+**gs-chat、gs-voice、gs-moderation は依存ではありません**。依存にしてもいけません。
+チャットのないゲームは正当なゲームですし、ボイスのないゲームはむしろ大半です。各レイヤーは
+パスで読み込まれ、`set()` と `call()` で操作されるため、アドオンが欠けていてもサーバーが
+起動しないのではなく、ログ1行とともにそのレイヤーがスキップされます。サブクラスが返すもの —
+チャンネル、ルール、ボイス設定 — は自由に名前を指定できます。チャットを設定するゲームには
+gs-chat があるからです。
+
+### フック。いずれもデフォルトは従来の挙動
+
+手書きの最初のゲームを両方のベースに移したとき、ベースが問い合わせる手段を持たない箇所が
+5つ見つかりました。
+
+| フック | 用途 |
+| --- | --- |
+| `GSGameServices.setup(null, …)` | オフラインプレイ。サーバーに結び付くものだけがスキップされます — ツールコマンド、クライアントに知らせるリレー、管理者と監査の継ぎ目。 |
+| `_can_hear(listener, speaker, listener_at, speaker_at)` | 誰が誰の声を聞けるかの単一のルール。チャットとボイス両方の `can_hear_fn` に配線されます。近接チャンネルの範囲内にいる聞き手にだけ問い合わせます。 |
+| `_mod_configure_tools(tools)` | ハンドラーの設定後、ツリーに入る前やコマンドを結び付ける前に、ライブツールを調整します。 |
+| `_peer_can_receive(peer)` と `send_backlog(peer)` | 着席した *後* にシーンを組み立てるクライアントのために、チャットのバックログを保留します — それより前に送った行は「Node not found」になります。 |
+| `GSGameModule._can_tick()` | ティックカウンターが進む前に問い合わせ、ティックをスキップします — たとえばゲームの切り替えでワールドが解放されている間。 |
+
+### どのマップにいるかをサーバーに伝える
+
+サーバー一覧 — A2S、DQP、バックボーンの統計レポート — はマップを表示します。それを何と呼ぶか（コース、ローテーションのアリーナ、ラウンドのレイアウト）を知っているのはゲームだけなので、モジュールが伝えます。マップが変わるたびに `report_map("surf_mesa")` を呼び、消すには `report_map("")` を呼びます。一度も呼ばないゲームは自身の表示名で一覧に載ります。マップが1つのゲームならそれで正しい動きです。ゲームがアンロードされるたびにサーバーはマップを忘れるので、読み込み時に一度ではなく、変わるたびに報告してください。マップを受け取れないほど古いサーバーでは、この呼び出しは `false` を返して1行ログを出すだけで、何も壊れません。
+
+同じ切り出しのクライアント側が `GSGameClient` です。[クライアントを GSGameClient に移行する](/learn/godot/client-migration) を参照してください。
+
+## クラウド機能
+
+サイトの認証情報を持つサーバーでは、これらはモジュールとクライアントを通じてサイトに届きます。
+持たない場合もゲームの遊び方は同じで、何も送信されません。
+
+| 機能 | ゲームでの使い方 |
+| --- | --- |
+| 統計、実績、リーダーボード | [gs-stats](/learn/godot/addons/gs-stats) で記録します。送信はデフォルトで有効な `stats_report` cvar で制御します。 |
+| アプリポイント | モジュールの `report_points(session, event_key, count, meta)`。[アプリポイント](/learn/api/integration/points) を参照。 |
+| ストアページ | ストアのアドオンがある場合、Escape メニューに追加されます。`GSGameClient` の `use_store_page = false` で外せます。 |
+| クラウドセーブ | モジュールの `_cloud_save_slot()` と `_cloud_save_loaded()` をオーバーライドします。 |
+| エモート、ポーズ、ジェスチャー | 下を参照。 |
+
+[ゲームを作る](/learn/godot/build-a-game) では、テンプレートがそれぞれをどこに配線しているかを示しています。
+
+### アバターアクション
+
+サインイン中のプレイヤーのエモート、ポーズ、ジェスチャーはサイトのアバターから来ます。
+それ以外の人はスターターセットを使います。`GSGameNetcode` でネットコードを組み立てる
+`GSGameModule` は、すでにそれらを中継しています。クライアント側では次を行います。
+
+1. メッセージスキーマが封印される前に、クライアントブリッジで
+   `GSGameAvatarActionMessage.register(net)` を呼びます。
+2. `setup()` の後で `GSGameClient` の `add_avatar_actions(net, figure_fn)` を呼びます。
+   `figure_fn` はピア ID を受け取り、アクションを再生するフィギュアを返します。
+
+デフォルトのキーは、エモートが `,`、ポーズが `'`、ジェスチャーが `/` です。プレイヤーは
+割り当て直せ、押すたびに装備中の次のアクションが再生されます。たとえばプレイヤーが死亡中に
+拒否するには、モジュールの `_avatar_action_veto(peer, id)` をオーバーライドします。
+
+## あえて入れていないもの
+
+**ルールは一切ありません。** ラウンドが終わったか、チームとは何か、目標は何か、誰が勝ったか —
+これらは [gs-match](/learn/godot/addons/gs-match) と
+[gs-objective](/learn/godot/addons/gs-objective) のものであり、そこに留まります。ゲームは
+どちらも使わずに、このアドオンだけを使ってもかまいません。
+
+ここに属するかどうかの判断基準は、**すべての** ゲームがクラス名だけを変えて同じように
+書くかどうかです。マップローテーションは違います。あるゲームにはあり、ないゲームもあり、
+あるゲームでも配線の仕方が異なります。そのため `GSGameRoster` は、誰かが抜けたことを
+ダックタイピングの `follow()` でローテーションに伝えるだけで、このアドオンはローテーションが
+何かを知りません。
+
+## 4つのネットコード設定と、それがデフォルト値でない理由
+
+`GSGameNetcode` は4つのことを固定し、残りはゲームに任せます。
+
+<Params>
+  <Param name="auto_tick = false">
+    ゲームのティックは、ネットコードのティックの *内側* で、各ピアの入力を適用してから
+    スナップショットを組み立てるまでの間に起こります。それを整えるのがブリッジです。
+    マネージャーが自分でもティックすると、全プレイヤーが2回動きます — その見た目は
+    **誰かが接続しているときだけ** 倍速で動くゲームです。
+  </Param>
+  <Param name="config_file = &quot;&quot;">
+    マネージャーはデフォルトで JSON ファイルを読むため、`user://` に古いファイルがあると、
+    ゲームが選んでいないティックレートが設定され、何も知らせてくれません。
+  </Param>
+  <Param name="local_peer_id = 1">
+    Godot のマルチプレイヤーにおける権威の ID で、ブリッジはこれでルーティングします。
+  </Param>
+  <Param name="messages.seal() は最後に">
+    ワイヤー ID は登録された型名のソート順から決まるため、封印後に登録した型はそれより
+    上のすべての ID を振り直し、全メッセージを黙って読み違えさせます。
+  </Param>
+</Params>
+
+**このサーバーとは合わないメッセージスキーマを持つクライアントはキックされます。** gs-net は
+その組み合わせを拒否しますがソケットを持たないため、`GSGameNetcode` はその
+`peer_schema_refused` をサーバーの拒否に接続し、クライアントは最初の読み違いで失敗する代わりに、
+gs-net のメッセージ付きでキックされます。
+
+ティックレート、スナップショットレート、ワールドの広さには、ここでは **デフォルトがありません**。
+異なる2つのゲームの両方に正しい値は存在しないからです — そして、自分で選んでいないレートで
+動くゲームは、何も報告してくれない種類の不具合です。
+
+<Callout type="info" title="任意のものはすべて、名前を出さずに参照する">
+マップディレクターと投票はダックタイピングです。gs-platform のモジュールと、サービスレイヤーの
+チャット、ボイス、モデレーションはパスで読み込みます。GDScript では、プロジェクトに存在しない
+`class_name` を一度でも書いたスクリプトはパースに失敗し、それを参照するすべてを巻き込むため、
+任意の依存を *名指し* するアドオンは、その依存を必須にしてしまいます。
+[規約](/learn/godot/conventions#オートロードではなく-gsregistry) を参照してください。
+</Callout>
+
+<Related>
+- [gs-server](/learn/godot/addons/gs-server) — モジュールを読み込むもの
+- [gs-net](/learn/godot/addons/gs-net) — その下のレプリケーション
+- [リファレンスゲーム](/learn/godot/games) — この継ぎ目の実装例5つ
+</Related>

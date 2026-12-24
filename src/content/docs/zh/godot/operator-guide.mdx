@@ -1,0 +1,146 @@
+---
+title: "运维指南"
+description: "用 server-deploy 安装服务器，并让你的改动在升级后仍然保留——它安装哪些游戏和插件 (cfg/content)、每个设置可以放在哪里、哪一层生效，以及为什么密钥要放在文件里。"
+navTitle: "运维指南"
+order: 16
+badge: new
+keywords:
+  - "operator"
+  - "install"
+  - "gs-server-deploy"
+  - "setup.sh"
+  - "cfg/server"
+  - "addons.yml"
+  - "games.yml"
+  - "merge"
+  - "override"
+  - "upgrade"
+  - "layers"
+  - "secrets"
+  - "from_yaml.cfg"
+source:
+  - dev02:godot/gs-server-deploy/docs/operator-config.md
+  - dev02:godot/gs-server-deploy/docs/content-lists.md
+  - dev02:godot/gs-server-deploy/docs/configuration.md
+  - dev02:godot/gs-server-deploy/README.md
+  - dev02:godot/gs-core/docs/addon-config.md
+---
+
+本页面向**运行**服务器的人。[托管服务器](/learn/godot/hosting)逐项讲解每个设置的作用；本页讲的是改动应该放在哪里，才能在升级后保留下来。
+
+## 安装
+
+```bash
+git clone https://github.com/gamespice-platform/server-deploy
+cd server-deploy
+./setup.sh              # find or fetch a runtime, link the addons, write ./server
+./server                # start it
+```
+
+如果机器上没有 Godot，`setup.sh` 会下载一个固定版本，并用仓库中保存的校验和进行校验（`--no-download` 拒绝下载；`--godot PATH` 使用你自己的）。`./setup.sh --full` 是引导式安装：大约十个问题，每个问题的答案写在方括号里，从一台全新的 Linux 机器直到一个公开服务器。在 Windows 上使用 `setup.bat`，然后运行 `.\server.ps1`。容器和面板见[托管服务器](/learn/godot/hosting#在容器中运行)。
+
+服务器工具不附带任何游戏。每个游戏是一个签名的包，由服务器从内容源安装，下一节讲如何选择装哪一个。
+
+## 只编辑 `cfg/server/`
+
+<Callout type="warning" title="绝不要编辑 addons/、content/、游戏本身或 cfg/ 的其他部分">
+升级会替换它们，或者它们是随附的默认值，你的改动会丢失。所有调整都放进 `cfg/server/`，升级不会动它。
+</Callout>
+
+每个插件（组队系统、地图轮换、投票）都有一个以它命名的文件夹，`-` 写作 `_`：`gs-party` 就是 `gs_party`。一个设置可以放在四个地方，从弱到强：
+
+| 层 | 文件夹 | 由谁编写 |
+| --- | --- | --- |
+| 插件默认值 | `cfg/addons/<addon>/` | 插件 |
+| 游戏默认值 | `cfg/game/<game>/<addon>/` | 游戏 |
+| **你的服务器** | `cfg/server/addons/<addon>/` | **你** |
+| **你的服务器，单个游戏** | `cfg/server/game/<game>/<addon>/` | **你** |
+
+最强的层生效，而且只有你写下的键会改变：其他设置保持默认值。
+
+### 完整顺序：从模式到运行时
+
+综合所有来源，一个设置按以下顺序决定，从弱到强：
+
+1. **模式 (schema)**：插件代码中的默认值；
+2. **插件**层，`cfg/addons/<addon>/`；
+3. **游戏**层，`cfg/game/<game>/<addon>/`；
+4. **服务器**层，`cfg/server/…`（你的）；
+5. **环境变量**（`TMC_*` 和 `GS_*`）；
+6. **命令行**；
+7. **运行时**修改，例如控制台命令或 rcon。
+
+`TMC_*` 并不是单独的一层：每个变量都会变成对应的启动器参数，所以优先于 YAML。它用于没有 `cfg/` 可编辑的容器或面板。
+
+<Callout type="warning" title="密钥只能放在文件里">
+密码和密钥不接受来自环境变量和 argv 的值（`--rcon-password` 会被直接拒绝），因为两者在进程列表中都可见。请把它们放在 `cfg/server/` 下的文件里。
+</Callout>
+
+### 示例
+
+**修改一个设置。** 要让队伍的座位保留 30 秒，创建 `cfg/server/addons/gs_party/party.yml`，写入 `party_seat_hold_sec: 30`。
+
+**替换一个列表。** 像地图轮换这样的列表文件会被你的文件整个替换，这正是“只要这些地图”时想要的效果：创建 `cfg/server/addons/gs_map/maps.yml`，只列出这些地图。
+
+**向列表追加。** 在文件开头写 `merge: true`，它就会追加到下层列表而不是替换；`remove:` 删除某个条目。
+
+```yaml
+merge: true
+remove: [dm_old_map]
+maps: [dm_new_map]
+```
+
+**只改一个游戏。** 把文件放在 `cfg/server/game/<game>/<addon>/` 下，例如 `cfg/server/game/game-fatal-contact/gs_map/maps.yml`。同一台机器上的其他游戏不受影响。
+
+<Callout type="info" title="旧路径仍会加载，直到 2026-12-31">
+像 `cfg/party.yml` 这样的平铺文件和旧的 `cfg/server/<addon>/` 文件夹目前都仍然有效，每个文件给出一条 WARN，告诉你应该移到哪里。如果新文件存在，旧文件会被整个忽略。2026-12-31 之后旧路径将被忽略。
+</Callout>
+
+### 哪一层生效了
+
+`data/from_yaml.cfg` 在每次启动时写出，内容正是你的文件最终变成的样子。服务器不认识的键会在启动时列为未知项，但绝不会阻止启动，因为因为一个来自新版本的设置而拒绝启动，比忽略它更糟。
+
+## 选择要安装的内容
+
+这台服务器安装哪些插件仓库、哪些游戏或包，是归你所有的数据，放在两个文件里：
+
+- `cfg/server/content/addons.yml`，插件仓库；
+- `cfg/server/content/games.yml`，游戏和包。
+
+（`cfg/content/` 也可以用，是两者中较弱的一层。）如果你不写，就使用随附的默认值。
+
+```yaml
+merge: true            # absent or false: your file IS the list; true: added to the default
+remove: [gs-voice]    # ids dropped after the lists are merged
+entries:
+  - gs-core                      # a git repository
+  - gs-vote@v0.2.1               # pinned to a tag or commit
+  - repo: game-fatal-contact
+    pin: v1.0.0
+    content: arena                # games.yml only: the content directory
+    maps: [dm_one, dm_two]        # the rotation, in this order
+    rotation: sequential          # sequential, random or vote
+  - pack: gamemann/surf_mesa      # a gs-cloud pack id
+    pin: 1.2.0
+```
+
+- **pin** 按所写的值遵守；未固定版本的条目跟随内容源的最新版本。
+- **包**仍由 [gs-cloud](/learn/godot/addons/gs-cloud) 按签名校验。列表只说明要获取什么，从不决定信任什么。
+- 未指定轮换时，单个游戏按名称顺序轮换已安装的地图，多个游戏按 `games.yml` 的顺序轮换。如果存在带权重和逐图设置的 `maps.yml` 轮换文件，仍以它为准。
+- 错误的条目（`repo` 和 `pack` 同时出现或都缺失、名称里带路径、pin 含奇怪字符）会失败，并指出文件和条目序号。
+
+<Callout type="info" title="games.list 已废弃">
+如果没有 `games.yml`，项目根目录的旧 `games.list` 在 2026-12-31 之前仍可使用，并给出一条 WARN。请把它移到 `cfg/server/content/games.yml`。
+</Callout>
+
+## 跟上版本发布
+
+服务器的插件在服务器以更新的 lock 重启时更新，而不是靠某人想起来重新安装。行为由 `TMC_AUTO_UPDATE`（或 `--auto-update`，面板上的 "Update addons automatically"）决定：`when-needed`（默认）在分支上的 lock 或固定的 Web 外壳发生变化时更新，`always` 每次启动都更新，`never` 从不更新。如果某个游戏需要比 lock 提供的更新的插件，安装器会拒绝它，启动器更新自身一次后再试。lock 和外壳由什么发布，见[发布版本](/learn/godot/releasing)。
+
+<Related>
+- [托管服务器](/learn/godot/hosting)
+- [工具：TMC 的服务器工具](/learn/godot/tooling#tmc-的服务器工具)
+- [发布版本](/learn/godot/releasing)
+- [约定：分层配置](/learn/godot/conventions)
+- [在网站上登记你的服务器](/learn/servers/listing)
+</Related>

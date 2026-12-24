@@ -1,0 +1,120 @@
+---
+title: gs-user-avatar
+description: "以数据表示的虚拟形象：一份由部件 ID 和颜色组成的有界文档，专用服务器无需加载任何网格，就能依据模式和玩家的使用权限对其进行校验。"
+navTitle: gs-user-avatar
+order: 110
+keywords:
+  - "avatar"
+  - "cosmetics"
+  - "skins"
+  - "customisation"
+  - "entitlements"
+  - "schema"
+  - "conform"
+  - "digest"
+source:
+  - dev02:godot/gs-user-avatar/README.md
+  - dev02:godot/gs-user-avatar/CLAUDE.md
+  - dev02:godot/gs-user-avatar/docs/integration.md
+  - dev02:godot/gs-user-avatar/docs/document.md
+---
+
+虚拟形象由一个模式 ID、一组部件 ID 和一组颜色组成，只有几十个字节。服务器依据模式和玩家的使用权限校验它。客户端通过 [`gs-cloud`](/learn/godot/addons/gs-cloud) 把部件 ID 解析为真实资源。
+
+依赖 `gs-core`。
+
+```gdscript
+var a := GSAvatar.make(&"humanoid")
+a.set_part(&"hair", &"hair_long")
+a.set_colour(&"hair", 0, Color("6b4423"))
+```
+
+```gdscript
+var avatars := GSAvatarManager.new()
+avatars.schema = preload("res://avatars/humanoid.tres")
+add_child(avatars)
+
+var resolved := await avatars.resolve(user_key, entitlements)
+var published := await avatars.publish(user_key, incoming, entitlements)
+```
+
+## 决定这一切能否成立的部分
+
+**服务器绝不能信任客户端描述的虚拟形象，也绝不能需要资源才能校验它。**
+
+校验是四个靠 ID 就能回答的问题：槽位是否存在，部件是否存在且适合该槽位，玩家是否有权使用它，颜色是否在部件的通道数之内。没有一个需要加载任何东西。为了跑一场比赛而加载虚拟形象*资源*的服务器，就必须附带任何人拥有的每一件外观。
+
+## 它围绕两种失败模式构建
+
+**外观尚未下载完的玩家仍然必须可见。** 看不见的玩家就是竞技优势。部件声明 `fallback_id`，目录沿着链查找（有上限，因此循环回退不会卡死渲染器），计划会报告哪些被替换或缺失，让游戏画占位物而不是什么都不画。
+
+**模式变更不能让所有已保存的虚拟形象无法加载。** 下架部件、新增必填槽位或撤销使用权限，都会使现有文档失效。`conform()` 选择**修复**而不是拒绝：丢掉不再存在的内容，用默认值填充必填槽位，并报告改了什么，让玩家得到告知，而不是被悄悄换装。它只拒绝一种情况：属于另一个模式的文档。
+
+<Callout type="info" title="出去时用 `conform()`，进来时用 `validate()`">
+与 [`gs-loadout`](/learn/godot/addons/gs-loadout) 的划分相同。能让服务器一路修复出合法文档的客户端，可以把任何东西放到任何地方。
+</Callout>
+
+## 游戏在哪里接入
+
+<Params>
+  <Param name="GSAvatarSchema, GSAvatarSlot, GSAvatarPart">
+    是 `Resource`，不是硬编码的枚举。正因如此，低多边形射击游戏和方块沙盒才能各自带上完全不同的部件集，而谁都不用分叉本插件。层、默认值、回退和使用权限都放在部件上。编辑器界面应基于 `choices_for` 构建。
+  </Param>
+  <Param name="GSAvatarEntitlements">
+    一组部件 ID，仅此而已。它们从哪里来由游戏决定。**默认情况是玩家什么都不拥有**：只有标记为免费或在集合中的部件才能穿戴。反过来设默认值意味着，提供该集合的部分一旦出错就会悄悄解锁一切，而没有人会把这当作 bug 上报。
+  </Param>
+  <Param name="GSAvatarStore 子类">
+    `_fetch`、`_store`、`_remove`、`_open`、`_close`、`_writable`、`_store_name`。自带 `Memory`、`Local` 和 `Backbone`。
+  </Param>
+  <Param name="GSAvatarCatalogue.resolver" type="Callable">
+    部件 ID 如何变成资源。安装了 `gs-cloud` 时通过注册表访问它。
+  </Param>
+  <Param name="GSAvatarBuilder">
+    `plan()` 是纯函数，`apply()` 操作节点，因此服务器可以在没有场景树的情况下做计划，客户端可以在绘制前检查计划。
+  </Param>
+  <Param name="GSAvatarSync">
+    位压缩的传输格式和后端端点。
+  </Param>
+  <Param name="GSAvatarManager.default_avatar_fn" type="Callable">
+    `func(user_key)`：游戏给没有任何存档的玩家的默认外观，用范围键查询，使两个新玩家不会长得一样。和已保存的虚拟形象一样接受校验；`null` 表示不表态，静默回退到模式默认值。
+  </Param>
+  <Param name="GSAvatarManager.translate_fn" type="Callable">
+    在 conform 和 validate **之前**，把另一个模式（网站的 `builtin` 模式）的文档转换为本游戏的文档，使它和任何已保存内容一样受本模式及其使用权限约束。没有它，每个网站虚拟形象都属于另一个模式，被 `conform` 拒绝并画成默认外观。从未打开过网站编辑器的成员返回 `saved: false`，按没有虚拟形象处理，因此得到按玩家区分的默认外观，而不是大家共用的同一个默认人物。
+  </Param>
+  <Param name="GSAvatarConfig.enforce_entitlements">
+    创作者沙盒中关闭。启动时会大声警告，因为关闭它运行的服务器根本没有使用权限系统。
+  </Param>
+  <Param name="信号">
+    `avatar_resolved`、`avatar_published`、`avatar_refused`、`avatar_conformed`。
+  </Param>
+</Params>
+
+## 跨服务器跟随玩家的虚拟形象
+
+```gdscript
+manager.config.backend = "backbone"
+manager.config.backbone_url = "https://moddingcommunity.com/api/integration/v1"
+manager.config.backbone_token = OS.get_environment("AVATAR_TOKEN")
+manager.config.read_only = true    # most servers should read and never publish
+```
+
+该协议是三个地址（`GET` / `PUT` / `DELETE /user/{key}/avatar`）加上一个公开的模式端点。它开放且有规范，TMC 运行的是它的一个实例，而不是它本身。
+
+有两个性质是全部意义所在，却很容易被破坏：
+
+- **服务器持有自己的凭据，从不持有玩家的。** 能出示玩家账号令牌的服务器，其运营者就能在整个网站上以任何一位玩家的身份行事。
+- **`{key}` 是按范围派生的值，不是账号 ID。** 见 [`gs-user`](/learn/godot/addons/gs-user#身份问题及其解决办法)。
+
+<Callout type="warning" title="颜色在设置时就量化，而不是在传输时">
+否则客户端校验过的文档和服务器存储的文档会在低位上不同，摘要也就不同，而摘要正是客户端得知自己缓存的其他玩家副本已过期的全部机制。
+</Callout>
+
+<Callout type="warning" title="摘要按文本对槽位排序，后端存储需要场景树">
+摘要按槽位文本的字母顺序遍历已填充的槽位。对 `StringName` 调用 `sort()` 是按它们被驻留的时间排序，而这在每个进程中不同，因此摘要与网站的不一致，客户端每次加入都重新拉取所有虚拟形象，却没有任何东西报错。后端存储在打开时还会把它构建的 `GSHttp` 挂到根节点下（树外的 HTTP 客户端在触及网络之前就让每个请求失败，每个成员都得到默认外观），关闭时只释放该客户端，并且一次只执行一个 `open()` 尝试，使管理器自身的设置和宿主的显式设置不会发生竞争。
+</Callout>
+
+<Related>
+- [`gs-user`](/learn/godot/addons/gs-user)
+- [`gs-platform`](/learn/godot/addons/gs-platform)
+- [`gs-loadout`](/learn/godot/addons/gs-loadout)：针对装备的同一种取舍
+</Related>

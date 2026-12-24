@@ -1,0 +1,125 @@
+---
+title: gs-platform
+description: "Une gs-auth, gs-user y gs-user-avatar en un solo flujo de admisión y lo vincula a un gs-server: el único lugar donde un id de cuenta se convierte en una clave con ámbito."
+navTitle: gs-platform
+order: 120
+keywords:
+  - "admission"
+  - "join flow"
+  - "scoped id"
+  - "onboarding"
+  - "entitlements"
+  - "hub"
+source:
+  - dev02:godot/gs-platform/README.md
+  - dev02:godot/gs-platform/CLAUDE.md
+  - dev02:godot/gs-platform/docs/design.md
+---
+
+`gs-auth` dice quién eres. `gs-user` dice qué sabemos de ti. `gs-user-avatar` dice qué aspecto tienes. Ninguno sabe de los otros (eso es lo que permite adoptarlos de uno en uno), así que nada los unía. Esto sí.
+
+Requiere `gs-core` y `gs-server`.
+
+Requiere `gs-core` y [`gs-server`](/learn/godot/addons/gs-server), y encuentra los otros tres en tiempo de ejecución. **Funciona cualquier subconjunto, incluido ninguno.**
+
+```gdscript
+var hub := GSPlatformHub.new()
+add_child(hub)
+
+var admitted := await hub.admit(identity)
+var player: GSPlatformPlayer = admitted.value
+
+player.key()            # scoped id — what everything else uses
+player.display_name()   # from the profile, falling back to the identity
+player.avatar           # resolved, conformed, entitlement-checked
+```
+
+En un `gs-server`, carga en su lugar el módulo y lo hace por cada conexión:
+
+```gdscript
+server.modules.load_module("res://addons/gs_platform/gs_platform_module.gd")
+```
+
+Encuentra el hub mediante `GSRegistry`, admite a cada cliente autenticado, deja el resultado en `session.data["platform"]`, aplica el nombre del perfil, libera el estado cuando se marcha y añade `platform_status` y `platform_name` a la consola.
+
+La admisión **bloquea la aparición** en un gs-server que tenga la fase de signon `PROFILE`: el módulo retiene allí a cada jugador autenticado mientras el hub lo admite y después lo libera, así que el juego sienta a alguien cuyo nombre y avatar ya están resueltos. Una admisión obligatoria (`require_avatar` o `require_profile`) sigue reteniendo hasta que termina, o rechaza al jugador en la fase con `refuse_profile`; una opcional deja entrar al jugador tras `admission_timeout_sec` y termina a sus espaldas. La retención se toma de forma síncrona dentro del propio `client_state_changed` de gs-server, porque el servidor mira sus retenciones en cuanto vuelven los manejadores. `gates_spawn()` indica si el servidor delante del módulo tiene la fase; en un gs-server antiguo, o para una sesión adoptada después de la fase, la admisión termina **después** de la aparición y un rechazo es una expulsión.
+
+Como la admisión aún puede terminar tarde, el módulo declara tres eventos de servidor, cada uno con `userid` y `peer_id`: `player_admitted`, cuando el perfil y el avatar están resueltos (con bloqueo suele dispararse antes de la aparición, así que un manejador de redibujado no encuentra a nadie sentado y no hace nada); `player_renamed`, cuando el `platform_name` de un operador cambia el nombre de un jugador conectado (también fija el nombre visible de la sesión); y `player_avatar_changed`. Un juego los engancha con `hook_post` y redibuja por el camino que ya tenga. Al cliente no se le informa de la retención: espera en su propia fase de inicio de sesión.
+
+## La capa de identidad: `GSPlatformIdentity`
+
+Cada juego solía llevar su propia copia de la cadena que construye la entrega de contenido, los informes al backbone, los perfiles, los avatares y el hub en el orden en que dependen unos de otros; dos de ellas, de 262 y 215 líneas, diferían en una línea. `GSPlatformIdentity` es esa cadena una sola vez. El juego le entrega un esquema de avatar y una función de avatar predeterminado:
+
+```gdscript
+var identity := GSPlatformIdentity.new()
+identity.avatar_schema = MyAvatars.schema()            # optional: unset, the site's own schema is used
+identity.stock_avatar_fn = MyAvatars.stock_avatar      # what a first-time player wears
+identity.avatar_translate_fn = MyAvatars.from_site      # optional: the site's avatar, in this game's schema
+add_child(identity)
+await identity.setup()
+await server.modules.load_module("res://addons/gs_platform/gs_platform_module.gd")
+```
+
+Un módulo [gs-game](/learn/godot/addons/gs-game) devuelve una desde `_make_identity()` y se salta la última línea: `GSGameModule` carga él mismo el módulo de plataforma. La autenticación no está incluida: demostrar quién es alguien ocurre en el handshake de gs-server.
+
+Con un `gs_backbone_client` registrado (server-deploy registra uno a partir de su credencial de listado), el almacén de avatares es la ruta de avatares del **sitio**, de solo lectura, en lugar de un archivo local que el sitio nunca ve; `avatar_translate_fn` convierte el esquema `builtin` del sitio al del juego y, si no se define, un miembro lleva el aspecto predeterminado del juego.
+
+Los perfiles siguen la misma regla. Con `use_backbone_profiles` activado (por defecto) y un cliente backbone que tenga una credencial de integración, el perfil de un jugador al que el sitio le emitió una clave (el claim `scoped_key`) se lee y se guarda en el sitio, mediante `GSPlatformUsers` (que sigue siendo un `GSUserManager`) y `GSPlatformProfileStore`. Un invitado, una cuenta local o cualquier clave derivada del secreto propio del servidor se queda en el disco del servidor, porque el sitio nunca creó esa clave y respondería a cada lectura con 404 y haría fallar cada guardado. Una credencial que el sitio rechaza (401 o 403, por ejemplo una inscrita antes de tener los permisos de perfil) recurre al almacén local durante el resto del proceso, y lo dice una sola vez. Hasta dónde sigue un perfil a un jugador es el ámbito de la credencial: una credencial vinculada a la aplicación comparte perfiles entre todos los servidores que la tienen, y la credencial propia de un servidor los mantiene en ese servidor.
+
+## La traducción para la que existe
+
+```
+identity.uid          "backbone:acc-1"     global; a server must never see this
+   -> profile.user_key  "sWrM4ym4beWFH0Nx"  scoped; what everything else keys on
+   -> avatar filed under the SAME scoped key
+```
+
+Archivar en cambio el avatar bajo el id de cuenta funciona perfectamente en las pruebas y entrega en silencio a cada operador de servidor un identificador global de cada jugador. `GSPlatformHub` es el único lugar donde ocurre esa traducción, y `GSPlatformPlayer.account_uid()` tiene ese nombre para que destaque en el punto de llamada.
+
+## Todo lo opcional sigue siendo opcional
+
+| Instalado | Qué ocurre |
+| --- | --- |
+| los tres | perfil, avatar, derechos, indicador de onboarding |
+| solo `gs-user` | un perfil y una clave con ámbito; nadie tiene avatar y nada lo pide |
+| ninguno | un jugador con el nombre de la identidad y sin clave con ámbito |
+| un almacén roto | el jugador entra igualmente, visible, sin sobrescribir nada |
+
+Un sandbox que exigiera los tres para arrancar sería inservible el primer día de un proyecto, que es el día en que la gente decide si adoptar algo.
+
+## Dónde se conecta un juego
+
+<Params>
+  <Param name="GSPlatformModule">
+    Cárgalo en un `gs-server` y la admisión queda conectada. Créale una
+    subclase, o llama a `GSPlatformHub.admit` directamente, para un flujo de
+    entrada distinto.
+  </Param>
+  <Param name="GSPlatformHub.entitlement_source" type="Callable">
+    De dónde sale "qué posee este jugador": una compra, un pase de temporada, un
+    grupo del sitio. Sin definir, un jugador no posee nada, que es el valor por
+    defecto ruidoso y no el silencioso.
+  </Param>
+  <Param name="GSPlatformConfig">
+    Tiempos de espera, si el onboarding es obligatorio y qué significa un
+    subsistema ausente.
+  </Param>
+  <Param name="Señales">
+    `player_admitted`, `player_refused`, `player_released`, `avatar_changed`.
+  </Param>
+</Params>
+
+<Callout type="info" title="Ejecutar las uniones es lo que encuentra los errores">
+`seam_selftest` pasa los cuatro addons por un solo proceso con claves RSA reales,
+un ticket real y almacenes reales; `sandbox_server` arranca un `GSServer` real,
+carga el módulo y conecta un `GSClientLink` real por un socket real. Hacerlo
+encontró dos errores en `gs-server` en la primera ejecución, **ambos hacían
+imposible entrar en cualquier configuración**, y ninguno era alcanzable desde la
+propia suite de 300 comprobaciones de gs-server.
+</Callout>
+
+<Related>
+- [`gs-auth`](/learn/godot/addons/gs-auth)
+- [`gs-user`](/learn/godot/addons/gs-user)
+- [`gs-user-avatar`](/learn/godot/addons/gs-user-avatar)
+</Related>

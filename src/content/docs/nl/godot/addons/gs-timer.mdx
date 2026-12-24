@@ -1,0 +1,155 @@
+---
+title: gs-timer
+description: "Speedruntimers voor bunny-hop, surf, KZ en alles tegen de klok: zones die een mapper in de wereld tekent, tracks, stages, stijlen, oefencheckpoints, replays en records, geteld in ticks met sub-tick-passages."
+navTitle: gs-timer
+order: 360
+keywords:
+  - "timer"
+  - "speedrun"
+  - "surf"
+  - "bhop"
+  - "KZ"
+  - "zones"
+  - "records"
+  - "splits"
+  - "replay"
+  - "checkpoint"
+  - "practice"
+  - "tickrate"
+  - "sub-tick"
+source:
+  - dev02:godot/gs-timer/README.md
+  - dev02:godot/gs-timer/CLAUDE.md
+  - dev02:godot/gs-timer/docs/timing.md
+  - dev02:godot/gs-timer/docs/records.md
+---
+
+`gs-timer` klokt een run tegen de tijd: zones die in de wereld zijn getekend, tracks, stages, stijlen, oefencheckpoints, replays en records, voor bunny-hop, surf, KZ of alles waarbij tegen de klok geracet wordt.
+
+Vereist `gs-core`.
+
+**Een tijd is een aantal ticks plus twee sub-tick-fracties**, en het hele ontwerp volgt daaruit. Een float-accumulator loopt weg. Alleen een tickteller kwantiseert elke run op de tickrate van de server, zodat hetzelfde spel op 64 Hz tot 15 ms meer waard is dan op 128 Hz, en op een op de milliseconde gesorteerd klassement beslist dan de tickrate de volgorde. Twee servers kunnen geen recordtabel delen zolang dat niet weg is, en een gedeelde recordtabel is het hele sociale object van dit genre. Gemeten: 64 Hz en 128 Hz komen tot op minder dan een milliseconde overeen, waar het tellen van hele ticks ze 7,8 ms uit elkaar legt.
+
+```gdscript
+var manager := GSTimerManager.new()
+manager.authoritative = true          # on the server. A client leaves this false.
+manager.store = GSTimerStoreFile.at("user://records")
+add_child(manager)
+
+manager.set_styles(GSTimerStyle.defaults())
+manager.adopt_engine_tick_rate()      # whatever sv_tickrate says
+manager.load_zones("res://maps/surf_beginner.zones.json")
+manager.add_player(&"p1", "Christian")
+
+manager.record_accepted.connect(func(record, previous, rank):
+    print("%s — rank %d" % [record.formatted_time(), rank]))
+```
+
+en eenmaal per **gesimuleerde** tick, vanuit je bewegingslus:
+
+```gdscript
+manager.tick_player(&"p1", state.position, state.velocity,
+                    state.is_grounded(), alive, state.yaw, state.pitch)
+```
+
+<Callout type="warning" title="Niet vanuit `_process`">
+Een timer die per frame wordt bemonsterd, telt op een 144 Hz-monitor een ander
+aantal ticks dan op een 60 Hz-monitor, en de tijd van de speler hangt dan af van
+zijn hardware. De rate komt van `sv_tickrate` via
+`Engine.physics_ticks_per_second`, nooit van een export op een node: een timer die
+128 per seconde telt op een server die op 64 stapt, levert tijden op die precies
+twee keer zo lang zijn als ze horen, zonder dat er iets een fout geeft.
+</Callout>
+
+## Hangt van niets af behalve `gs-core`
+
+Bewust. `GSTimerSample` vraagt om een positie, een snelheid en een grounded-vlag; `GSFpsState` noemen zou ertoe leiden dat de addon niet parset in een project zonder. Daardoor kunnen dezelfde timer, records en replay-indeling een 3D-surfmap **en** een 2D-racebaan bedienen, in dezelfde tabel.
+
+## Waar een game inplugt
+
+<Params>
+  <Param name="GSTimerZone.Kind">
+    Waar de timer in de wereld op reageert. `START`, `END`, `STAGE`,
+    `CHECKPOINT`, `RESPAWN`, `STOP`, `SLAY`, `TELEPORT`, `SPAWN`,
+    `SPEED_LIMIT`, `GRAVITY`, `AIR_ACCELERATE`, `PUSH`, `NO_JUMP`, `AUTO_HOP`,
+    `EASY_BHOP`, `FREESTYLE`, `SLIDE`, en **`CUSTOM`** met een
+    `payload`-dictionary voor alles wat een game verzint.
+
+    De nummering is bewust compatibel met de zonetypes van de bestaande tools in
+    het genre, omdat zones als bestanden tussen admins worden uitgewisseld.
+  </Param>
+  <Param name="GSTimerZonePainter">
+    Zones tekenen vanuit de game, zoals deze maps al twintig jaar gezoned worden:
+    naar een hoek lopen, een commando uitvoeren, naar de andere lopen, het nog
+    eens uitvoeren. Hij voegt hoogte boven de gemarkeerde hoeken toe, omdat beide
+    markeringen bij je voeten worden genomen en een zone zonder hoogte er een is
+    die nooit iemand binnengaat.
+  </Param>
+  <Param name="GSTimerZoneVolume2D / GSTimerZoneVolume3D">
+    Of teken ze in de editor. `flatten_for_2d()` maakt een box onbegrensd op Z,
+    wat een 2D-game nodig heeft: de posities zijn `(x, y, 0)` en een box met een
+    derde as van dikte nul bevat helemaal niets.
+  </Param>
+  <Param name="GSTimerStyle">
+    Een rankinggewicht, een minimumtijd en de regels voor een benoemde stijl.
+    Koppel hem aan een [`GSFpsStyle`](/learn/godot/addons/gs-player-controller)
+    met hetzelfde id en de bewegingstransformatie volgt.
+  </Param>
+  <Param name="Subklasse van GSTimerStore">
+    `put`, `top`, `best_for`, `rank_of`, `count_on`, `remove`. Bestand en geheugen
+    worden meegeleverd; boven een paar duizend rijen per bord richt je hem op een
+    database.
+  </Param>
+  <Param name="GSTimerRules">
+    Wat `can_record` weigert, en waarom. Elke weigering beschermt tegen een
+    specifieke exploit.
+  </Param>
+  <Param name="GSTimerConfig">
+    Gelaagd als een serverconfiguratie, inclusief `max_replay_seconds`: een
+    recorder zonder plafond is een speler die urenlang stilstaat in een run.
+  </Param>
+  <Param name="GSTimerHud">
+    Klok, split ten opzichte van een persoonlijk record of het record,
+    snelheidsmeter, strafe-statistieken. Geen art, geen thema.
+  </Param>
+  <Param name="GSTimerSplitsPanel">
+    Een rustige zijbalk met stagesplits voor een map met stages: één rij per sectie (de laatste is "Finish"), het verschil met een vergelijking, de cumulatieve tijd en een voettekst met de som van de beste tijden en de mogelijke tijdwinst. Hij wordt gevoed, niet gepold: roep `set_reference` aan wanneer de map, de vergelijking of de records wijzigen en `show_run` eenmaal per frame. Een referentie die tijdens een run wordt ingesteld, geldt vanaf de volgende run, zodat een run wordt vergeleken met die waarmee hij begon. Geef hem een full-rect `Control`, net als bij `GSTimerHud`.
+  </Param>
+  <Param name="Signalen">
+    `run_started`, `run_finished`, `run_stopped`, `stage_reached`,
+    `zone_entered`, `zone_exited`, `zones_changed`, `player_started`,
+    `player_finished`, `player_staged`, `player_stopped`, `stage_requested`,
+    `record_accepted`, `record_refused`, `effects_changed`, en
+    **`effect_requested`**.
+  </Param>
+</Params>
+
+<Callout type="warning" title="`effect_requested` is degene die je moet verbinden">
+De timer mag **niet** zelf op een respawn reageren: wat "respawn" betekent,
+verschilt in een first-person game, een 2D-game en een replay waar doorheen wordt
+gescrubd. Daarom zenden `RESPAWN`-, `SLAY`- en `TELEPORT`-zones een signaal en
+handelt de game. Toen niets het uitzond, viel een speler die van een surfmap viel
+voor altijd en was het kuilvolume van elke map versiering, in twee games, zonder
+dat er ergens een fout optrad, omdat "een RESPAWN-zone bereikt en niets gedaan"
+op geen enkel punt binnen de timer te onderscheiden is van correct gedrag.
+</Callout>
+
+## Replays en oefenen
+
+**Replays** worden gekwantiseerd en delta-gecodeerd tot onder de 12 bytes per frame, met een weergave die *op een tijdstip* bemonstert zodat ze op elke monitor op de juiste snelheid draait.
+
+De **oefenmodus** bestaat uit `+cp`- / `+tp`-checkpoints met de smetregels die het genre verwacht: opslaan is gratis, herstellen kost je de run. `GSTimerStyle.allow_checkpoints` bepaalt of een *geoefende* run **gerankt** kan worden, niet of oefenen überhaupt bestaat: een gerankte stijl waarop niemand de map kan leren, is het tegenovergestelde van wat een recordserver wil.
+
+<Callout type="info" title="Een dunne zone is de klassieke manier om een run te verliezen">
+Een speler die met 30 m/s een finishlijn passeert, legt op 128 Hz in één tick
+23 cm af en op 64 Hz 47 cm. Een finishvolume dat dunner is, wordt niet bemonsterd
+op de tick dat de speler erin zit, en de run eindigt nooit. `min_thickness()` is
+een advies en het eerste wat je controleert als een zone "niet werkt".
+</Callout>
+
+<Related>
+- [`gs-player-controller`](/learn/godot/addons/gs-player-controller): de bewegingshelft
+- [`gs-map`](/learn/godot/addons/gs-map): waar de zones vandaan komen
+- [`gs-leaderboard`](/learn/godot/addons/gs-leaderboard): waar de tijden naartoe gaan
+- [game-airdrift](/learn/godot/games#game-airdrift)
+</Related>

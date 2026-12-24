@@ -1,0 +1,100 @@
+---
+title: gs-voice
+description: "Sprachchat für Godot: Mikrofonaufnahme mit Push-to-talk oder Sprachaktivierung, ein austauschbarer Codec, ein Jitter-Buffer pro Sprecher und serverseitiges Routing an alle, ein Team oder einen Radius."
+navTitle: gs-voice
+order: 200
+keywords:
+  - "voice"
+  - "voice chat"
+  - "VoIP"
+  - "microphone"
+  - "push to talk"
+  - "opus"
+  - "codec"
+  - "jitter buffer"
+  - "proximity chat"
+  - "mute"
+source:
+  - dev02:godot/gs-voice/README.md
+  - dev02:godot/gs-voice/CLAUDE.md
+  - dev02:godot/gs-voice/docs/design.md
+---
+
+`gs-voice` ist Sprachchat: Aufnahme, ein austauschbarer Codec, ein Jitter-Buffer pro Sprecher und auf dem Server entschiedenes Routing.
+
+Benötigt `gs-core`. Es funktioniert mit [`gs-moderation`](/learn/godot/addons/gs-moderation) und [`gs-server`](/learn/godot/addons/gs-server), ohne eines davon zu importieren.
+
+| | |
+| --- | --- |
+| **Aufnahme** | Push-to-talk oder Sprachaktivierung mit Hysterese und Nachlauf, damit Wörter nicht abgeschnitten werden. |
+| **Codecs** | `pcm16` (exakt) und `adpcm` (ein Viertel der Bandbreite). Registriere deinen eigenen, und sonst ändert sich nichts. |
+| **Übertragung** | Ein Header von zwölf Bytes mit voller 32-Bit-Peer-ID des Sprechers, Sequenz, Framelänge, Kanal und Codec. Jedes Feld wird auf Grenzen geprüft, weil ein Sprachpaket eintrifft, bevor sein Absender irgendetwas Vertrauenswürdiges getan hat. |
+| **Wiedergabe** | Ein Jitter-Buffer pro Sprecher, der umsortiert, Duplikate verwirft, sein eigenes Wachstum begrenzt und bei einem verlorenen Frame ausblendet, statt auf Stille zu schneiden. |
+| **Routing** | Alle, Team, Nähe oder ein Filter, den du schreibst. Auf dem Server entschieden. |
+| **Stummschalten** | Die Stummschaltung eines Moderators wird auf dem Server durchgesetzt. Die eigene Stummschaltliste eines Spielers wird auf seinem Rechner angewendet. Das sind verschiedene Funktionen, und das ist wichtig. |
+
+## Drei Dinge, die man zuerst wissen sollte
+
+**Nichts öffnet von sich aus ein Mikrofon.** Nicht beim Ready, nicht weil ein Konfigurationsschalter in einem exportierten Standardwert auf true stand. `start_capture()` ist ein ausdrücklicher Aufruf, den du machst, nachdem der Spieler zugestimmt hat, und er liefert einen Fehler zurück, den du anzeigen kannst.
+
+**Die Geräte liegen hinter einer Schnittstelle, und nur deshalb gibt es überhaupt eine Testsuite.** `GSVoiceSource` und `GSVoiceSink` haben eine echte und eine Puffer-Implementierung, sodass die Suite an einem Ende Samples hineinschreibt und am anderen Audio herausliest, ohne ein Audiogerät im Prozess: Gate, Codec, Paket, Router und Jitter-Buffer führen alle den Code aus, den auch ein Spieler ausführt.
+
+**Beide Enden müssen sich auf das Format einigen.** Abtastrate, Framelänge und Codec. `GSVoiceConfig.format_fingerprint()` ist eine einzige Zahl, die beim Handshake ausgetauscht wird, weil eine Abweichung kein Fehler ist, sondern Rauschen oder Sprache in falscher Geschwindigkeit.
+
+## Der Schalter des Servers und der Kanal des Spiels
+
+`sv_voice_enable` schaltet Sprache am Router ab, der dann nichts weiterleitet (still, und mitgezählt), und `sv_voice_mode` erzwingt einen Kanal gegenüber dem des Spiels. Registriere sie mit `GSVoiceRouter.bind_cvars(add, FLAG_REPLICATED)` am autoritativen Router; Clients rufen `GSVoiceManager.follow_cvars(link)` auf und blenden nur ihre Taste aus, denn die Durchsetzung ist Sache des Servers. Hat die Shell ihren Link noch nicht veröffentlicht, wartet `follow_cvars(null)` darauf.
+
+**Jedes Paket wird auf dem `default_channel` des Routers weitergeleitet, nie auf dem, den der Client geschrieben hat.** Dieses Feld wurde einmal nie gelesen, sodass jedes Spiel, das Team- oder Nähe-Sprache wählte, an alle weiterleitete. `honour_packet_channel` schaltet wieder auf das Feld des Pakets um.
+
+## Nähe, Gag und Stummschalten
+
+Nähe-Sprache ist eine Verstärkung, die der Server je Zuhörer berechnet und im Flags-Byte des Pakets mitführt (die Version bleibt 2); ein Paket jenseits des Radius wird gar nicht gesendet, und der Router setzt alle Verstärkungsbits zurück, die ein Client geschrieben hat. Die Cvars sind `sv_voice_proximity_range`, `_min`, `_falloff`, `_occlusion`, `_occlusion_gain`, `_team_bypass` und `_global_bypass`. Okklusion bleibt aus, bis das Spiel `occlusion_fn` setzt und die Cvar einschaltet. `GSVoiceProximity` enthält die Abfallkurven und einen Raycast-Okkluder.
+
+`GSVoiceLookMute` lässt einen Spieler einen Sprecher anschauen: Ein Tippen auf `voice_gag` knebelt ihn, ein doppeltes Tippen auf `voice_mute` schaltet ihn stumm. Beide sind neu belegbar und **lokal auf dem Rechner dieses Spielers**, getrennt von `local_mutes`, damit ein Chat-`sm` und ein Blick-Stummschalten sich nicht gegenseitig aufheben. Der Server sagt nur, ob sie erlaubt sind: `sv_voice_gag_allowed`, `sv_voice_mute_allowed` und `sv_voice_gag_default`.
+
+## Das Mikrofon öffnet beim ersten Drücken
+
+`GSVoiceManager.update_talk(held)` öffnet das Mikrofon beim ersten Drücken der Sprechtaste (`TALK_ACTION`, `gs_voice_talk`, standardmäßig V). Dieses Drücken ist die Einwilligung des Spielers, und es ist die Nutzergeste, auf der ein Browser besteht, bevor er ein Mikrofon freigibt. Ein Voice-Build im Browser braucht `audio/driver/enable_input` des Projekts eingeschaltet, und bei einem ausgelieferten Spiel zählt die Einstellung der Client-Shell. Positionierte Wiedergabe braucht `speaker_position_fn`; ohne sie sind Stimmen flach, statt im Ursprung zu sitzen.
+
+## Wo ein Spiel andockt
+
+| Was ändern | Wo |
+| --- | --- |
+| Wohin Bytes gehen | `GSVoiceManager.send_fn`, `GSVoiceRouter.send_fn` |
+| Woher Audio kommt | Unterklasse von `GSVoiceSource` |
+| Wohin Audio geht | Unterklasse von `GSVoiceSink` oder `GSVoiceManager.sink_factory` |
+| Der Codec | Unterklasse von `GSVoiceCodec` plus `GSVoiceCodec.register` |
+| Wer wen hört | `GSVoiceRouter.team_fn` / `position_fn` / `listener_filter` |
+| Ob ein Zuhörer in Reichweite wirklich hören kann, trotz Wand oder geschlossener Tür | `GSVoiceRouter.can_hear_fn(listener, speaker, listener_at, speaker_at)`, nur für Zuhörer abgefragt, die bereits in Reichweite sind |
+| Wer überhaupt gehört werden darf | Alles mit `is_voice_muted(peer)`, registriert als `gs_mute_source` |
+| Gefühl und Bandbreite | `GSVoiceConfig` |
+
+<Params>
+  <Param name="GSVoiceCodec-Unterklasse">
+    `id()`, `encode()`, `decode()`, `bytes_for()`, `is_stateful()`, `reset()`, `duplicate_codec()`. Dann `GSVoiceCodec.register(...)`. **Das ist die Nahtstelle, in die eine Opus-GDExtension passt**: Godot stellt GDScript keinen Opus-Encoder bereit, und die zwei mitgelieferten Codecs sind das, was die Sprache kann.
+  </Param>
+  <Param name="GSVoiceSource / GSVoiceSink-Unterklasse">
+    `start`, `stop`, `has_frame` / `can_accept`, `read_frame` / `write_frame`, `is_running`, `describe`.
+  </Param>
+  <Param name="Signale">
+    `talking_changed`, `speaker_changed`, `frame_sent`, `speech_relayed`, `speech_refused`, `capture_failed`. Diese plus `input_level()` sind das, was ein Voice-HUD braucht; es zu zeichnen ist Sache deines Spiels oder von [`gs-ui`](/learn/godot/addons/gs-ui).
+  </Param>
+</Params>
+
+## Was bewusst nicht dabei ist
+
+- **Opus.** Die Codec-Schnittstelle existiert, damit eine GDExtension eingesetzt werden kann.
+- **Echounterdrückung und Rauschunterdrückung.** Beides ist echte Signalverarbeitung und gehört in eine GDExtension. Push-to-talk ist der Grund, warum das ohne sie benutzbar ist.
+- **Eine Voice-UI.**
+- **Ein Transport.** `send_fn` nimmt Bytes entgegen, genau wie in [`gs-net`](/learn/godot/addons/gs-net).
+- **Der Nachweis, dass das Mikrofon funktioniert.** Die Geräteschicht braucht ein Audiogerät, also kann die Headless-Suite sie nicht abdecken und sagt das, statt es dich selbst herausfinden zu lassen.
+
+<Callout type="warning" title="`AudioServer` meldet eine funktionierende Soundkarte, obwohl keine da ist">
+In einem Headless-Lauf ist `get_mix_rate()` 44100, `get_input_device_list()` ist `["Default"]` und `get_output_latency()` ist 0.0. Nur `get_driver_name()` sagt `"Dummy"`. Eine Fähigkeitsprüfung, die auf einem der anderen aufbaut, besteht auf einem Rechner ganz ohne Audio, und das Symptom ist eine Aufnahme, die für immer Stille liefert, ohne dass irgendetwas ein Problem meldet.
+</Callout>
+
+<Related>
+- [`gs-moderation`](/learn/godot/addons/gs-moderation): die Stummschaltung, die eine Neuverbindung überlebt
+- [`gs-server`](/learn/godot/addons/gs-server)
+</Related>

@@ -1,0 +1,83 @@
+---
+title: 服务器注册
+description: 游戏服务器如何在首次启动时证明自己运行在收录信息所指的地址上，从而获得专属的集成凭据。
+navTitle: 注册
+order: 62
+keywords:
+  - "enrolment"
+  - "enrollment"
+  - "server token"
+  - "tmc_enroll"
+  - "credential"
+source:
+  - dev02:godot/gs-server-deploy/docs/enrollment.md
+---
+
+注册让服务器获得它的[集成](/learn/api/integration)令牌，无需任何人手动复制。服务器发起请求，
+站点给它一个质询，服务器在自己的 A2S 规则中发布该质询，站点再从它**已经掌握**的收录地址
+读回。
+
+## 开始
+
+<Endpoint method="POST" path="/api/integration/v1/server/enroll" auth="None">
+`{host?, ports}`，端口一到四个。每个地址每分钟 10 次。
+</Endpoint>
+
+返回 `{enrollment, challenge, rule, server_id, query_address,
+expires_at}`。`rule` 为 `tmc_enroll`，全部内容十分钟后过期。
+`enrollment` 是机密；质询是公开的，没有前者就毫无用处。
+
+| 状态 | `code` |
+| --- | --- |
+| `400` | `bad_request`, `no_port` |
+| `403` | `foreign_listing` |
+| `404` | `unknown_server` |
+| `409` | `unclaimed`, `no_address` |
+| `413` | 请求体超过 4096 字节 |
+| `429` | `rate_limited` |
+
+## 完成
+
+将 `challenge` 作为 `rule` 指定名称的 A2S 规则发布，然后调用：
+
+<Endpoint method="POST" path="/api/integration/v1/server/enroll/complete" auth="None">
+`{enrollment}`，即开始时得到的 64 个十六进制字符。每分钟 30 次。
+</Endpoint>
+
+成功时返回 `{token, scopes, server_id}`。返回 `202` 且带有 `{pending: true}`，
+`code` 为 `in_progress`、`challenge_not_seen` 或 `no_answer` 时请重试。
+所有错误响应体均为 `{error, code}`：`error` 是给人看的句子，应判断的值是 `code`。
+`404 unknown_enrollment`、`409 already_completed`、`unclaimed` 或 `no_address`，
+以及 `410`（已过期）都是最终结果。
+
+<Callout type="warning" title="再次注册会吊销上一个令牌">
+名为 “Enrolled by the server” 的旧凭据会被吊销。你手动创建的凭据不受影响，
+你写入服务器文件中的令牌也绝不会被替换。
+</Callout>
+
+## 令牌能做什么
+
+`SERVER_STATS`、`SERVER_USERS`、`USER_LOOKUP`、`AVATAR_READ`、`PARTY_READ`、
+`PARTY_STATE`、`PARTY_SESSION`、`PARTY_STATS`、`STATS_READ`、`STATS_WRITE`、
+`LEADERBOARD_WRITE`、`RATING_READ`、`RATING_WRITE`、`ACHIEVEMENTS_WRITE`、
+`PROFILE_READ`、`PROFILE_WRITE`、`SAVES_READ`、`SAVES_WRITE`、`STORE_READ`、`CHAT_READ`、`CHAT_WRITE`、
+`POINTS_WRITE`、`MODERATION_READ`、`MODERATION_WRITE` 和 `MAP_DATA_READ`。
+
+每条路由都把令牌限制在它自己的服务器及该服务器的游戏范围内。在游戏开启积分且服务器密钥
+注册之前，`POINTS_WRITE` 不会获得任何积分（参见[应用积分](/learn/api/integration/points)）。
+不存在 `ACHIEVEMENTS_READ`、`AVATAR_WRITE` 或 `LISTING_WRITE`。导入游戏的成就或排行榜定义
+需要游戏凭据，而不是服务器凭据。
+
+## 使用 Godot 服务器镜像
+
+`gs-server-deploy` 会在启动时完成这一切（`host/tmc_enroll.gd`）。需要开启 A2S。
+它最多等待 30 秒，然后继续运行并在后台持续尝试；迟到的令牌会立即用于收录信息和登录，
+组队和头像的读取则在下次重启或切换游戏后生效。结果写入 `listing.json`，仅服务器的用户可读。
+
+设置 `TMC_ENROLL=off` 可关闭。它只在服务器真正启动时运行，自检时不运行。
+
+<Related>
+- [集成 API](/learn/api/integration)
+- [托管服务器](/learn/godot/hosting)
+- [从服务器上报](/learn/servers/reporting)
+</Related>

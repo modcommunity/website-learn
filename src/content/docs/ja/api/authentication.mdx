@@ -1,0 +1,197 @@
+---
+title: 認証
+description: 3 つのトークン名前空間、ベアラーと署名付きアサーションの違い、そしてシークレットを一切送らずにリクエストに署名する方法。
+order: 10
+keywords:
+  - "api key"
+  - "token"
+  - "bearer"
+  - "hmac"
+  - "signature"
+  - "oauth"
+  - "secret"
+  - "credentials"
+source:
+  - docs/api/public-content-api.md
+  - docs/api/integration-api.md
+---
+
+## 3 つの名前空間
+
+| 接頭辞 | 対象 API | 表すもの |
+| --- | --- | --- |
+| `tmc_` | [公開コンテンツ API](/learn/api/content) | 自分のコンテンツをスクリプトで扱うメンバー |
+| `tmci_` | [インテグレーション API](/learn/api/integration) | 1 つのアイテムについて報告するプログラム |
+| — | [App API](/learn/api/app) | メンバーの代理として動く公式クライアント |
+
+接頭辞は**意図的に**区別されており、資格情報が誤った API に提示されることはありません。
+インテグレーション API に送られたコンテンツキーは、何かが検索する前に接頭辞の段階で
+拒否されます。
+
+## コンテンツキーを作成する
+
+**Dashboard → API keys** (`/dashboard/api-keys`) を開き、フォームに入力して **Create key** を
+押します。
+
+![Create a new key フォーム](/learn/img/api/api-key-form.webp)
+
+| 項目 | 入力内容 |
+| --- | --- |
+| **Name** | どのキーかが分かるラベル |
+| **Authentication** | ベアラートークンか署名付きアサーション。どちらも下で説明します |
+| **Scope** | **User (all my content)** または **Single content item** |
+| **Rate limit (per hour)** | 初期値は 3000 |
+| **Read**、**Write**、**Delete** | キーでできること。最初は Read のみがオン |
+| **Expiration** | 任意 |
+| **IP whitelist** | 任意。1 行に 1 アドレス、またはカンマ区切り。空ならすべてのアドレスを許可 |
+
+キーはフォームの下に一覧表示され、それぞれに **Regenerate** と **Delete** があります。
+実行されたリクエストは監査ログに記録されます。権限のないリクエストは `403`、取り消された
+キーは `401` になります。
+
+![使用カウンターの下の Your keys にある、取り消されたキー](/learn/img/api/api-key-list.webp)
+
+コンテンツキーはインテグレーション API では使えず、`401` が返ります。
+
+## ベアラートークン
+
+既定の方式で、既存のすべてのキーが使っています。
+
+```
+Authorization: Bearer tmc_xxxxxxxxxxxxxxxxxxxxxxxx
+```
+
+コンテンツ API は `Bearer ` 接頭辞のないトークンだけの指定も受け付けます。インテグレーション
+API は、`Authorization` を設定できない HTTP クライアント向けに
+`X-TMC-Integration: <token>` も受け付けます。
+
+**トークンは作成時に一度だけ表示されます。** 保存されるのは SHA-256 のみのため、紛失した
+トークンは復元ではなく再発行になります。
+
+## 署名付きアサーション (Ed25519)
+
+より強力な方式で、コンテンツキーとインテグレーションの両方で使えます。**JWT モードで
+作成した資格情報は、シークレットを一切送りません**。秘密鍵はあなたが保持し、私たちは
+公開鍵だけを保存するので、データベース全体が流出しても何の権限も得られません。
+
+代わりに、各リクエストは短命な署名付きアサーションを持ちます。
+
+```
+header   { "alg": "EdDSA", "typ": "JWT", "kid": "<your key id>" }
+payload  { "iss": "<your key id>", "iat": <unix>, "exp": <unix>, "jti": "<random>" }
+
+Authorization: Bearer <base64url header>.<base64url payload>.<base64url signature>
+```
+
+次のルールはすべて強制されます。
+
+<Params>
+  <Param name="alg" required>
+    **受け付けるアルゴリズムは `EdDSA` だけです。** 交渉の余地はなく、トークンが選ぶことも
+    できません。`alg: none` やあらゆるアルゴリズム混同攻撃は、鍵を読み込む前に拒否されます。
+  </Param>
+  <Param name="iss" required>
+    `kid` と一致し、`kid` は資格情報に表示されるキー ID でなければなりません。コンテンツキーは
+    `tmcak_`、インテグレーションは `tmck_` の接頭辞が付き、シークレット**ではありません**。
+  </Param>
+  <Param name="iat" type="unix seconds" required>
+    私たちの時計との差が 300 秒以内であること。
+  </Param>
+  <Param name="exp" type="unix seconds" required>
+    トークンの宣言にかかわらず、`exp - iat` は **300 秒**を超えられません。このモードの
+    目的は、盗み取られたリクエストがすぐに使えなくなることです。
+  </Param>
+  <Param name="jti" required>
+    リクエストごとに一意で、有効期間中は記憶されます。そのため盗み取ったアサーションを
+    期間内に再送することもできません。再利用は `400` になります。
+  </Param>
+</Params>
+
+### 署名する
+
+```js
+import { createPrivateKey, randomBytes, sign } from 'node:crypto'
+
+const b64u = (v) => Buffer.from(JSON.stringify(v)).toString('base64url')
+const now = Math.floor(Date.now() / 1000)
+
+const head = b64u({ alg: 'EdDSA', typ: 'JWT', kid: KEY_ID })
+const body = b64u({
+    iss: KEY_ID,
+    iat: now,
+    exp: now + 60,
+    jti: randomBytes(16).toString('hex'),
+})
+const sig = sign(
+    null,
+    Buffer.from(`${head}.${body}`),
+    createPrivateKey(PRIVATE_KEY_PEM)
+).toString('base64url')
+
+const assertion = `${head}.${body}.${sig}`
+```
+
+秘密鍵 (PKCS#8 PEM) は作成時に一度だけ表示され、復元できません。紛失した場合はキーを
+再生成します。新しい鍵ペアと新しいキー ID が発行されます。
+
+### モードは固定
+
+どちらの形式を送ったかは、宣言ではなく**構文**で判定されます。ベアラーシークレットは
+接頭辞と 16 進数、アサーションは 3 つの base64url セグメントです。
+
+資格情報は自身のモードでしか使えません。JWT キーにベアラーシークレットを、ベアラーキーに
+アサーションを提示すると `401` になります。モードを変えるには新しい資格情報を作成します。
+秘密の中身が異なるためです。
+
+認証後の扱いはどちらも同じです。権限、スコープの紐づけ、レート制限はすべて共通です。
+
+## 資格情報にできること
+
+### コンテンツキー
+
+| 設定 | 対象 |
+| --- | --- |
+| `canRead` | `GET` |
+| `canWrite` | `POST`、`PUT`、`PATCH` |
+| `canDelete` | `DELETE` |
+
+さらに、**キーは所有者が UI でできることを超えられません**。書き込みはすべて編集フォームと
+同じアクセスチェックを通ります。アイテムの所有者か、書き込み権限を持つか、スタッフである
+必要があります。
+
+このほかに 2 つの制限がかかる場合があります。
+
+- **Scope。** `CONTENT` スコープのキーは 1 つのアイテムに固定されます。そのアイテムの種類と
+  ID 以外には応答しません。
+- **IP whitelist。** 他のアドレスからのリクエストは拒否されます。空のホワイトリストはすべての
+  アドレスを許可します。
+
+### インテグレーション
+
+インテグレーションは**ちょうど 1 つのコンテンツアイテム**と一連の
+[スコープ](/learn/api/integration#スコープ)に紐づきます。サーバースコープの資格情報は
+そのサーバーのパーティーだけ、アプリスコープのものはそのアプリのパーティーだけを扱えます。
+
+スコープ一覧が**空**のインテグレーションは、認証できても何も読めません。アクセス権を
+渡さずに接続確認ができて便利です。
+
+## 書き込みのリプレイ対策
+
+インテグレーションの書き込みエンドポイントは、任意の 2 つの項目を受け付けます。
+
+```json
+{ "ts": 1753822800, "nonce": "a1b2c3" }
+```
+
+- **`ts`** — Unix の**秒** (ミリ秒ではありません)。私たちの時計との差が 5 分以内であること。
+- **`nonce`** — リクエストごとに一意な任意の文字列。有効期間中は記憶されます。
+
+最も単純なレポーターでも動くように nonce は任意ですが、生成できるプラグインは付けるべきです。
+nonce のないタイムスタンプは攻撃者に 5 分間の再送の余地を与え、タイムスタンプのない nonce は
+すべての nonce を永久に記憶することを意味します。
+
+<Related>
+- [レート制限](/learn/api/rate-limits)
+- [エラー](/learn/api/errors)
+- [資格情報の管理](/learn/account/credentials)
+</Related>

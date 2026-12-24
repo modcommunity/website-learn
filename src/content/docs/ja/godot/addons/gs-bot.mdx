@@ -1,0 +1,101 @@
+---
+title: "gs-bot"
+description: "人のように遊ぶプレイヤーボット。プレイヤーに見えるものだけを見る頭脳で、反応は遅れ、最初は外します。個別に上書きできる bot_* 設定でできた 4 つの難易度プリセット、名前のプール、空席を埋めるロスターがあります。"
+navTitle: "gs-bot"
+order: 345
+badge: new
+keywords:
+  - "bot"
+  - "bots"
+  - "ai"
+  - "difficulty"
+  - "bot_difficulty"
+  - "aim"
+  - "roster"
+  - "hide and seek"
+source:
+  - dev02:godot/gs-bot/README.md
+  - dev02:godot/gs-bot/CLAUDE.md
+---
+
+**これは何か。** `gs-bot` はコンピューター操作の**プレイヤー**を作ります。毎ティック、頭脳は人が何を押すか（どこを見るか、どう動くか、撃つ・しゃがむ・跳ぶ・投げるか）を決め、ゲームがそれをクライアントが送るのと同じ移動・武器コマンドに変えます。ボットはあなたの移動コードで歩き、あなたの武器で撃つので、プレイヤーにできないことはできません。
+
+**使うとき。** 2 人しかいなくてもゲームが空虚に感じられないようにしたい、あるいは練習相手がほしいときです。プレイヤー*ではない*生き物（ゾンビ、野生動物、群れ）には代わりに [gs-npc](/learn/godot/addons/gs-npc) と [gs-npc-ai](/learn/godot/addons/gs-npc-ai) を使います。
+
+`gs-core` だけが必要です。
+
+## 最小の例
+
+世界を callable で記述し、ボットごとに頭脳を 1 つ作り、毎ティック何を押すか尋ねます。
+
+```gdscript
+var world := GSBotWorld.new()
+world.contacts_fn = func() -> Array: return my_players_as_contacts()   # Array of GSBotContact
+world.line_of_sight_fn = func(a: Vector3, b: Vector3) -> bool: return trace.line_of_sight(a, b)
+world.waypoints_fn = func() -> PackedVector3Array: return spawn_points
+
+var brain := GSBotBrain.new(bot_id, GSBotSettings.of(game))
+
+# Each tick:
+var intent := brain.think(me_as_contact, world, now)
+intent.write_move(move_command)     # yaw, pitch, move, crouch, jump
+intent.write_fire(fire_command)     # yaw, pitch, attack
+
+world.emit_sound(shooter_position, 1.0, shooter_id, now)   # on every gunshot, so bots hear it
+brain.hurt(attacker_eye_position, now)                      # when a bot is hit
+```
+
+`write_move` と `write_fire` はボタンのビットを自分のコマンドの定数から読むので、[gs-player-controller](/learn/godot/addons/gs-player-controller) の `GSFpsCommand` と [gs-weapon](/learn/godot/addons/gs-weapon) の `GSWeaponCommand` はそのまま使えます。`route_fn` がないとボットは直進し、`projectile_speed_fn` がないとすべての武器をヒットスキャンとして狙います。マップのウェイポイント間に壁があるか、武器がロケットを撃つなら指定してください。
+
+## ボットが知っていることと行うこと
+
+頭脳が見えるのは視野コーン内かつ見通しのあるものだけで、聴覚範囲内の銃声を聞きます。反応には遅れがあり、最初の数発は数度外れて戦いが続くほど正確になり、視線の回転速度には限りがあります。好みの距離を保ち、横移動し、遠距離ではバースト射撃し、重傷なら下がり、相手が隠れた角を先読みして狙い直し、隠れたばかりの相手にグレネードを投げ、最後に敵がいた方向へ徘徊します。
+
+## 難易度はプリセットで、すべての数値が cvar
+
+それらの上手さは約 30 個の数値からなるプロファイルです。`bot_difficulty` は `easy`、`medium`（既定）、`hard`、`nightmare` の 4 プリセットから選び、各数値はそれぞれ独立した cvar です（`bot_reaction`、`bot_fov`、`bot_aim_error`、`bot_turn_rate`、`bot_grenades` など）。サーバー運営者はプリセットを選んでから任意の設定を個別に変えられます。設定した値はプリセットを変えても残り、`bot_settings` は全値を一覧して設定済みに印を付け、`bot_settings_reset` はプリセットの値に戻します。
+
+Hard は上手な人間のように遊ぶことを目指します。Nightmare は人間より上ですが、反応時間が 0 になることも、照準が完全になることもありません。`bot_through_walls` はテスト用で、どのプリセットでもオフです。
+
+```gdscript
+GSBotSettings.of(game).bind_cvars(add_cvar, GSConVar.FLAG_NOTIFY, add_command)   # on a gs-server module
+GSBotSettings.of(game).bind_console(local_console)                                 # solo, on gs-console's GSConsoleLocal
+```
+
+## 名前とボットの数
+
+ボット名のプールがあるので、スコアボードに「Bot 2」は出ません。`GSBotRoster` は目標数になるようボットを追加・削除し、[gs-server](/learn/godot/addons/gs-server) の `GSBotQuota` が在席する人間に応じた数を決めます。
+
+```gdscript
+var roster := GSBotRoster.new()
+roster.keep(quota.wanted(humans, max_players), bot_ids,
+    func(name: String) -> int: return add_bot(name),
+    func(id: int) -> void: remove_bot(id),
+    names_in_use)
+```
+
+## 照準だけ、または隠れて探す
+
+ボットの行動をすでに自前で決めるゲームは `GSBotAim` だけを使え、ボットはプリセットどおりに旋回し、外し、反応します。戦うのではなく隠れて探すゲームでは、`GSBotNav` がマップのコライダーからナビゲーションメッシュをベイクし、`GSBotHiding` はマップの視線がいくつ届くかで隠れ場所を採点し、`GSBotSearch` は鬼の記憶です。有望な場所を先に調べ、見たら消し、音の近くの場所はリストに戻します。game-hide-n-seek の `game/hs_bots.gd` が実例です。
+
+1 ティック内でベイクできないほど大きいマップ（ミリ秒ではなく秒単位）には、ワーカースレッドでベイクする `GSBotNav.bake_in_background` を使います。`is_baking()` で実行中か分かります。`bake` の決定性は失われるので、メッシュを比較するテストは `bake` を使います。
+
+## サーフ
+
+ボットはサーフランプに乗れます。ランプはマップだけから学習します。実際の移動コード上のオフライン探索がライドを見つけ、キャッシュに保存し、実行時にボットは最も近いキャッシュ状態の行動をまねつつ、同じモーターで次の 1 秒半を確認します。`GSBotSurfCourse` は 1 つのライド（開始点、ゴール、落とし穴）を表し、`GSBotSurfPlanner.build` はツールで実行してマップ読み込み時には実行せず、`GSBotSurfPilot` は実行時ポリシーで、`GSBotSurfRide` はパイロットの区間を頭脳の意図に書き込みます。頭脳は視線と引き金を保つので、ボットはランプ上で戦えます。シミュレーターはダックタイプなので gs-bot は他のアドオンを名指ししません。[gs-player-controller](/learn/godot/addons/gs-player-controller) の `GSFpsSimulator` が適合します。
+
+`GSBotNav` はサーフランプをメッシュから除きます（傾斜限界より急な面は地面ではないため）。そのためサーフマップは島としてベイクされます。`add_ride(from, to, id)` は 2 つの島の一方通行リンクで、`route` は各角から始まるライドを返し、`islands()`、`island_at()`、`on_island()` からツールがエッジを作ります。頭脳がライドを見えるように `GSBotWorld.route_detail_fn` を設定してください。キャッシュの鮮度は計画時の移動と衝突判定次第です。どちらかが変わったら再計画します。
+
+## テスト
+
+アドオンのリポジトリにはヘッドレスの自己テスト `examples/bot_selftest.tscn` があり、他のスイートと同じく `--import` パスの後に実行します（[インストール](/learn/godot/installing#2-段階チェック)）。各プリセットの反応時間、初弾の照準誤差、安定時の照準、旋回速度、キル/デス比を、スクリプト化した 1 体の相手に対して測ります。
+
+## 耐久テスト
+
+`GSBotSoak` はゲームのボットを N 分間ヘッドレスで動かし、スタック・落下・到達不能な移動体、キル、ティックコスト、メモリ増加を判定します。リファレンスゲームでは `./game.sh soak` です。[ボット耐久テスト](/learn/godot/soak-testing)を参照してください。
+
+<Related>
+- [リファレンスゲーム](/learn/godot/games)：9 本のゲームがこのボットで空席を埋めています
+- [gs-npc-ai](/learn/godot/addons/gs-npc-ai)：プレイヤーではない生き物の意思決定
+- [gs-console](/learn/godot/addons/gs-console)：`bot_*` cvar を入力する場所
+</Related>

@@ -1,0 +1,166 @@
+---
+title: "条目"
+description: "创建、读取、更新和删除内容条目：端点、每种类型接受的字段、过滤条件以及批量操作语义。"
+order: 20
+source:
+  - docs/api/public-content-api.md
+---
+
+## 端点
+
+```
+GET    /api/content/{type}          list          ?page=1&limit=1000&mine=1&…
+POST   /api/content/{type}          create        one object, or an array (≤ 25)
+PUT    /api/content/{type}          bulk update   array of { id, … } (≤ 25)
+DELETE /api/content/{type}          bulk delete   [1,2,3] or { "ids": [1,2,3] } (≤ 100)
+
+GET    /api/content/{type}/{id}     read one
+PUT    /api/content/{type}/{id}     update one (partial)
+DELETE /api/content/{type}/{id}     delete one
+```
+
+## 列表
+
+<Endpoint method="GET" path="/api/content/{type}" auth="API key" scope="canRead">
+列出某一类型的条目。
+</Endpoint>
+
+`page` 默认为 `1`。`limit` 默认为 `api.list.limitDefault`（500），超出范围时会被限制而不是拒绝：低于 1 按 1 处理，高于 `api.list.limitMax`（1000）则**下调**到该值。两者都是运营方设置，且上限**按角色**划分，因此运营方无需改代码即可给某个角色更大的分页。按需请求，读取返回内容即可；无论哪种情况，`pagination.total` 都是完整的匹配总数。
+
+`?mine=1` 将列表限定为你拥有的记录，这也是**列出你自己隐藏条目的唯一方式**。否则，对非工作人员，列表会排除隐藏记录。
+
+### 过滤条件
+
+内容条目列表接受以下可选查询参数，只会应用该类型支持的参数：
+
+| 参数 | 示例 | 含义 |
+| --- | --- | --- |
+| `search` | `?search=rust` | 名称或标题包含该内容，不区分大小写 |
+| `tags` | `?tags=pvp,vanilla` | 带有其中**任意一个**标签 |
+| `categoryIds` | `?categoryIds=3,7` | 属于其中任一分类 |
+| `communityId` | `?communityId=12` | 属于该社区 |
+| `nsfw` | `?nsfw=0` | NSFW 标记 |
+
+列表响应会缓存 `api.list.cacheSec`（默认 30 秒）。
+
+## 创建
+
+<Endpoint method="POST" path="/api/content/{type}" auth="API key" scope="canWrite">
+一个对象，或最多 25 个元素的数组。
+</Endpoint>
+
+```bash
+curl -X POST https://api.moddingcommunity.com/api/content/asset \
+  -H "Authorization: Bearer $TMC_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+        "name": "My Tool",
+        "description": "Does a thing",
+        "hidden": true,
+        "tags": ["tooling", "gamedev"],
+        "media": [{ "externalUrl": "https://example.com/shot.png", "title": "Screenshot" }]
+      }'
+```
+
+## 字段
+
+`id` 和 `ownerId` / `userId` 会被**拒绝**：所有者列由密钥对应的用户自动注入，id 来自 URL。模式校验是严格的，因此拼错的字段会返回 `400`，而不是被静默忽略。
+
+少数字段会被模式接受，然后**根据你的角色**处理：`isOfficial`、资源上的 `officialPack`、用于回填日期的 `createdAt` / `lastEdit`、群组上的 `primary` 以及社区的 `flagged` 状态。非工作人员的密钥无法设置它们。
+
+### 通用字段
+
+每个内容条目都接受这组字段，因此下面按类型划分的表格只列出该类型特有的部分：
+
+| 字段 | |
+| --- | --- |
+| `url` | slug。修改后会留下重定向 |
+| `description`, `content` | 卡片简介和正文 |
+| `hidden` | 草稿。对其他人而言就像不存在 |
+| `delist` | **不公开列出，但并非隐藏**：不出现在浏览器、轮播、搜索和站点地图中，但保留其页面及关联的一切 |
+| `nsfw` | |
+| `usesAi` | 自行声明“包含 AI 内容或由 AI 制作”。仅作披露：不过滤也不限制任何内容 |
+| `archived` | 文章和合集没有此字段 |
+| `apiPublic` | 通过本 API 匿名读取。默认开启，参见[无需密钥读取](/learn/api/content/reading) |
+| `allowRatings`, `allowReviews`, `allowComments`, `allowMedia` | 互动开关。合集没有 `allowRatings`：上面没有可点赞的内容 |
+| `bannerId`, `iconId`, `cardId` | 文件 id。**服务器将它们写作 `banner` / `icon` / `card`** |
+| `categoryIds` | 分类集合。提供时会**替换整个集合** |
+| `tags` | 标签名，最多 100 个。`undefined` 保持不变；`[]` 清空 |
+
+<Callout type="warning" title="`categoryId` 和 `categoryIds` 是两个不同的字段">
+`categoryId` 是某些类型可携带的单一分类，通常自动识别；`categoryIds` 是所有者的多选，会替换整个集合。两者并存是因为编辑表单会同时提交它们。**群组只有 `categoryIds`**：以前群组上的 `categoryId` 会被接受，却悄无声息地什么也不做。
+</Callout>
+
+### 按类型
+
+| 类型 | 创建时必填 | 另外接受 |
+| --- | --- | --- |
+| `asset` | `name` | `appId`, `communityId`, `categoryId`, `environment`, `license`, `virusScanLink`, `repoName`, `subDisabled`, `media`, `releases`, `sourceItems` |
+| `mod` | `name`, `content`, `appId` | `install`, `communityId`, `categoryId`, `environment`, `license`, `virusScanLink`, `subDisabled`, `media`, `releases`, `links`, `sourceItems`, `team`, `redirect` |
+| `server` | `appId` | 见下文[服务器](#服务器是分三层的允许列表) |
+| `community` | `name` | `ageRequirement`, `appIds`, `categoryId`, `media`, `links` |
+| `article` | `title`, `content` | `appId`, `communityId`, `categoryId`, `modId`, `serverId`, `assetId`, `userTargetId`, `media` |
+| `collection` | `name` | `appId`, `items`, `media`, `includeItemMedia`, `subDisabled` |
+| `group` | `name` | `inviteOnly`, `appIds`, `appId`, `articleId`, `collectionId`, `communityId`, `modId`, `serverId`, `assetId`, `serverMapId` |
+
+<Callout type="warning" title="三个拼写陷阱">
+**文章**使用 `title`，而其他所有类型使用 `name`。
+
+**服务器**将图片关联写作 `icon` / `banner` / `card`；其他类型都使用 `iconId` / `bannerId` / `cardId`。
+
+**内联的来源数组是 `sourceItems`**，不是 `sources`：名为 `sources` 的是[关联子资源](/learn/api/content/relations)。
+</Callout>
+
+群组的 `appId`、`modId`、`serverId` 等表示**该群组是关于什么的**；`appIds` 是另一个多对多字段，表示它涵盖的游戏。它们不是同一个字段，设置其中一个不会设置另一个。
+
+### 服务器是分三层的允许列表
+
+服务器是唯一一种由 API **挑选**字段而非排除字段的类型。它的输入与查询扫描器共用，携带扫描器的全部遥测数据，因此上游新增的扫描器字段永远不会因此泄露到公开接口。
+
+<Params>
+  <Param name="所有者的普通字段">
+    `name`, `description`, `content`, `rules`, `srcUrl`, `url`, the address (`ip4`, `ip6`, `port`, `portQuery`, `hostName`, `useHostName`), `countryId`, `appId`, `communityId`, `showNetInfo`, `showUsers`, `showVars`, `showSlideshow`, `icon`, `banner`, `card`, `tags`, `media`, `links`, `releases`.
+  </Param>
+  <Param name="所有者可以声明的描述性信息">
+    `gameMode`、`version`、`password`、`secure`、`os`、`dedicated`。编辑表单一直显示这些字段，它们都不会让服务器在排行中上升：纠正识别错误的操作系统是正当的。
+  </Param>
+  <Param name="受限的遥测数据">
+    `online`、`curUsers`、`maxUsers`、`bots`、`avgUsers`、`vars`、`map` 和 `users`。模式会接受它们，然后**在请求时**根据该服务器自身的解锁情况进行检查，因为结果取决于记录本身，而不是请求内容。
+  </Param>
+</Params>
+
+<Callout type="warning" title="除非服务器已解锁，否则遥测数据会被拒绝">
+玩家数量、在线标记、当前地图、玩家名单和原始规则转储是**测量得出的，而不是自行声明的**：API 对任何人都拒绝写入，包括所有者和工作人员。如果服务器能自己填写 `curUsers`，它就能零成本超过所有诚实的服务器。
+
+只有两种方式可以被信任写入：服务器上持有 `SERVER_STATS` / `SERVER_USERS` 的**集成**，或所有者开启对应的**查询覆盖**，由它从扫描器接管该字段。拒绝信息会列出被拒绝的字段和这两种途径。参见[上报你自己的统计数据](/learn/servers/reporting)。
+</Callout>
+
+任何人都永远无法写入：`lastScanned`、`retryCnt`、`locLat` / `locLon`、`isOfficial` 以及扫描器的检测游标。它们是内部记录，对所有者没有意义，任何解锁都不能使其可写。
+
+服务器的**读取**与写入刻意相反：我们掌握的关于服务器的一切都公开在其页面上，因此 `GET /api/content/server/{id}` 会直接解析出地图、国家、分类、规则集和玩家名单（最多 512 行），无需你抓取页面来获知当前地图。所有者的 `showUsers` 和 `showVars` 开关仍对后两项生效；所有者和工作人员总能看到两者。
+
+## 更新
+
+<Endpoint method="PUT" path="/api/content/{type}/{id}" auth="API key" scope="canWrite">
+这是**部分**更新：省略的标量字段保留原值。
+</Endpoint>
+
+**关联数组是例外。**内联关联数组始终是*完整*集合：不带 `media` 键的 `PUT` 不会改动媒体，而带 `"media": [ … ]` 的请求会整体替换图库。内联方式无法表达“添加一个”，请使用[关联子资源](/learn/api/content/relations)。
+
+## 批量操作语义
+
+批量创建和更新会**在写入任何元素之前先校验并授权全部元素**，因此最后一项的拼写错误不会让前九项处于半创建状态。
+
+写入本身按顺序执行，且*没有*包裹在事务中：规范写入器各自会扩散到关联同步和缓存失效。如果写入中途失败，响应会报告失败，并返回已成功写入的内容：
+
+```json
+{ "error": "…", "index": 3, "data": [ /* the items created before the failure */ ] }
+```
+
+**批量删除会先授权整个批次**，只要有一个 id 超出权限就什么也不删除。
+
+<Related>
+- [关联](/learn/api/content/relations)
+- [文件](/learn/api/content/files)
+- [错误](/learn/api/errors)
+</Related>

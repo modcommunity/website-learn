@@ -1,0 +1,114 @@
+---
+title: "gs-loadout"
+description: "Wat een speler meeneemt in een match, als een begrensd document van id's dat een dedicated server tegen een schema en rechten controleert zonder content te laden — plus deterministische oppakbare items in de wereld."
+navTitle: "gs-loadout"
+order: 260
+keywords:
+  - "loadout"
+  - "inventory"
+  - "items"
+  - "slots"
+  - "classes"
+  - "entitlements"
+  - "unlocks"
+  - "pickups"
+  - "budget"
+source:
+  - dev02:godot/gs-loadout/README.md
+  - dev02:godot/gs-loadout/CLAUDE.md
+  - dev02:godot/gs-loadout/docs/design.md
+---
+
+Een loadout is een koppeling van slot-id's naar item-id's. Niets anders — geen scenes, geen meshes, geen wapen-resources. Een server krijgt er een van een niet-vertrouwde client, controleert hem tegen een `GSLoadoutSchema` en een `GSLoadoutEntitlements` en geeft hem aan het spel, **op een machine waarop misschien niets van de content is geïnstalleerd**.
+
+Vereist `gs-core`.
+
+```gdscript
+var res := await loadouts.active_for(user_key)
+for entry in loadouts.resolve(res.value):
+    arsenal.give(weapon_for(entry["item"]), entry["arsenal_slot"])
+
+var published := await loadouts.publish(user_key, submitted)
+if not published.ok:
+    GSLog.warn("game", "loadout refused: %s" % published.error)
+```
+
+Dezelfde ruil die [`gs-user-avatar`](/learn/godot/addons/gs-user-avatar) maakt, om dezelfde reden.
+
+## Twee faalmodi waaromheen het is gebouwd
+
+**Iedereen bezit alles.** `GSLoadoutEntitlements` begint leeg en `entitlement_source` is aanvankelijk niet gezet, dus een niet-aangesloten server staat alleen items met `free` toe. Dat is luid en in een minuut opgelost. De andere standaard — alles toekennen — is stil, en levert een spel op waarin elke unlock gratis is.
+
+**Een schemawijziging sluit spelers buiten.** Een item uitfaseren of een verplicht slot toevoegen maakt elke opgeslagen loadout ongeldig. `conform` repareert op weg **uit** een opslag, zodat een speler die een maand niet is ingelogd een net iets ander wapen krijgt in plaats van een fout. `validate` weigert op weg **naar binnen** vanaf een client, omdat een client die de server tot een geldige loadout kan laten repareren alles overal kan neerzetten.
+
+## Waar een spel inhaakt
+
+<Params>
+  <Param name="GSItem">
+    Eén ding dat een speler kan meenemen: soort, slots, tags, kosten, gewicht, recht.
+  </Param>
+  <Param name="GSItemCatalogue + resolver" type="Callable">
+    Elk item per id, plus de **optionele, client-side** resolver die er een asset van maakt. Een server roept hem nooit aan. Een geleverd item draagt een `content_id`, en `ensure_content()` haalt via `GSContent` de packs op waarin de items van de catalogus zitten — aangeroepen door een **client**, want een server die ja of nee beslist heeft alleen de id's nodig, en een download op het join-pad zou niets beslissen wat hij niet al kan beslissen.
+  </Param>
+  <Param name="GSLoadoutSlot">
+    Een positie en wat erin past: soorten, vereiste tags, verboden tags.
+  </Param>
+  <Param name="GSLoadoutSchema">
+    De slots, de catalogus en de punten- en gewichtsbudgetten — de uitrustingsregels van een spelmodus in één resource.
+  </Param>
+  <Param name="GSLoadoutEntitlements + GSLoadoutManager.entitlement_source">
+    Wat één speler mag nemen, en waar dat vandaan komt.
+  </Param>
+  <Param name="Subklasse van GSLoadoutStore">
+    `_fetch`, `_store`, `_remove`, `_open`, `_close`, `_writable`, `_store_name`. Geheugen en lokale JSON worden meegeleverd.
+  </Param>
+  <Param name="GSLoadoutValidator">
+    `validate` voor de vertrouwensgrens, `conform` voor de weg uit een opslag.
+  </Param>
+  <Param name="GSPickup / GSPickupField">
+    Dingen op de vloer. `wants_fn` en `tags_fn` beslissen wie wat mag nemen.
+  </Param>
+  <Param name="Signalen">
+    `loadouts_changed`, `loadout_refused`, `loadout_conformed`, `rules_changed`, `taken`, `collected`, `respawned`.
+  </Param>
+</Params>
+
+## De regels van een servereigenaar (API 2)
+
+Het schema is het ontwerp van het spel en rechten zijn wat één speler heeft vrijgespeeld; beide liggen vast bij de release. Wat de eigenaar van één *server* vanavond besloot is een derde zaak, en `GSLoadoutRules` houdt die bij, zodat een cvar-wijziging nooit het schema herbouwt of elke opgeslagen loadout opnieuw aanpast. Geef het aan `manager.rules` (of `set_rules()`, dat `rules_changed` uitzendt):
+
+```gdscript
+# Snipers only: the primary is any scoped weapon, everything else as usual.
+manager.rules = GSLoadoutRules.parse(true, "primary=tag:scoped", "").value
+```
+
+De tekst is de grammatica van de drie cvars, die `GSLoadoutCommand` voor je registreert:
+
+```
+mp_loadout_allow "primary=rifle,carbine secondary=pistol"   # items by id
+mp_loadout_allow "*=-tag:explosive"                         # a leading - forbids; * is every slot
+mp_loadout_fixed "primary=marksman thrown=none"             # the server fills these; none keeps a slot empty
+mp_loadout_menu 0                                           # nobody chooses: defaults and fixed only
+```
+
+Items zijn door witruimte gescheiden en gebruiken nooit puntkomma's, omdat een serverconsole daarop regels splitst. `parse` faalt en noemt het item dat het niet kan lezen, en de aanroeper houdt de regels die hij had: een typefout mag niet alles ontgrendelen. De cvars weigeren zo'n waarde ook op de console, in plaats van hem te bewaren en elke latere wijziging te laten falen.
+
+De regels worden als kopie toegepast op weg uit `active_for`, geweigerd in `publish` en doorgegeven als het optionele argument `rules` van `GSLoadoutValidator.validate` / `conform`. `manager.offer_for(user_key)` is wat een loadoutscherm toont: per slot de keuzes die deze speler onder de regels van vanavond mag maken, alleen als id's, namen en getallen (een dedicated server heeft misschien geen art).
+
+`GSLoadoutCommand` is de serverhelft van het B-menu. Een client stuurt `/loadout`, de server antwoordt met een `loadout_menu`-melding met dat aanbod, en kiezen stuurt `/loadout primary=rifle secondary=pistol`, dat via `publish` gaat, zodat een vijandige client die de regel typt precies krijgt wat het scherm hem had laten kiezen. Het noemt geen gs-server-klasse: de host heeft alleen `add_command` en `add_cvar` nodig. Een modus die de wapens zelf uitdeelt (een gun game, een wapenpool) zet `closed_fn` zodat het aanbod zegt dat het menu gesloten is en een keuze in dezelfde woorden wordt geweigerd, zonder de regels van de eigenaar aan te raken.
+
+De `digest()` van een loadout is een vingerafdruk waarover twee processen het eens moeten zijn, dus `filled_slots()`, `to_list()` van de rechten en `ids()` van de catalogus komen in tekstvolgorde. `Array.sort()` op StringNames sorteert op waar elk is geïnterneerd, wat tussen processen verschilde.
+
+## Pickups zijn geen `Area3D`'s
+
+Respawntimers tellen **ticks**, geen seconden, en bereik is een afstandstest in plaats van een fysica-overlap. Beide omdat een client het oppakken voorspelt en de server het opnieuw uitvoert: een area-callback vuurt op het frame waarop de fysicaserver eraan toekwam, en dat is niet hetzelfde frame op twee machines.
+
+<Callout type="warning" title="Een publish voegt toe tenzij hij vervangt">
+Een speler zonder opgeslagen loadout krijgt een samengestelde standaard. Als publiceren een *tweede* loadout toevoegt in plaats van die te vervangen, wordt bij een schema met een maximum van één de enige publish die hij ooit zou doen geweigerd.
+</Callout>
+
+<Related>
+- [`gs-weapon`](/learn/godot/addons/gs-weapon) — wat de meeste loadoutitems worden; de `GSWeaponLoadoutBridge` geeft een loadout aan een arsenaal
+- [`gs-user-avatar`](/learn/godot/addons/gs-user-avatar)
+- [`gs-match`](/learn/godot/addons/gs-match)
+</Related>
