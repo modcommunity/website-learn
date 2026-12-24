@@ -334,13 +334,13 @@ export default function DocsSearch({
                 /* umami-ignore: docs_search_open fires from the open effect */
                 onClick={() => setOpen(true)}
                 onMouseEnter={() => void load()}
-                className={`group flex w-full items-center gap-2 rounded-lg border border-border bg-surface-secondary px-2.5 py-1.5 text-left text-sm text-muted transition-colors hover:border-accent/40 hover:text-foreground ${className}`}
+                className={`group @container flex w-full items-center gap-2 rounded-lg border border-border bg-surface-secondary px-2.5 py-1.5 text-left text-sm text-muted transition-colors hover:border-accent/40 hover:text-foreground ${className}`}
             >
                 <Search className="h-4 w-4 shrink-0" />
                 <span className="min-w-0 flex-1 truncate">
                     {t('docs.search.placeholder')}
                 </span>
-                <kbd className="hidden shrink-0 rounded border border-border bg-surface px-1.5 py-px font-mono text-[0.6875rem] text-muted @xs:inline">
+                <kbd className="hidden shrink-0 rounded border border-border bg-surface px-1.5 py-px font-mono text-[0.6875rem] text-muted @[12rem]:inline">
                     {shortcutHint()}
                 </kbd>
             </button>
