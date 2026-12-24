@@ -32,7 +32,7 @@ step-by-step page for a normal user. Developer and server-operator docs are not 
 
 | Feature | Doc | Status |
 | --- | --- | --- |
-| Games list and game page, solo and quick play | tutorials/gamespice, tutorials/player | Written, shots (mock data) |
+| Games list and game page, solo and quick play | tutorials/gamespice, tutorials/player | Written, shots (dev data) |
 | Server list and filters | tutorials/gamespice | Written, shot |
 | Lobbies and create a lobby | tutorials/gamespice | Signed-in create run on dev.gamespice.net, shots; joining not run |
 | Workshop browse and subscriptions | tutorials/gamespice, account/workshop | Written, shot |
@@ -62,10 +62,9 @@ step-by-step page for a normal user. Developer and server-operator docs are not 
   `tmc-mod-*`, `tmc-comment`, `tmc-friend-request`, `tmc-message`, `tmc-points`, `tmc-device`,
   `tmc-bug`, `tmc-feedback`: the TMC development stack, test accounts.
 - `gs-u-*`: dev.gamespice.net, same accounts.
-- `gs-web-*`: local redesign build in mock mode. Re-capture after the redesign's visual fixes land:
-  `gs-web-app`, `gs-web-game`, `gs-web-home`, `gs-web-lobbies`, `gs-web-new-lobby`,
-  `gs-web-servers`, `gs-web-workshop`.
-- Out of date, re-capture: `gs-u-lobby-confirm` (shows "Create as" with no name, since fixed)
-  and `tmc-party-create` (fallback font, since fixed).
+- `gs-web-*`: a build of `website-gs` 59180ea connected to TMC's development data, so games, counts
+  and names are test data. `gs-web-app` shows app 0.6.0.
+- Out of date, re-capture once tmcdev.net runs a `website-city` build from 24 December or later:
+  `gs-u-lobby-confirm` (shows "Create as" with no name) and `tmc-party-create` (fallback font).
 - Before committing a picture, cover real members' names and faces, codes, keys and QR codes
   with a solid fill, never a blur.
