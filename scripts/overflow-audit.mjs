@@ -46,16 +46,24 @@ try {
   process.exit(2);
 }
 
-const WIDTHS = [320, 390, 768, 1024, 1100, 1440, 1920];
+// WIDTHS=320 narrows the run while chasing one width; JOBS loads pages in
+// parallel, without which every page at every width takes hours.
+const WIDTHS = process.env.WIDTHS
+  ? process.env.WIDTHS.split(',').map(Number)
+  : [320, 390, 768, 1024, 1100, 1440, 1920];
+const JOBS = Number(process.env.JOBS) || 4;
 
 // Default to every page the build produced, so a new language or legal page is
 // covered the day it is added rather than the day someone remembers to list it.
-const { readdirSync } = await import('node:fs');
+// A redirect stub (renamed page) is skipped: it navigates away while being
+// measured, and its target is audited under its own path.
+const { readdirSync, readFileSync } = await import('node:fs');
 const discover = (dir, base = '') =>
   readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
     e.isDirectory()
       ? discover(`${dir}/${e.name}`, `${base}/${e.name}`)
-      : e.name === 'index.html'
+      : e.name === 'index.html' &&
+          !readFileSync(`${dir}/${e.name}`, 'utf8').includes('http-equiv="refresh"')
         ? [`${base}/`]
         : []
   );
@@ -68,46 +76,62 @@ const browser = await chromium.launch({
 
 const findings = [];
 
-for (const width of WIDTHS) {
-  const context = await browser.newContext({
-    viewport: { width, height: 900 },
-    reducedMotion: 'reduce',
-  });
-  const page = await context.newPage();
+async function measure(page, url) {
+  await page.goto(url, { waitUntil: 'load', timeout: 20000 });
 
-  for (const path of PAGES) {
-    try {
-      await page.goto(`${BASE}${path}`, { waitUntil: 'load', timeout: 20000 });
-    } catch {
-      findings.push({ width, path, error: 'could not load' });
-      continue;
+  // Belt and braces: reducedMotion only helps if the library honours it.
+  await page.addStyleTag({
+    content: '*,*::before,*::after{animation:none!important;transition:none!important}',
+  });
+
+  await page.evaluate(async () => {
+    const step = window.innerHeight;
+    for (let y = 0; y < document.body.scrollHeight; y += step) {
+      window.scrollTo(0, y);
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    window.scrollTo(0, 0);
+  });
+
+  await page.waitForTimeout(250);
+
+  return page.evaluate(() => {
+    const de = document.documentElement;
+    return de.scrollWidth - de.clientWidth;
+  });
+}
+
+for (const width of WIDTHS) {
+  const queue = [...PAGES];
+  const worker = async () => {
+    // A context per worker, not one shared by all: tabs of one context share
+    // storage, and the shell reloads a page when another tab writes to it.
+    const context = await browser.newContext({
+      viewport: { width, height: 900 },
+      reducedMotion: 'reduce',
+    });
+    const page = await context.newPage();
+
+    for (let path = queue.shift(); path !== undefined; path = queue.shift()) {
+      // One page failing must not lose the whole run: retry once, then report.
+      for (let attempt = 1; ; attempt++) {
+        try {
+          const over = await measure(page, `${BASE}${path}`);
+          if (over > 0) findings.push({ width, path, overflowPx: over });
+          break;
+        } catch (e) {
+          if (attempt === 2) {
+            findings.push({ width, path, error: e.message.split('\n')[0] });
+            break;
+          }
+        }
+      }
     }
 
-    // Belt and braces: reducedMotion only helps if the library honours it.
-    await page.addStyleTag({
-      content: '*,*::before,*::after{animation:none!important;transition:none!important}',
-    });
+    await context.close();
+  };
 
-    await page.evaluate(async () => {
-      const step = window.innerHeight;
-      for (let y = 0; y < document.body.scrollHeight; y += step) {
-        window.scrollTo(0, y);
-        await new Promise((r) => setTimeout(r, 20));
-      }
-      window.scrollTo(0, 0);
-    });
-
-    await page.waitForTimeout(250);
-
-    const over = await page.evaluate(() => {
-      const de = document.documentElement;
-      return de.scrollWidth - de.clientWidth;
-    });
-
-    if (over > 0) findings.push({ width, path, overflowPx: over });
-  }
-
-  await context.close();
+  await Promise.all(Array.from({ length: JOBS }, worker));
 }
 
 await browser.close();
